@@ -13,7 +13,7 @@ pub mod lint;
 
 pub use compiler::{
     AnnotationNameError, CompileResult, Compiler, DefinitionInfo, Files, FsFiles, RelaxError,
-    Syntax,
+    ReservedBinding, Syntax,
 };
 pub use pattern::{
     Annotation, AnnotationAttribute, AnnotationContent, AnnotationDocumentation, AnnotationElement,

@@ -248,7 +248,52 @@ pub enum RelaxError {
         namespace_uri: String,
         local_name: String,
     },
+    /// In the compact syntax, a declaration binding one of the reserved prefixes `xml`, `xmlns`
+    /// or `xsd`, or the XML namespace URI, other than as the spec allows
+    ReservedBinding {
+        span: codemap::Span,
+        problem: ReservedBinding,
+    },
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReservedBinding {
+    /// A namespace declaration of the prefix `xmlns`
+    XmlnsPrefix,
+    /// The prefix `xml` bound to something other than the XML namespace
+    XmlPrefix,
+    /// The XML namespace bound to a prefix other than `xml`
+    XmlNamespace,
+    /// The datatypes prefix `xsd` bound to something other than the XML Schema datatypes library
+    XsdPrefix,
+}
+
+impl fmt::Display for ReservedBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReservedBinding::XmlnsPrefix => f.write_str("the prefix \"xmlns\" can't be declared"),
+            ReservedBinding::XmlPrefix => {
+                write!(
+                    f,
+                    "the prefix \"xml\" can only be bound to {XML_NAMESPACE:?}"
+                )
+            }
+            ReservedBinding::XmlNamespace => {
+                write!(
+                    f,
+                    "only the prefix \"xml\" can be bound to {XML_NAMESPACE:?}"
+                )
+            }
+            ReservedBinding::XsdPrefix => write!(
+                f,
+                "the datatypes prefix \"xsd\" can only be bound to {:?}",
+                datatype::xsd::NAMESPACE_URI
+            ),
+        }
+    }
+}
+
+const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnnotationNameError {
@@ -362,15 +407,11 @@ impl<'a> Context<'a> {
         namespaces.insert(
             "xml".to_string(),
             NamespaceDecl {
-                binding: NamespaceBinding::Uri("http://www.w3.org/XML/1998/namespace".to_string()),
+                binding: NamespaceBinding::Uri(XML_NAMESPACE.to_string()),
                 span: None,
             },
         );
-        let mut datatypes = HashMap::new();
-        datatypes.insert(
-            "xsd".to_string(),
-            "http://www.w3.org/2001/XMLSchema-datatypes".to_string(),
-        );
+        let datatypes = HashMap::new();
         Context::Root {
             file,
             refs: RefCell::new(HashMap::new()),
@@ -394,15 +435,11 @@ impl<'a> Context<'a> {
         namespaces.insert(
             "xml".to_string(),
             NamespaceDecl {
-                binding: NamespaceBinding::Uri("http://www.w3.org/XML/1998/namespace".to_string()),
+                binding: NamespaceBinding::Uri(XML_NAMESPACE.to_string()),
                 span: None,
             },
         );
-        let mut datatypes = HashMap::new();
-        datatypes.insert(
-            "xsd".to_string(),
-            "http://www.w3.org/2001/XMLSchema-datatypes".to_string(),
-        );
+        let datatypes = HashMap::new();
         Ok(Context::Include {
             parent: self,
             file,
@@ -540,6 +577,17 @@ impl<'a> Context<'a> {
         binding: NamespaceBinding,
         span: codemap::Span,
     ) -> Result<(), RelaxError> {
+        let is_xml_ns = binding == NamespaceBinding::Uri(XML_NAMESPACE.to_string());
+        let problem = match &prefix[..] {
+            "xmlns" => Some(ReservedBinding::XmlnsPrefix),
+            "xml" if !is_xml_ns => Some(ReservedBinding::XmlPrefix),
+            "xml" => None,
+            _ if is_xml_ns => Some(ReservedBinding::XmlNamespace),
+            _ => None,
+        };
+        if let Some(problem) = problem {
+            return Err(RelaxError::ReservedBinding { span, problem });
+        }
         match self {
             Context::Root { namespaces, .. } | Context::Include { namespaces, .. } => {
                 if let Some(_old_uri) = namespaces.get(&prefix) {
@@ -602,6 +650,12 @@ impl<'a> Context<'a> {
         uri: String,
         span: codemap::Span,
     ) -> Result<(), RelaxError> {
+        if prefix == "xsd" && uri != datatype::xsd::NAMESPACE_URI {
+            return Err(RelaxError::ReservedBinding {
+                span,
+                problem: ReservedBinding::XsdPrefix,
+            });
+        }
         match self {
             Context::Root { datatypes, .. } | Context::Include { datatypes, .. } => {
                 match datatypes.entry(prefix) {
@@ -637,9 +691,10 @@ impl<'a> Context<'a> {
         match self {
             // datatype prefixes are scoped to the file that declares them, and are not visible
             // to included files
-            Context::Root { datatypes, .. } | Context::Include { datatypes, .. } => {
-                datatypes.get(prefix).map(|s| &s[..])
-            }
+            Context::Root { datatypes, .. } | Context::Include { datatypes, .. } => datatypes
+                .get(prefix)
+                .map(|s| &s[..])
+                .or((prefix == "xsd").then_some(datatype::xsd::NAMESPACE_URI)),
             Context::IncludeOverrides { .. } => self.includer().datatype_uri_for_prefix(prefix),
             Context::Grammar { parent, .. }
             | Context::Define { parent, .. }
@@ -1607,6 +1662,19 @@ impl<FS: Files> Compiler<FS> {
                 codemap_diagnostic::Diagnostic {
                     level: codemap_diagnostic::Level::Error,
                     message: format!("Datatype prefix {prefix:?} is already defined"),
+                    code: None,
+                    spans: vec![label],
+                }
+            }
+            RelaxError::ReservedBinding { span, problem } => {
+                let label = codemap_diagnostic::SpanLabel {
+                    span: *span,
+                    style: codemap_diagnostic::SpanStyle::Primary,
+                    label: None,
+                };
+                codemap_diagnostic::Diagnostic {
+                    level: codemap_diagnostic::Level::Error,
+                    message: problem.to_string(),
                     code: None,
                     spans: vec![label],
                 }
@@ -3254,5 +3322,62 @@ mod tests {
         let unreachable = result.unreachable_definitions();
         assert_eq!(unreachable.len(), 1);
         assert_eq!(unreachable[0].name, "start");
+    }
+
+    #[test]
+    fn predeclared_prefixes_may_be_declared_with_their_own_uri() {
+        compile_compact(
+            "namespace xml = \"http://www.w3.org/XML/1998/namespace\"\n\
+             datatypes xsd = \"http://www.w3.org/2001/XMLSchema-datatypes\"\n\
+             element foo { attribute xml:lang { xsd:language } }",
+        )
+        .unwrap_or_else(|e| panic!("failed to compile: {e:?}"));
+    }
+
+    #[test]
+    fn reserved_bindings_are_rejected() {
+        for (schema, expected) in [
+            (
+                "namespace xmlns = \"urn:x\"\nelement foo { empty }",
+                ReservedBinding::XmlnsPrefix,
+            ),
+            (
+                "default namespace xmlns = \"urn:x\"\nelement foo { empty }",
+                ReservedBinding::XmlnsPrefix,
+            ),
+            (
+                "namespace xml = \"urn:x\"\nelement foo { empty }",
+                ReservedBinding::XmlPrefix,
+            ),
+            (
+                "namespace xml = inherit\nelement foo { empty }",
+                ReservedBinding::XmlPrefix,
+            ),
+            (
+                "namespace x = \"http://www.w3.org/XML/1998/namespace\"\nelement foo { empty }",
+                ReservedBinding::XmlNamespace,
+            ),
+            (
+                "datatypes xsd = \"urn:x\"\nelement foo { empty }",
+                ReservedBinding::XsdPrefix,
+            ),
+        ] {
+            let Err(err) = compile_compact(schema) else {
+                panic!("should have been rejected:\n{schema}");
+            };
+            assert_matches!(err, RelaxError::ReservedBinding { ref problem, .. } if *problem == expected, "{schema}");
+        }
+    }
+
+    #[test]
+    fn explicit_xsd_declaration_may_not_be_repeated() {
+        let Err(err) = compile_compact(
+            "datatypes xsd = \"http://www.w3.org/2001/XMLSchema-datatypes\"\n\
+             datatypes xsd = \"http://www.w3.org/2001/XMLSchema-datatypes\"\n\
+             element foo { xsd:string }",
+        ) else {
+            panic!("duplicate declaration should have been rejected");
+        };
+        assert_matches!(err, RelaxError::DatatypePrefixAlreadyDefined { ref prefix, .. } if prefix == "xsd");
     }
 }

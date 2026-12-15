@@ -77,6 +77,13 @@ pub fn translate(xsd_pattern: &str) -> Result<String, String> {
                 out.push_str("&&[^");
                 i += 2; // skip '-' and '['
             }
+            // XSD regular expressions have no anchors: `^` and `$` are
+            // ordinary characters outside a character class.
+            '^' | '$' if !in_char_class => {
+                out.push('\\');
+                out.push(c);
+                i += 1;
+            }
             _ => {
                 out.push(c);
                 i += 1;
@@ -196,6 +203,21 @@ mod tests {
         assert!(!re.is_match("xabc"));
         assert!(!re.is_match("abcx"));
         assert!(!re.is_match("xabcx"));
+    }
+
+    #[test]
+    fn caret_and_dollar_are_literal_outside_a_class() {
+        // From OpenDocument's cellAddress datatype.
+        let re = compile(r"($?([^\. ']+|'([^']|'')+'))?\.$?[A-Z]+$?[0-9]+");
+        assert!(re.is_match("$Data.$A$1"));
+        assert!(re.is_match(".A1"));
+        assert!(!re.is_match("Data.$A$"));
+        let re = compile("a^b$");
+        assert!(re.is_match("a^b$"));
+        assert!(!re.is_match("ab"));
+        let re = compile("[^$]+");
+        assert!(re.is_match("abc"));
+        assert!(!re.is_match("a$c"));
     }
 
     #[test]

@@ -1,0 +1,15 @@
+name: PR Closed
+
+# Runs without secrets, so it is safe for PRs from forks.  It exists only to trigger
+# pr-benchmark-closed.yml via workflow_run.
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  pr_closed:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "PR closed"

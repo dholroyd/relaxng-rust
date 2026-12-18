@@ -3417,6 +3417,48 @@ mod tests {
         assert_eq!(line_of(v.other_span.expect("other span")), 3);
     }
 
+    fn restriction_violation_line(text: &'static str) -> (restrictions::RestrictionKind, usize) {
+        let mut c = Compiler::new(MemFiles(vec![("test.rnc", text)]), Syntax::Compact);
+        let Err(RelaxError::RestrictionViolation(v)) = c.compile(Path::new("test.rnc")) else {
+            panic!("expected a restriction violation");
+        };
+        let line = c.codemap.look_up_span(v.span).begin.line;
+        (v.kind, line)
+    }
+
+    #[test]
+    fn list_text_through_define_first_reached_elsewhere() {
+        let (kind, line) = restriction_violation_line(
+            "start = element r { X, element s { list { X } } }\n\
+             X = text",
+        );
+        assert_matches!(kind, restrictions::RestrictionKind::ListContainsText);
+        assert_eq!(line, 1);
+    }
+
+    #[test]
+    fn duplicate_attribute_through_define_first_reached_elsewhere() {
+        let (kind, line) = restriction_violation_line(
+            "start = element r { D, element s { D+ } }\n\
+             D = attribute a { text }, attribute b { text }",
+        );
+        assert_matches!(kind, restrictions::RestrictionKind::DuplicateAttribute);
+        assert_eq!(line, 1);
+    }
+
+    #[test]
+    fn infinite_attribute_through_define_first_reached_elsewhere() {
+        let (kind, line) = restriction_violation_line(
+            "start = element r { D+, element s { D } }\n\
+             D = attribute * { text }",
+        );
+        assert_matches!(
+            kind,
+            restrictions::RestrictionKind::AttributeInfiniteNameClass
+        );
+        assert_eq!(line, 1);
+    }
+
     #[test]
     fn unreferenced_pattern_named_start_is_unreachable() {
         let mut c = Compiler::new(

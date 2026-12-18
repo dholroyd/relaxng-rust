@@ -77,6 +77,17 @@ impl Flags {
             in_one_or_more_group: false,
         }
     }
+
+    /// A distinct bit for each combination of flags
+    fn bit(self) -> u64 {
+        let index = self.in_attribute as u32
+            | (self.in_list as u32) << 1
+            | (self.in_data_except as u32) << 2
+            | (self.in_start as u32) << 3
+            | (self.in_one_or_more as u32) << 4
+            | (self.in_one_or_more_group as u32) << 5;
+        1 << index
+    }
 }
 
 /// Description of what restriction was violated
@@ -313,9 +324,11 @@ fn merge_unique<'s, 'a: 's>(
 pub fn check_restrictions(model: &Model, start: &Pattern) -> Result<(), Violation> {
     let mut checker = Checker {
         model,
-        refs: (0..model.len()).map(|_| RefState::Unvisited).collect(),
+        refs: (0..model.len()).map(|_| None).collect(),
+        walked_with: vec![0; model.len()],
         not_allowed: vec![None; model.len()],
         element_bodies: Vec::new(),
+        collect_element_bodies: true,
     };
     checker.walk(Flags::start(), start, true)?;
     // Walking element bodies afterwards means no define is summarised while a ref to it is
@@ -332,18 +345,19 @@ fn is_infinite_name_class(nc: &NameClass) -> bool {
     }
 }
 
-enum RefState<'a> {
-    Unvisited,
-    InProgress,
-    Done(ContentType, Summary<'a>),
-}
-
 struct Checker<'a> {
     model: &'a Model,
-    refs: Vec<RefState<'a>>,
+    /// The content type and summary of each define, which don't depend on the flags it's
+    /// walked with
+    refs: Vec<Option<(ContentType, Summary<'a>)>>,
+    /// For each define, the `Flags::bit` of every combination of flags it has been checked with
+    walked_with: Vec<u64>,
     /// Whether each define simplifies to notAllowed, by definition
     not_allowed: Vec<Option<bool>>,
     element_bodies: Vec<&'a Pattern>,
+    /// False while walking a define again with new flags, whose element bodies are already
+    /// collected
+    collect_element_bodies: bool,
 }
 
 impl<'a> Checker<'a> {
@@ -442,22 +456,27 @@ impl<'a> Checker<'a> {
                 Ok((ContentType::Complex, summary))
             }
 
-            Pattern::Ref(_, _, pat_ref) => match &self.refs[pat_ref.index()] {
-                RefState::Done(ct, summary) => Ok((*ct, summary.clone())),
-                RefState::InProgress => {
-                    unreachable!("recursion not through an element should have been rejected")
-                }
-                RefState::Unvisited => {
-                    self.refs[pat_ref.index()] = RefState::InProgress;
+            Pattern::Ref(_, _, pat_ref) => {
+                let i = pat_ref.index();
+                if self.walked_with[i] & flags.bit() == 0 {
+                    self.walked_with[i] |= flags.bit();
+                    let first_walk = self.refs[i].is_none();
+                    let collect = std::mem::replace(&mut self.collect_element_bodies, first_walk);
                     let model = self.model;
                     let result = match model.get(*pat_ref) {
                         Some(rule) => self.walk(flags, rule.pattern(), false)?,
                         None => (ContentType::Empty, Summary::default()),
                     };
-                    self.refs[pat_ref.index()] = RefState::Done(result.0, result.1.clone());
-                    Ok(result)
+                    self.collect_element_bodies = collect;
+                    if first_walk {
+                        self.refs[i] = Some(result.clone());
+                    }
+                    return Ok(result);
                 }
-            },
+                Ok(self.refs[i].clone().unwrap_or_else(|| {
+                    unreachable!("recursion not through an element should have been rejected")
+                }))
+            }
 
             Pattern::Element(nc, body, span, _) => {
                 if flags.in_list {
@@ -466,7 +485,9 @@ impl<'a> Checker<'a> {
                 if flags.in_data_except {
                     return Err(at(RestrictionKind::DataExceptContainsElement));
                 }
-                self.element_bodies.push(body);
+                if self.collect_element_bodies {
+                    self.element_bodies.push(body);
+                }
                 let summary = Summary {
                     elements: vec![Found {
                         name: nc,

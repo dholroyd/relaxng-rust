@@ -1,19 +1,19 @@
-use crate::model::Pattern;
+use crate::model::{Model, PatRef, Pattern};
 use std::collections::{HashMap, HashSet};
 
 /// Pre-computed per-node metadata for schema patterns.
-/// Stored for `Ref` nodes (keyed by `Rc` pointer); structural patterns are computed inline.
+/// Stored for `Ref` nodes (keyed by definition); structural patterns are computed inline.
 #[derive(Default)]
 pub struct Analysis {
-    ref_nullables: HashMap<usize, bool>,
-    ref_min_fuels: HashMap<usize, usize>,
+    ref_nullables: HashMap<PatRef, bool>,
+    ref_min_fuels: HashMap<PatRef, usize>,
 }
 
 impl Analysis {
-    pub fn new(start: &Pattern) -> Self {
+    pub fn new(model: &Model, start: &Pattern) -> Self {
         let mut analysis = Analysis::default();
         let mut visiting = HashSet::new();
-        build_cache(start, &mut analysis, &mut visiting);
+        build_cache(model, start, &mut analysis, &mut visiting);
         analysis
     }
 
@@ -30,19 +30,23 @@ impl Analysis {
 }
 
 /// Walk the pattern tree, caching nullable and min_fuel for all reachable `Ref` nodes.
-fn build_cache(pattern: &Pattern, analysis: &mut Analysis, visiting: &mut HashSet<usize>) {
+fn build_cache(
+    model: &Model,
+    pattern: &Pattern,
+    analysis: &mut Analysis,
+    visiting: &mut HashSet<PatRef>,
+) {
     match pattern {
         Pattern::Ref(_, _, pat_ref) => {
-            let ptr = pat_ref.0.as_ptr() as usize;
+            let ptr = *pat_ref;
             if analysis.ref_nullables.contains_key(&ptr) || visiting.contains(&ptr) {
                 return;
             }
             visiting.insert(ptr);
             let (nullable, min_fuel) = {
-                let borrow = pat_ref.0.borrow();
-                if let Some(rule) = borrow.as_ref() {
+                if let Some(rule) = model.get(ptr) {
                     // Recursively cache sub-patterns first
-                    build_cache(rule.pattern(), analysis, visiting);
+                    build_cache(model, rule.pattern(), analysis, visiting);
                     let n = compute_nullable(rule.pattern(), &analysis.ref_nullables);
                     let mf = compute_min_fuel(
                         rule.pattern(),
@@ -60,12 +64,12 @@ fn build_cache(pattern: &Pattern, analysis: &mut Analysis, visiting: &mut HashSe
         }
         Pattern::Choice(branches, _) => {
             for b in branches {
-                build_cache(b, analysis, visiting);
+                build_cache(model, b, analysis, visiting);
             }
         }
         Pattern::Group(pats, _) | Pattern::Interleave(pats, _) => {
             for p in pats {
-                build_cache(p, analysis, visiting);
+                build_cache(model, p, analysis, visiting);
             }
         }
         Pattern::OneOrMore(p, _)
@@ -74,10 +78,10 @@ fn build_cache(pattern: &Pattern, analysis: &mut Analysis, visiting: &mut HashSe
         | Pattern::Mixed(p, _)
         | Pattern::Element(_, p, _, _)
         | Pattern::Attribute(_, p, _, _)
-        | Pattern::List(p, _) => build_cache(p, analysis, visiting),
+        | Pattern::List(p, _) => build_cache(model, p, analysis, visiting),
         Pattern::DatatypeName {
             except: Some(e), ..
-        } => build_cache(e, analysis, visiting),
+        } => build_cache(model, e, analysis, visiting),
         Pattern::Empty(_)
         | Pattern::Text(_)
         | Pattern::NotAllowed(_)
@@ -86,7 +90,7 @@ fn build_cache(pattern: &Pattern, analysis: &mut Analysis, visiting: &mut HashSe
     }
 }
 
-pub(crate) fn compute_nullable(pattern: &Pattern, ref_nullables: &HashMap<usize, bool>) -> bool {
+pub(crate) fn compute_nullable(pattern: &Pattern, ref_nullables: &HashMap<PatRef, bool>) -> bool {
     match pattern {
         Pattern::Empty(_) | Pattern::Text(_) | Pattern::ZeroOrMore(..) | Pattern::Optional(..) => {
             true
@@ -102,7 +106,7 @@ pub(crate) fn compute_nullable(pattern: &Pattern, ref_nullables: &HashMap<usize,
         Pattern::Element(..) | Pattern::Attribute(..) => false,
         Pattern::DatatypeValue { .. } | Pattern::DatatypeName { .. } => false,
         Pattern::Ref(_, _, pat_ref) => {
-            let ptr = pat_ref.0.as_ptr() as usize;
+            let ptr = *pat_ref;
             *ref_nullables.get(&ptr).unwrap_or(&false)
         }
     }
@@ -110,8 +114,8 @@ pub(crate) fn compute_nullable(pattern: &Pattern, ref_nullables: &HashMap<usize,
 
 pub(crate) fn compute_min_fuel(
     pattern: &Pattern,
-    ref_nullables: &HashMap<usize, bool>,
-    ref_min_fuels: &HashMap<usize, usize>,
+    ref_nullables: &HashMap<PatRef, bool>,
+    ref_min_fuels: &HashMap<PatRef, usize>,
 ) -> usize {
     match pattern {
         Pattern::Empty(_) | Pattern::Text(_) | Pattern::NotAllowed(_) => 0,
@@ -136,7 +140,7 @@ pub(crate) fn compute_min_fuel(
             1usize.saturating_add(compute_min_fuel(p, ref_nullables, ref_min_fuels))
         }
         Pattern::Ref(_, _, pat_ref) => {
-            let ptr = pat_ref.0.as_ptr() as usize;
+            let ptr = *pat_ref;
             // Cyclic refs not in cache get cost 1 to guarantee termination
             *ref_min_fuels.get(&ptr).unwrap_or(&1)
         }

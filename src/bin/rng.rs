@@ -142,9 +142,8 @@ fn run_validation<S: Sink>(v: &mut Validator<S>, xml: &Path) {
 
 fn validate(syntax: Syntax, schema: PathBuf, xmls: Vec<PathBuf>) {
     let result = compile_schema(syntax, &schema);
-    let model = result.start;
     for xml in &xmls {
-        let mut v = Validator::new(model.clone(), error_sink(xml)).expect("compile validator");
+        let mut v = Validator::new(&result.model, error_sink(xml)).expect("compile validator");
         eprintln!("Validating {xml:?}");
         run_validation(&mut v, xml);
     }
@@ -159,10 +158,9 @@ fn coverage(syntax: Syntax, schema: PathBuf, xmls: Vec<PathBuf>, format: &str) {
             exit(1);
         }
     };
-    let model = result.start;
     let mut merged_report: Option<CoverageReport> = None;
     for xml in &xmls {
-        let mut v = Validator::new_with_coverage(model.clone(), error_sink(xml))
+        let mut v = Validator::new_with_coverage(&result.model, error_sink(xml))
             .expect("compile validator");
         eprintln!("Validating {xml:?}");
         run_validation(&mut v, xml);
@@ -211,84 +209,84 @@ fn lint(syntax: Syntax, schema: PathBuf) {
     }
 
     // Check for pattern-level warnings
-    let borrowed = result.start.borrow();
-    if let Some(rule) = borrowed.as_ref() {
-        let lint_warnings = relaxng::model::lint::lint_pattern(rule.pattern());
-        for w in &lint_warnings {
-            let (message, span) = match w {
-                relaxng::model::lint::LintWarning::DeadComposite { kind, span } => (
-                    format!("{kind} contains notAllowed, making the whole pattern dead"),
-                    *span,
-                ),
-                relaxng::model::lint::LintWarning::RedundantWrapping { outer, inner, span } => {
-                    (format!("redundant {outer}({inner}(...))"), *span)
-                }
-                relaxng::model::lint::LintWarning::EmptyDatatype {
-                    datatype,
-                    min,
-                    max,
-                    span,
-                } => {
-                    let facets = match (min, max) {
-                        (Some((min, min_v)), Some((max, max_v))) => {
-                            format!("both {min} {min_v:?} and {max} {max_v:?}")
-                        }
-                        (Some((name, v)), None) | (None, Some((name, v))) => {
-                            format!("{name} {v:?}")
-                        }
-                        (None, None) => unreachable!("empty bounds name at least one facet"),
-                    };
-                    (format!("no {datatype} value satisfies {facets}"), *span)
-                }
-            };
-            let d = codemap_diagnostic::Diagnostic {
-                level: codemap_diagnostic::Level::Warning,
-                message,
-                code: None,
-                spans: vec![codemap_diagnostic::SpanLabel {
-                    span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: None,
-                }],
-            };
-            emit(compiler.code_map(), &[d]);
-            warning_count += 1;
-        }
-
-        // Check for grammar ambiguity
-        let ambiguity_warnings = match relaxng::model::ambiguity::check_ambiguity(rule.pattern()) {
-            Ok(warnings) => warnings,
-            Err(e) => {
-                eprintln!("warning: ambiguity check skipped: {e}");
-                warning_count += 1;
-                Vec::new()
+    let model = &result.model;
+    let rule = model.start_rule();
+    let lint_warnings = relaxng::model::lint::lint_pattern(model, rule.pattern());
+    for w in &lint_warnings {
+        let (message, span) = match w {
+            relaxng::model::lint::LintWarning::DeadComposite { kind, span } => (
+                format!("{kind} contains notAllowed, making the whole pattern dead"),
+                *span,
+            ),
+            relaxng::model::lint::LintWarning::RedundantWrapping { outer, inner, span } => {
+                (format!("redundant {outer}({inner}(...))"), *span)
+            }
+            relaxng::model::lint::LintWarning::EmptyDatatype {
+                datatype,
+                min,
+                max,
+                span,
+            } => {
+                let facets = match (min, max) {
+                    (Some((min, min_v)), Some((max, max_v))) => {
+                        format!("both {min} {min_v:?} and {max} {max_v:?}")
+                    }
+                    (Some((name, v)), None) | (None, Some((name, v))) => {
+                        format!("{name} {v:?}")
+                    }
+                    (None, None) => unreachable!("empty bounds name at least one facet"),
+                };
+                (format!("no {datatype} value satisfies {facets}"), *span)
             }
         };
-        for w in &ambiguity_warnings {
-            match &w.kind {
-                relaxng::model::ambiguity::AmbiguityKind::AmbiguousGrammar { ambiguous_pairs } => {
-                    for (span_a, span_b) in ambiguous_pairs {
-                        let spans = vec![
-                            codemap_diagnostic::SpanLabel {
-                                span: *span_a,
-                                style: codemap_diagnostic::SpanStyle::Primary,
-                                label: Some("this element".to_string()),
-                            },
-                            codemap_diagnostic::SpanLabel {
-                                span: *span_b,
-                                style: codemap_diagnostic::SpanStyle::Primary,
-                                label: Some("ambiguous with this element".to_string()),
-                            },
-                        ];
-                        let d = codemap_diagnostic::Diagnostic {
-                            level: codemap_diagnostic::Level::Warning,
-                            message: "grammar is ambiguous: elements with overlapping names have ambiguous content models".to_string(),
-                            code: None,
-                            spans,
-                        };
-                        emit(compiler.code_map(), &[d]);
-                        warning_count += 1;
-                    }
+        let d = codemap_diagnostic::Diagnostic {
+            level: codemap_diagnostic::Level::Warning,
+            message,
+            code: None,
+            spans: vec![codemap_diagnostic::SpanLabel {
+                span,
+                style: codemap_diagnostic::SpanStyle::Primary,
+                label: None,
+            }],
+        };
+        emit(compiler.code_map(), &[d]);
+        warning_count += 1;
+    }
+
+    // Check for grammar ambiguity
+    let ambiguity_warnings = match relaxng::model::ambiguity::check_ambiguity(model, rule.pattern())
+    {
+        Ok(warnings) => warnings,
+        Err(e) => {
+            eprintln!("warning: ambiguity check skipped: {e}");
+            warning_count += 1;
+            Vec::new()
+        }
+    };
+    for w in &ambiguity_warnings {
+        match &w.kind {
+            relaxng::model::ambiguity::AmbiguityKind::AmbiguousGrammar { ambiguous_pairs } => {
+                for (span_a, span_b) in ambiguous_pairs {
+                    let spans = vec![
+                        codemap_diagnostic::SpanLabel {
+                            span: *span_a,
+                            style: codemap_diagnostic::SpanStyle::Primary,
+                            label: Some("this element".to_string()),
+                        },
+                        codemap_diagnostic::SpanLabel {
+                            span: *span_b,
+                            style: codemap_diagnostic::SpanStyle::Primary,
+                            label: Some("ambiguous with this element".to_string()),
+                        },
+                    ];
+                    let d = codemap_diagnostic::Diagnostic {
+                        level: codemap_diagnostic::Level::Warning,
+                        message: "grammar is ambiguous: elements with overlapping names have ambiguous content models".to_string(),
+                        code: None,
+                        spans,
+                    };
+                    emit(compiler.code_map(), &[d]);
+                    warning_count += 1;
                 }
             }
         }
@@ -443,8 +441,7 @@ fn example(
     }
 
     let result = compile_schema(syntax, &schema);
-    let model = result.start;
-    let generator = relaxng::exemplifier::Generator::new(model.clone(), fuel).pretty(!compact);
+    let generator = relaxng::exemplifier::Generator::new(result.model, fuel).pretty(!compact);
     if let Some(ref dir) = out_dir {
         std::fs::create_dir_all(dir).expect("create dir");
     }

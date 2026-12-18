@@ -17,6 +17,6 @@ pub use compiler::{
 };
 pub use pattern::{
     Annotation, AnnotationAttribute, AnnotationContent, AnnotationDocumentation, AnnotationElement,
-    CombineRule, DefineRule, NameClass, Param, PatRef, Pattern,
+    CombineRule, DefineRule, Model, NameClass, Param, PatRef, Pattern,
 };
 pub use restrictions::{RestrictionKind, Violation};

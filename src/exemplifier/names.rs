@@ -1,4 +1,4 @@
-use crate::model::{NameClass, Pattern};
+use crate::model::{Model, NameClass, PatRef, Pattern};
 use arbitrary::Unstructured;
 use std::collections::HashSet;
 
@@ -17,9 +17,9 @@ pub struct Vocabulary {
 
 impl Vocabulary {
     /// Walk `pattern` and collect all explicitly-named element and attribute names.
-    pub fn from_pattern(pattern: &Pattern) -> Self {
+    pub fn from_pattern(model: &Model, pattern: &Pattern) -> Self {
         let mut vocab = Vocabulary::default();
-        collect_vocab(pattern, &mut vocab, &mut HashSet::new());
+        collect_vocab(model, pattern, &mut vocab, &mut HashSet::new());
         vocab.element_names.sort();
         vocab.element_names.dedup();
         vocab.attr_names.sort();
@@ -28,7 +28,12 @@ impl Vocabulary {
     }
 }
 
-fn collect_vocab(pattern: &Pattern, vocab: &mut Vocabulary, visiting: &mut HashSet<usize>) {
+fn collect_vocab(
+    model: &Model,
+    pattern: &Pattern,
+    vocab: &mut Vocabulary,
+    visiting: &mut HashSet<PatRef>,
+) {
     match pattern {
         Pattern::Element(nc, p, _, _) => {
             if let NameClass::Named {
@@ -40,7 +45,7 @@ fn collect_vocab(pattern: &Pattern, vocab: &mut Vocabulary, visiting: &mut HashS
                     .element_names
                     .push((name.clone(), namespace_uri.clone()));
             }
-            collect_vocab(p, vocab, visiting);
+            collect_vocab(model, p, vocab, visiting);
         }
         Pattern::Attribute(nc, p, _, _) => {
             if let NameClass::Named {
@@ -50,39 +55,37 @@ fn collect_vocab(pattern: &Pattern, vocab: &mut Vocabulary, visiting: &mut HashS
             {
                 vocab.attr_names.push((name.clone(), namespace_uri.clone()));
             }
-            collect_vocab(p, vocab, visiting);
+            collect_vocab(model, p, vocab, visiting);
         }
         Pattern::Choice(branches, _) => {
             for b in branches {
-                collect_vocab(b, vocab, visiting);
+                collect_vocab(model, b, vocab, visiting);
             }
         }
         Pattern::Group(pats, _) | Pattern::Interleave(pats, _) => {
             for p in pats {
-                collect_vocab(p, vocab, visiting);
+                collect_vocab(model, p, vocab, visiting);
             }
         }
         Pattern::ZeroOrMore(p, _)
         | Pattern::OneOrMore(p, _)
         | Pattern::Optional(p, _)
         | Pattern::Mixed(p, _)
-        | Pattern::List(p, _) => collect_vocab(p, vocab, visiting),
+        | Pattern::List(p, _) => collect_vocab(model, p, vocab, visiting),
         Pattern::Ref(_, _, pat_ref) => {
-            let ptr = pat_ref.0.as_ptr() as usize;
+            let ptr = *pat_ref;
             if visiting.contains(&ptr) {
                 return;
             }
             visiting.insert(ptr);
-            let borrow = pat_ref.0.borrow();
-            if let Some(rule) = borrow.as_ref() {
-                collect_vocab(rule.pattern(), vocab, visiting);
+            if let Some(rule) = model.get(ptr) {
+                collect_vocab(model, rule.pattern(), vocab, visiting);
             }
-            drop(borrow);
             visiting.remove(&ptr);
         }
         Pattern::DatatypeName {
             except: Some(e), ..
-        } => collect_vocab(e, vocab, visiting),
+        } => collect_vocab(model, e, vocab, visiting),
         Pattern::Empty(_)
         | Pattern::Text(_)
         | Pattern::NotAllowed(_)

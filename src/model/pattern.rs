@@ -1,7 +1,4 @@
-use std::cell::RefCell;
-use std::fmt;
 use std::ops::Range;
-use std::rc::Rc;
 
 pub type Span = Range<usize>;
 
@@ -84,18 +81,56 @@ impl Pattern {
     }
 }
 
-// Factored out from Pattern primarily to avoid infinite recursion in Debug impl
-#[derive(Clone)]
-pub struct PatRef(pub Rc<RefCell<Option<DefineRule>>>);
-impl fmt::Debug for PatRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
-        let mut d = f.debug_tuple("PatRef");
-        if self.0.borrow().is_some() {
-            d.field(&"Some(...)")
-        } else {
-            d.field(&"None")
-        }
-        .finish()
+/// Identifies a definition within a [`Model`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PatRef(pub(crate) u32);
+
+impl PatRef {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// A compiled schema: the definitions that [`Pattern::Ref`]s point into, and the start rule.
+#[derive(Debug)]
+pub struct Model {
+    defines: Vec<Option<DefineRule>>,
+    start: PatRef,
+}
+
+impl Model {
+    pub(crate) fn new(defines: Vec<Option<DefineRule>>, start: PatRef) -> Model {
+        Model { defines, start }
+    }
+
+    pub fn start(&self) -> PatRef {
+        self.start
+    }
+
+    pub fn start_rule(&self) -> &DefineRule {
+        &self[self.start]
+    }
+
+    /// The definition `r` names, or `None` for a slot that holds no definition.
+    pub fn get(&self, r: PatRef) -> Option<&DefineRule> {
+        self.defines.get(r.index()).and_then(Option::as_ref)
+    }
+
+    /// The number of definition slots; every `PatRef` in the model has a lower index.
+    pub fn len(&self) -> usize {
+        self.defines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.defines.is_empty()
+    }
+}
+
+impl std::ops::Index<PatRef> for Model {
+    type Output = DefineRule;
+
+    fn index(&self, r: PatRef) -> &DefineRule {
+        self.get(r).expect("reference to an undefined definition")
     }
 }
 

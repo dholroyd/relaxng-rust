@@ -1,4 +1,4 @@
-use crate::model::Pattern;
+use crate::model::{Model, Pattern};
 use arbitrary::Unstructured;
 use std::collections::HashMap;
 
@@ -74,6 +74,7 @@ impl Output {
 ///
 /// When `u` runs out of bytes, falls back to minimum-cost completions.
 pub fn generate_pattern(
+    model: &Model,
     pattern: &Pattern,
     u: &mut Unstructured,
     fuel: usize,
@@ -114,7 +115,7 @@ pub fn generate_pattern(
             };
 
             if let Some(branch) = chosen {
-                generate_pattern(branch, u, fuel, analysis, vocab)
+                generate_pattern(model, branch, u, fuel, analysis, vocab)
             } else {
                 Output::default()
             }
@@ -131,7 +132,7 @@ pub fn generate_pattern(
                     .map(|pp| analysis.min_fuel(pp))
                     .fold(0, |a, b| a.saturating_add(b));
                 let this_fuel = remaining_fuel.saturating_sub(reserved);
-                let sub = generate_pattern(p, u, this_fuel, analysis, vocab);
+                let sub = generate_pattern(model, p, u, this_fuel, analysis, vocab);
                 // Deduct used fuel (approximate: use min_fuel as the "used" amount)
                 let used = analysis.min_fuel(p).min(remaining_fuel);
                 remaining_fuel = remaining_fuel.saturating_sub(used);
@@ -147,7 +148,7 @@ pub fn generate_pattern(
             let mut all_children: Vec<Vec<XmlContent>> = Vec::new();
 
             for p in patterns {
-                let sub = generate_pattern(p, u, fuel, analysis, vocab);
+                let sub = generate_pattern(model, p, u, fuel, analysis, vocab);
                 all_attrs.extend(sub.attrs);
                 all_children.push(sub.children);
             }
@@ -179,7 +180,7 @@ pub fn generate_pattern(
             }
             let take = u.arbitrary::<bool>().unwrap_or(false);
             if take {
-                generate_pattern(p, u, fuel, analysis, vocab)
+                generate_pattern(model, p, u, fuel, analysis, vocab)
             } else {
                 Output::default()
             }
@@ -194,7 +195,7 @@ pub fn generate_pattern(
             let count = u.int_in_range(0usize..=max_reps).unwrap_or(0);
             let mut output = Output::default();
             for _ in 0..count {
-                output.merge(generate_pattern(p, u, fuel, analysis, vocab));
+                output.merge(generate_pattern(model, p, u, fuel, analysis, vocab));
             }
             output
         }
@@ -205,7 +206,7 @@ pub fn generate_pattern(
             let count = u.int_in_range(1usize..=max_reps).unwrap_or(1);
             let mut output = Output::default();
             for _ in 0..count {
-                output.merge(generate_pattern(p, u, fuel, analysis, vocab));
+                output.merge(generate_pattern(model, p, u, fuel, analysis, vocab));
             }
             output
         }
@@ -216,7 +217,8 @@ pub fn generate_pattern(
             }
             let (local_name, namespace_uri) = pick_name(nc, u, vocab, NameContext::Element)
                 .unwrap_or_else(|_| ("elem".to_string(), String::new()));
-            let mut content = generate_pattern(p, u, fuel.saturating_sub(1), analysis, vocab);
+            let mut content =
+                generate_pattern(model, p, u, fuel.saturating_sub(1), analysis, vocab);
             // XML does not allow two attributes with the same expanded name on one element.
             // Deduplicate by (local_name, namespace_uri), keeping the first occurrence.
             let mut seen = std::collections::HashSet::new();
@@ -234,7 +236,7 @@ pub fn generate_pattern(
         Pattern::Attribute(nc, p, _, _) => {
             let (local_name, namespace_uri) = pick_name(nc, u, vocab, NameContext::Attribute)
                 .unwrap_or_else(|_| ("attr".to_string(), String::new()));
-            let value = generate_text_value(p, u, fuel, analysis);
+            let value = generate_text_value(model, p, u, fuel, analysis);
             Output::attr(XmlAttr {
                 namespace_uri,
                 local_name,
@@ -244,7 +246,7 @@ pub fn generate_pattern(
 
         Pattern::Mixed(p, _) => {
             // Generate p; text nodes are allowed to appear alongside elements
-            let mut sub = generate_pattern(p, u, fuel, analysis, vocab);
+            let mut sub = generate_pattern(model, p, u, fuel, analysis, vocab);
             // Optionally prepend/append some text
             if u.arbitrary::<bool>().unwrap_or(false) {
                 let t = gen_short_ascii(u);
@@ -255,15 +257,21 @@ pub fn generate_pattern(
 
         Pattern::List(p, _) => {
             // The content of p should produce text; join multiple items with spaces
-            let inner = generate_text_value(p, u, fuel, analysis);
+            let inner = generate_text_value(model, p, u, fuel, analysis);
             Output::text(inner)
         }
 
         Pattern::Ref(_, _, pat_ref) => {
-            let borrow = pat_ref.0.borrow();
-            if let Some(rule) = borrow.as_ref() {
+            if let Some(rule) = model.get(*pat_ref) {
                 // fuel-1 guarantees termination for cyclic schemas
-                generate_pattern(rule.pattern(), u, fuel.saturating_sub(1), analysis, vocab)
+                generate_pattern(
+                    model,
+                    rule.pattern(),
+                    u,
+                    fuel.saturating_sub(1),
+                    analysis,
+                    vocab,
+                )
             } else {
                 Output::default()
             }
@@ -273,6 +281,7 @@ pub fn generate_pattern(
 
 /// Generate a string value for patterns that appear as attribute values or list content.
 fn generate_text_value(
+    model: &Model,
     pattern: &Pattern,
     u: &mut Unstructured,
     fuel: usize,
@@ -293,26 +302,25 @@ fn generate_text_value(
                 .copied()
                 .or_else(|| branches.first());
             chosen
-                .map(|b| generate_text_value(b, u, fuel, analysis))
+                .map(|b| generate_text_value(model, b, u, fuel, analysis))
                 .unwrap_or_default()
         }
         Pattern::Optional(p, _) => {
             let take = u.arbitrary::<bool>().unwrap_or(false);
             if take {
-                generate_text_value(p, u, fuel, analysis)
+                generate_text_value(model, p, u, fuel, analysis)
             } else {
                 String::new()
             }
         }
         Pattern::Group(pats, _) => pats
             .iter()
-            .map(|p| generate_text_value(p, u, fuel, analysis))
+            .map(|p| generate_text_value(model, p, u, fuel, analysis))
             .collect::<Vec<_>>()
             .join(""),
         Pattern::Ref(_, _, pat_ref) => {
-            let borrow = pat_ref.0.borrow();
-            if let Some(rule) = borrow.as_ref() {
-                generate_text_value(rule.pattern(), u, fuel.saturating_sub(1), analysis)
+            if let Some(rule) = model.get(*pat_ref) {
+                generate_text_value(model, rule.pattern(), u, fuel.saturating_sub(1), analysis)
             } else {
                 String::new()
             }

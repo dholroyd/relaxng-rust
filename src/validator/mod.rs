@@ -11,10 +11,9 @@ mod schema;
 
 use crate::model;
 use crate::xml_whitespace::is_all_xml_whitespace;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::Range;
-use std::rc::Rc;
 use xml_syntax_reader::Span;
 
 pub use coverage::{CoverageReport, TrackablePattern};
@@ -483,10 +482,7 @@ pub struct Validator<S> {
 }
 
 impl<S: Sink> Validator<S> {
-    pub fn new(
-        model: Rc<RefCell<Option<model::DefineRule>>>,
-        sink: S,
-    ) -> Result<Validator<S>, ValidatorError> {
+    pub fn new(model: &model::Model, sink: S) -> Result<Validator<S>, ValidatorError> {
         Ok(Validator {
             engine: Engine::new(model, sink)?,
             parser: infoset::PushParser::new(),
@@ -496,7 +492,7 @@ impl<S: Sink> Validator<S> {
 
     /// Create a validator with coverage tracking enabled.
     pub fn new_with_coverage(
-        model: Rc<RefCell<Option<model::DefineRule>>>,
+        model: &model::Model,
         sink: S,
     ) -> Result<Validator<S>, ValidatorError> {
         let mut v = Self::new(model, sink)?;
@@ -664,11 +660,8 @@ struct Engine<S> {
 }
 
 impl<S: Sink> Engine<S> {
-    fn new(
-        model: Rc<RefCell<Option<model::DefineRule>>>,
-        sink: S,
-    ) -> Result<Engine<S>, ValidatorError> {
-        let (schema, start) = build_schema(&model).map_err(ValidatorError::Schema)?;
+    fn new(model: &model::Model, sink: S) -> Result<Engine<S>, ValidatorError> {
+        let (schema, start) = build_schema(model).map_err(ValidatorError::Schema)?;
         Ok(Engine {
             schema,
             start,
@@ -1735,7 +1728,7 @@ impl<S: Sink> Handler for Engine<S> {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::DefineRule;
+    use crate::model::Model;
     use crate::model::{Compiler, Files, RelaxError, Syntax};
     use crate::validator::{Explainer, Validator, ValidatorError};
     use assert_matches::assert_matches;
@@ -1752,15 +1745,15 @@ mod tests {
     }
 
     impl Case {
-        fn new(model: Rc<RefCell<Option<DefineRule>>>) -> Case {
+        fn new(model: &Model) -> Case {
             Self::build(model, false)
         }
 
-        fn with_coverage(model: Rc<RefCell<Option<DefineRule>>>) -> Case {
+        fn with_coverage(model: &Model) -> Case {
             Self::build(model, true)
         }
 
-        fn build(model: Rc<RefCell<Option<DefineRule>>>, coverage: bool) -> Case {
+        fn build(model: &Model, coverage: bool) -> Case {
             let errors = Rc::new(RefCell::new(vec![]));
             let sink = errors.clone();
             let sink: BoxedSink = Box::new(move |_: &Explainer<'_>, err| {
@@ -1829,7 +1822,7 @@ mod tests {
     use std::path::Path;
 
     struct Fixture {
-        schema: std::rc::Rc<std::cell::RefCell<Option<DefineRule>>>,
+        schema: Model,
     }
     impl Fixture {
         fn correct(schema: &str) -> Fixture {
@@ -1857,12 +1850,12 @@ mod tests {
                 }
             };
             Fixture {
-                schema: schema.start,
+                schema: schema.model,
             }
         }
 
         fn valid(&self, xml: &str) {
-            let mut v = Case::new(self.schema.clone());
+            let mut v = Case::new(&self.schema);
             if let Err(errors) = v.validate_all(xml.as_bytes()) {
                 for err in &errors {
                     emit(
@@ -1879,7 +1872,7 @@ mod tests {
         }
 
         fn valid_with_coverage(&self, xml: &str) -> super::CoverageReport {
-            let mut v = Case::with_coverage(self.schema.clone());
+            let mut v = Case::with_coverage(&self.schema);
             if let Err(errors) = v.validate_all(xml.as_bytes()) {
                 for err in &errors {
                     emit(
@@ -1897,7 +1890,7 @@ mod tests {
         }
 
         fn invalid(&self, xml: &str) {
-            let mut v = Case::new(self.schema.clone());
+            let mut v = Case::new(&self.schema);
             if v.validate_all(xml.as_bytes()).is_ok() {
                 panic!("Invalid input was accepted by the validator")
             }
@@ -1929,7 +1922,7 @@ mod tests {
             }
         };
 
-        let mut v = Case::new(schema.start);
+        let mut v = Case::new(&schema.model);
         println!("====");
         v.engine.schema.d(v.engine.current_step).unwrap();
         println!("====");
@@ -1955,7 +1948,7 @@ mod tests {
     /// Validate `doc` to the end, collecting every error.
     fn all_errors(schema: &str, doc: &str) -> Vec<Reported> {
         let f = Fixture::correct(schema);
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let errors = v.validate_all(doc.as_bytes()).err().unwrap_or_default();
         errors
             .into_iter()
@@ -2081,7 +2074,7 @@ mod tests {
         let f = Fixture::correct(
             "start = element root { element a { attribute x { text } }, element b { empty } }",
         );
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let doc = br#"<root><a y="1"/><b/></root>"#;
         assert_eq!(v.feed(doc), Ok(doc.len()));
         // Checked before `finish`, which resets it for the next document
@@ -2161,7 +2154,7 @@ mod tests {
     fn compiled_flags_agree_with_operands() {
         use super::schema::{Pat, PatFlags};
         let f = Fixture::correct(SELF_REFERENCING_NULLABLE);
-        let c = Case::new(f.schema.clone());
+        let c = Case::new(&f.schema);
         let inner = c.engine.schema.inner.borrow();
         let flags = |id: super::schema::PatId| inner.patterns[id.0 as usize].flags();
         for (i, p) in inner.patterns.iter().enumerate() {
@@ -2268,7 +2261,7 @@ mod tests {
         let out = Rc::new(RefCell::new(vec![]));
         let sink_out = out.clone();
         let source = doc.as_bytes().to_vec();
-        let mut v = Validator::new(f.schema.clone(), move |e: &Explainer<'_>, err| {
+        let mut v = Validator::new(&f.schema, move |e: &Explainer<'_>, err| {
             let (_, d) = e.diagnostic("doc".to_string(), &source, &err);
             let span = match &err {
                 ValidatorError::NotAllowed { span, .. }
@@ -2551,7 +2544,7 @@ mod tests {
     #[test]
     fn sink_receives_fatal_error_last() {
         let f = Fixture::correct("start = element root { element a { empty } }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let errors = v
             .validate_all(b"<root>text<a/>&undefined;</root>")
             .unwrap_err();
@@ -2568,7 +2561,7 @@ mod tests {
         let f = Fixture::correct("start = element root { empty }");
         let doc = b"<root/>trailing";
 
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let errors = v.validate_all(doc).unwrap_err();
         assert_eq!(errors.len(), 1, "got {errors:?}");
         assert_matches!(
@@ -2576,7 +2569,7 @@ mod tests {
             super::ValidatorError::OutsideRootElement { kind: "text", .. }
         );
 
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let errors = match crate::validator::validate_reader(&mut v.v, &doc[..]) {
             Ok(()) => vec![],
             Err(super::ReadError::Invalid) => v.errors.take(),
@@ -2632,7 +2625,7 @@ mod tests {
         ];
         let f = Fixture::correct(schema);
         for doc in docs {
-            let mut v = Case::new(f.schema.clone());
+            let mut v = Case::new(&f.schema);
             let whole = crate::validator::validate_slice(&mut v.v, doc);
             let expected = (whole, format!("{:?}", v.errors.take()));
             for size in 1..=doc.len().max(1) {
@@ -2649,7 +2642,7 @@ mod tests {
     #[test]
     fn push_validation_reports_invalid_before_the_end() {
         let f = Fixture::correct("start = element root { element x { empty }* }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         // The buffer ends partway through a tag, which is left for the next call
         assert_eq!(v.feed(b"<root><x/><y"), Ok(10));
         assert!(!v.is_invalid());
@@ -2672,7 +2665,7 @@ mod tests {
     #[test]
     fn push_validation_ignores_input_after_fatal_error() {
         let f = Fixture::correct("start = element root { empty }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         assert_eq!(v.feed(b"<root></wrong>"), Err(super::Invalid));
         assert_eq!(v.feed(b"<more"), Err(super::Invalid));
         assert_eq!(v.finish(b"<more"), Err(super::Invalid));
@@ -2690,7 +2683,7 @@ mod tests {
             }
         }
         let f = Fixture::correct("start = element root { empty }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         assert_matches!(
             crate::validator::validate_reader(&mut v.v, Failing),
             Err(super::ReadError::Io(_))
@@ -2703,7 +2696,7 @@ mod tests {
         // Unlike text and attribute values, which are passed on in pieces, a name must be read
         // whole
         let f = Fixture::correct("start = element * { empty }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let doc = format!("<{}/>", "x".repeat(100));
         assert_matches!(
             crate::validator::validate_reader_with_capacity(&mut v.v, &mut doc.as_bytes(), 64),
@@ -2715,7 +2708,7 @@ mod tests {
     /// Validates `doc`, which is expected to be well-formed, against `schema`.
     fn validate_doc(schema: &str, doc: &str) -> Result<(), Vec<crate::validator::ValidatorError>> {
         let f = Fixture::correct(schema);
-        Case::new(f.schema.clone()).validate_all(doc.as_bytes())
+        Case::new(&f.schema).validate_all(doc.as_bytes())
     }
 
     #[test]
@@ -2869,7 +2862,7 @@ mod tests {
     #[test]
     fn attribute_value_read_in_pieces_is_limited() {
         let f = Fixture::correct("start = element r { attribute v { text } }");
-        let mut case = Case::new(f.schema.clone());
+        let mut case = Case::new(&f.schema);
         let doc = format!(
             r#"<r v="{}"/>"#,
             "x".repeat(super::infoset::MAX_ATTRIBUTE_VALUE + 1)
@@ -2886,10 +2879,8 @@ mod tests {
     #[test]
     fn valid_document_reports_nothing_to_sink() {
         let f = Fixture::correct("start = element root { empty }");
-        let mut v = Validator::new(f.schema.clone(), |_: &_, err| {
-            panic!("unexpected error {err:?}")
-        })
-        .unwrap();
+        let mut v =
+            Validator::new(&f.schema, |_: &_, err| panic!("unexpected error {err:?}")).unwrap();
         assert!(crate::validator::validate_reader(&mut v, &b"<root/>"[..]).is_ok());
     }
 
@@ -3226,7 +3217,7 @@ mod tests {
         let f = Fixture::correct(schema);
 
         let xml = "<root xmlns=\"urn:foo\"><wrong xmlns=\"urn:bar\">text</wrong></root>";
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let (_, diagnostics) = first_diagnostics(&mut v, xml.as_bytes());
         let messages: Vec<_> = diagnostics.iter().map(|d| d.message.as_str()).collect();
         assert!(
@@ -3241,7 +3232,7 @@ mod tests {
         let f = Fixture::correct(schema);
 
         let xml = "<root><wrong>text</wrong></root>";
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let (_, diagnostics) = first_diagnostics(&mut v, xml.as_bytes());
         let messages: Vec<_> = diagnostics.iter().map(|d| d.message.as_str()).collect();
         assert!(
@@ -3255,7 +3246,7 @@ mod tests {
     #[test]
     fn coverage_disabled_by_default() {
         let f = Fixture::correct("start = element a { empty }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         v.validate_all(b"<a/>").unwrap();
         assert!(v.coverage_report().is_none());
     }
@@ -3265,7 +3256,7 @@ mod tests {
         // Schema accepts any element name, but "b!ad" is not a valid XML NCName
         // (xml-syntax-reader accepts '!' in names since it's not a name-terminator)
         let f = Fixture::correct("start = element * { empty }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let err = v.validate_all(b"<b!ad/>").unwrap_err().remove(0);
         assert_matches!(
             err,
@@ -3281,7 +3272,7 @@ mod tests {
         // "1bad" starts with a digit — rejected by xml-syntax-reader as ExpectedName,
         // which the validator maps to InvalidName (not Xml error)
         let f = Fixture::correct("start = element a { empty }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let err = v.validate_all(b"<1bad/>").unwrap_err().remove(0);
         assert_matches!(err, super::ValidatorError::InvalidName { .. });
     }
@@ -3293,7 +3284,7 @@ mod tests {
         let f = Fixture::correct(
             "start = element a { attribute x { text }, attribute * - x { text }* }",
         );
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let err = v
             .validate_all(b"<a x=\"v\" b@d=\"x\"/>")
             .unwrap_err()
@@ -3322,7 +3313,7 @@ mod tests {
                 doc += &format!(r#"<e{i} a{i}="v" p:b{i}="v"/><p:f{i}/><known/>"#);
             }
             doc += "</root>";
-            let mut v = Case::new(f.schema.clone());
+            let mut v = Case::new(&f.schema);
             v.validate_all(doc.as_bytes()).unwrap();
             let inner = v.engine.schema.inner.borrow();
             (
@@ -3336,7 +3327,7 @@ mod tests {
     #[test]
     fn duplicate_attribute_rejected() {
         let f = Fixture::correct("start = element a { attribute x { text } }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let err = v
             .validate_all(b"<a x=\"1\" x=\"2\"/>")
             .unwrap_err()
@@ -3347,7 +3338,7 @@ mod tests {
     #[test]
     fn duplicate_expanded_attribute_name_rejected() {
         let f = Fixture::correct("start = element e { attribute * { text }* }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let doc = b"<e xmlns:a=\"u\" xmlns:b=\"u\" a:x=\"1\" b:x=\"2\"/>";
         let err = v.validate_all(doc).unwrap_err().remove(0);
         assert_matches!(
@@ -3359,7 +3350,7 @@ mod tests {
     #[test]
     fn same_local_name_in_different_namespaces_accepted() {
         let f = Fixture::correct("start = element e { attribute * { text }* }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         v.validate_all(b"<e xmlns:a=\"u\" xmlns:b=\"v\" x=\"0\" a:x=\"1\" b:x=\"2\"/>")
             .unwrap();
     }
@@ -3367,7 +3358,7 @@ mod tests {
     #[test]
     fn duplicate_xmlns_rejected() {
         let f = Fixture::correct("default namespace = \"urn:x\" start = element a { empty }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let err = v
             .validate_all(b"<a xmlns=\"urn:x\" xmlns=\"urn:y\"/>")
             .unwrap_err()
@@ -3378,7 +3369,7 @@ mod tests {
     #[test]
     fn mismatched_end_tag_rejected() {
         let f = Fixture::correct("start = element a { empty }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let err = v.validate_all(b"<a></b>").unwrap_err().remove(0);
         assert_matches!(
             err,
@@ -3391,7 +3382,7 @@ mod tests {
     fn end_tag_prefix_must_match() {
         // The names must match literally, even when both prefixes are bound to the same URI.
         let f = Fixture::correct("namespace x = \"urn:x\" start = element x:a { empty }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let err = v
             .validate_all(b"<p:a xmlns:p=\"urn:x\" xmlns:q=\"urn:x\"></q:a>")
             .unwrap_err()
@@ -3402,7 +3393,7 @@ mod tests {
     #[test]
     fn stray_end_tag_rejected() {
         let f = Fixture::correct("start = element a { empty }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let errs = v.validate_all(b"<a/></a>").unwrap_err();
         assert_matches!(
             errs.last(),
@@ -3413,7 +3404,7 @@ mod tests {
     #[test]
     fn unclosed_element_rejected() {
         let f = Fixture::correct("start = element a { element b { empty } }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let err = v.validate_all(b"<a><b>").unwrap_err().remove(0);
         assert_matches!(
             err,
@@ -3425,7 +3416,7 @@ mod tests {
     fn missing_root_element_rejected() {
         let f = Fixture::correct("start = element a { empty }");
         for doc in ["", " \n", "<?xml version=\"1.0\"?><!-- c -->"] {
-            let mut v = Case::new(f.schema.clone());
+            let mut v = Case::new(&f.schema);
             let err = v.validate_all(doc.as_bytes()).unwrap_err().remove(0);
             assert_matches!(err, super::ValidatorError::MissingRootElement, "{doc:?}");
         }
@@ -3443,7 +3434,7 @@ mod tests {
             ("<a/>&#32;", "reference"),
             ("<a/><![CDATA[]]>", "CDATA section"),
         ] {
-            let mut v = Case::new(f.schema.clone());
+            let mut v = Case::new(&f.schema);
             let err = v.validate_all(doc.as_bytes()).unwrap_err().remove(0);
             assert_matches!(
                 err,
@@ -3456,7 +3447,7 @@ mod tests {
     #[test]
     fn misc_outside_root_accepted() {
         let f = Fixture::correct("start = element a { empty }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         v.validate_all(b"<?xml version=\"1.0\"?>\n<!-- c --> <?pi?>\r\n<a/>\t<!-- c --><?pi?>\n")
             .unwrap();
     }
@@ -3476,7 +3467,7 @@ mod tests {
             ("<a><b/><!DOCTYPE a></a>", "misplaced doctype", 7..18),
         ];
         for (doc, expected, expected_span) in cases {
-            let mut v = Case::new(f.schema.clone());
+            let mut v = Case::new(&f.schema);
             let err = v.validate_all(doc.as_bytes()).unwrap_err().remove(0);
             let (kind, span) = match &err {
                 ValidatorError::UnsupportedXmlVersion { span, .. } => ("version", span),
@@ -3490,7 +3481,7 @@ mod tests {
             };
             assert_eq!((kind, span.clone()), (expected, expected_span), "{doc:?}");
         }
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let err = v
             .validate_all(b"<?xml version='9.9'?><a/>")
             .unwrap_err()
@@ -3509,7 +3500,7 @@ mod tests {
             "<?xml version=\"1.0\"?>\n<!-- c -->\n<!DOCTYPE a>\n<?pi?>\n<a/>",
             "<!DOCTYPE a [ <!ELEMENT a EMPTY> ]><a/>",
         ] {
-            let mut v = Case::new(f.schema.clone());
+            let mut v = Case::new(&f.schema);
             v.validate_all(doc.as_bytes())
                 .unwrap_or_else(|e| panic!("{doc:?}: {e:?}"));
         }
@@ -3518,7 +3509,7 @@ mod tests {
     #[test]
     fn validator_reusable_after_each_document() {
         let f = Fixture::correct("start = element a { element b { empty } }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         v.validate_all(b"<a><b/></a>").unwrap();
         v.validate_all(b"<a><b/></a>").unwrap();
         v.validate_all(b"<a><b>").unwrap_err();
@@ -3529,7 +3520,7 @@ mod tests {
     fn invalid_utf8_in_text_rejected() {
         // Schema permits any text — we must still reject malformed UTF-8.
         let f = Fixture::correct("start = element a { text }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         // 0xC0 is an invalid UTF-8 lead byte (overlong encoding).
         let bad = b"<a>hello\xC0world</a>";
         let err = v.validate_all(bad).unwrap_err().remove(0);
@@ -3541,7 +3532,7 @@ mod tests {
         // the validator ignores the content entirely when matching `text`;
         // invalid UTF-8 must still be reported, as the document is not well-formed
         let f = Fixture::correct("start = element a { text }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         // Lone continuation byte — invalid UTF-8.
         let bad = b"<a>\x80</a>";
         let err = v.validate_all(bad).unwrap_err().remove(0);
@@ -3551,7 +3542,7 @@ mod tests {
     #[test]
     fn invalid_utf8_in_cdata_rejected() {
         let f = Fixture::correct("start = element a { text }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let bad = b"<a><![CDATA[\xFF]]></a>";
         let err = v.validate_all(bad).unwrap_err().remove(0);
         assert_matches!(
@@ -3565,7 +3556,7 @@ mod tests {
 
     fn first_error(doc: &[u8]) -> super::ValidatorError {
         let f = Fixture::correct("start = element a { attribute * { text }*, text }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         v.validate_all(doc).unwrap_err().remove(0)
     }
 
@@ -3636,7 +3627,7 @@ mod tests {
     fn invalid_utf8_in_attribute_value_rejected() {
         // Schema accepts any text in attribute — must still reject malformed UTF-8.
         let f = Fixture::correct("start = element a { attribute x { text } }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let bad = b"<a x=\"hi\xC0there\"/>";
         let err = v.validate_all(bad).unwrap_err().remove(0);
         assert_matches!(
@@ -3653,7 +3644,7 @@ mod tests {
         // xmlns URI is an attribute value — bad UTF-8 must be rejected even
         // though no schema URI comparison would ever hit it.
         let f = Fixture::correct("start = element a { empty }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let bad = b"<a xmlns:foo=\"urn:\xFFbad\"/>";
         let err = v.validate_all(bad).unwrap_err().remove(0);
         assert_matches!(
@@ -3684,7 +3675,7 @@ mod tests {
     #[test]
     fn spans_after_byte_order_mark_are_offsets_in_the_document() {
         let f = Fixture::correct("start = element a { empty }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let err = v.validate_all(b"\xEF\xBB\xBF<b/>").unwrap_err().remove(0);
         let span = match err {
             super::ValidatorError::NotAllowed { span, .. } => span,
@@ -3705,7 +3696,7 @@ mod tests {
     #[test]
     fn other_declared_encodings_rejected() {
         let f = Fixture::correct("start = element a { text }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         // Rejected even though this content reads the same as UTF-8
         let doc = b"<?xml version='1.0' encoding='ISO-8859-1'?><a>x</a>";
         let errors = v.validate_all(doc).unwrap_err();
@@ -3723,7 +3714,7 @@ mod tests {
         // When buffered text is rejected, the error span should cover the text
         // run, not the surrounding element.
         let f = Fixture::correct("start = element a { empty }");
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         let xml = b"<a>nope</a>";
         let err = v.validate_all(xml).unwrap_err().remove(0);
         let span = match err {
@@ -3812,7 +3803,7 @@ mod tests {
         let f = Fixture::correct(
             "start = element s { (xsd:string { length = \"1\" }, attribute a { xsd:string { length = \"1\" } }) }",
         );
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         assert!(v.validate_all(br#"<s a=" "> </s>"#).is_ok());
         assert!(v.validate_all(br#"<s a=" ">  </s>"#).is_err());
         assert!(v.validate_all(br#"<s a="  "> </s>"#).is_err());
@@ -3881,7 +3872,7 @@ mod tests {
     /// The errors from validating `xml` against `schema`, rendered for comparison.
     fn text_errors(schema: &str, xml: &str) -> Vec<String> {
         let f = Fixture::correct(schema);
-        let mut v = Case::new(f.schema.clone());
+        let mut v = Case::new(&f.schema);
         match v.validate_all(xml.as_bytes()) {
             Ok(()) => vec![],
             Err(errors) => errors.iter().map(|e| format!("{e:?}")).collect(),
@@ -3943,7 +3934,7 @@ mod tests {
         let mut wrong = vec![];
         for &(content, doc, valid) in cases {
             let f = Fixture::correct(&format!("start = element r {{ {content} }}"));
-            let mut v = Case::new(f.schema.clone());
+            let mut v = Case::new(&f.schema);
             if v.validate_all(doc.as_bytes()).is_ok() != valid {
                 wrong.push(format!("{content}  {doc}  should be valid: {valid}"));
             }

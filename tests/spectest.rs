@@ -168,7 +168,7 @@ fn run_test(test_case: TestCase) -> Result<(), Failed> {
 
             for (i, doc) in valid.iter().enumerate() {
                 let mut errors = vec![];
-                let mut v = Validator::new(result.start.clone(), |_: &_, err| {
+                let mut v = Validator::new(&result.model, |_: &_, err| {
                     errors.push(err);
                 })
                 .unwrap();
@@ -186,7 +186,7 @@ fn run_test(test_case: TestCase) -> Result<(), Failed> {
             }
 
             for (i, doc) in invalid.iter().enumerate() {
-                let mut v = Validator::new(result.start.clone(), |_: &_, _| {}).unwrap();
+                let mut v = Validator::new(&result.model, |_: &_, _| {}).unwrap();
                 if validate_slice(&mut v, doc.as_bytes()).is_ok() {
                     let schema = resources.get("correct.rng").unwrap();
                     return Err(format!(

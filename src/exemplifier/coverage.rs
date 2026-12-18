@@ -6,10 +6,8 @@
 //! branch and each Optional-taken path, we produce one document where that specific
 //! decision is forced, and all other decisions use the minimum-cost default.
 
-use crate::model::{DefineRule, Pattern};
-use std::cell::RefCell;
+use crate::model::{Model, PatRef, Pattern};
 use std::collections::HashSet;
-use std::rc::Rc;
 
 use crate::exemplifier::analysis::Analysis;
 use crate::exemplifier::datatypes::generate_datatype_value;
@@ -19,6 +17,7 @@ use crate::exemplifier::names::{NameContext, Vocabulary};
 /// A generator that follows a pre-determined sequence of branch choices,
 /// using minimum-cost defaults for any decisions not in the tape.
 struct TapeGen<'a> {
+    model: &'a Model,
     analysis: &'a Analysis,
     vocab: &'a Vocabulary,
     /// Tape of decisions: each entry is a branch index (for Choice) or 0/1 (for Optional).
@@ -28,8 +27,15 @@ struct TapeGen<'a> {
 }
 
 impl<'a> TapeGen<'a> {
-    fn new(analysis: &'a Analysis, vocab: &'a Vocabulary, tape: Vec<usize>, _fuel: usize) -> Self {
+    fn new(
+        model: &'a Model,
+        analysis: &'a Analysis,
+        vocab: &'a Vocabulary,
+        tape: Vec<usize>,
+        _fuel: usize,
+    ) -> Self {
         TapeGen {
+            model,
             analysis,
             vocab,
             tape,
@@ -52,7 +58,7 @@ impl<'a> TapeGen<'a> {
         &mut self,
         pattern: &Pattern,
         fuel: usize,
-        visiting: &mut HashSet<usize>,
+        visiting: &mut HashSet<PatRef>,
     ) -> Output {
         match pattern {
             Pattern::Empty(_) => Output::default(),
@@ -195,18 +201,16 @@ impl<'a> TapeGen<'a> {
             }
 
             Pattern::Ref(_, _, pat_ref) => {
-                let ptr = pat_ref.0.as_ptr() as usize;
+                let ptr = *pat_ref;
                 if visiting.contains(&ptr) || fuel == 0 {
                     return Output::default();
                 }
                 visiting.insert(ptr);
-                let borrow = pat_ref.0.borrow();
-                let result = if let Some(rule) = borrow.as_ref() {
+                let result = if let Some(rule) = self.model.get(ptr) {
                     self.generate(rule.pattern(), fuel.saturating_sub(1), visiting)
                 } else {
                     Output::default()
                 };
-                drop(borrow);
                 visiting.remove(&ptr);
                 result
             }
@@ -217,7 +221,7 @@ impl<'a> TapeGen<'a> {
         &mut self,
         pattern: &Pattern,
         fuel: usize,
-        visiting: &mut HashSet<usize>,
+        visiting: &mut HashSet<PatRef>,
     ) -> String {
         match pattern {
             Pattern::Text(_) => gen_short_ascii_det(self.pos),
@@ -242,18 +246,16 @@ impl<'a> TapeGen<'a> {
                 .collect::<Vec<_>>()
                 .join(""),
             Pattern::Ref(_, _, pat_ref) => {
-                let ptr = pat_ref.0.as_ptr() as usize;
+                let ptr = *pat_ref;
                 if visiting.contains(&ptr) || fuel == 0 {
                     return String::new();
                 }
                 visiting.insert(ptr);
-                let borrow = pat_ref.0.borrow();
-                let result = if let Some(rule) = borrow.as_ref() {
+                let result = if let Some(rule) = self.model.get(ptr) {
                     self.text_value(rule.pattern(), fuel.saturating_sub(1), visiting)
                 } else {
                     String::new()
                 };
-                drop(borrow);
                 visiting.remove(&ptr);
                 result
             }
@@ -264,36 +266,37 @@ impl<'a> TapeGen<'a> {
 }
 
 /// Count the number of distinct Choice/Optional decision points reachable from `pattern`.
-fn count_decisions(pattern: &Pattern, visiting: &mut HashSet<usize>) -> usize {
+fn count_decisions(model: &Model, pattern: &Pattern, visiting: &mut HashSet<PatRef>) -> usize {
     match pattern {
         Pattern::Choice(branches, _) => {
             // One decision here, plus decisions inside each branch
             1 + branches
                 .iter()
-                .map(|b| count_decisions(b, visiting))
+                .map(|b| count_decisions(model, b, visiting))
                 .sum::<usize>()
         }
-        Pattern::Optional(p, _) => 1 + count_decisions(p, visiting),
-        Pattern::ZeroOrMore(p, _) | Pattern::OneOrMore(p, _) => 1 + count_decisions(p, visiting),
-        Pattern::Group(pats, _) | Pattern::Interleave(pats, _) => {
-            pats.iter().map(|p| count_decisions(p, visiting)).sum()
+        Pattern::Optional(p, _) => 1 + count_decisions(model, p, visiting),
+        Pattern::ZeroOrMore(p, _) | Pattern::OneOrMore(p, _) => {
+            1 + count_decisions(model, p, visiting)
         }
+        Pattern::Group(pats, _) | Pattern::Interleave(pats, _) => pats
+            .iter()
+            .map(|p| count_decisions(model, p, visiting))
+            .sum(),
         Pattern::Element(_, p, _, _)
         | Pattern::Attribute(_, p, _, _)
         | Pattern::Mixed(p, _)
-        | Pattern::List(p, _) => count_decisions(p, visiting),
+        | Pattern::List(p, _) => count_decisions(model, p, visiting),
         Pattern::Ref(_, _, pat_ref) => {
-            let ptr = pat_ref.0.as_ptr() as usize;
+            let ptr = *pat_ref;
             if visiting.contains(&ptr) {
                 return 0;
             }
             visiting.insert(ptr);
-            let borrow = pat_ref.0.borrow();
-            let result = borrow
-                .as_ref()
-                .map(|rule| count_decisions(rule.pattern(), visiting))
+            let result = model
+                .get(ptr)
+                .map(|rule| count_decisions(model, rule.pattern(), visiting))
                 .unwrap_or(0);
-            drop(borrow);
             visiting.remove(&ptr);
             result
         }
@@ -302,42 +305,40 @@ fn count_decisions(pattern: &Pattern, visiting: &mut HashSet<usize>) -> usize {
 }
 
 /// Count the max number of branches in any single Choice reachable from `pattern`.
-fn max_choice_width(pattern: &Pattern, visiting: &mut HashSet<usize>) -> usize {
+fn max_choice_width(model: &Model, pattern: &Pattern, visiting: &mut HashSet<PatRef>) -> usize {
     match pattern {
         Pattern::Choice(branches, _) => {
             let here = branches.len();
             let inner = branches
                 .iter()
-                .map(|b| max_choice_width(b, visiting))
+                .map(|b| max_choice_width(model, b, visiting))
                 .max()
                 .unwrap_or(0);
             here.max(inner)
         }
-        Pattern::Optional(p, _) => 2usize.max(max_choice_width(p, visiting)),
+        Pattern::Optional(p, _) => 2usize.max(max_choice_width(model, p, visiting)),
         Pattern::ZeroOrMore(p, _) | Pattern::OneOrMore(p, _) => {
-            5usize.max(max_choice_width(p, visiting))
+            5usize.max(max_choice_width(model, p, visiting))
         }
         Pattern::Group(pats, _) | Pattern::Interleave(pats, _) => pats
             .iter()
-            .map(|p| max_choice_width(p, visiting))
+            .map(|p| max_choice_width(model, p, visiting))
             .max()
             .unwrap_or(0),
         Pattern::Element(_, p, _, _)
         | Pattern::Attribute(_, p, _, _)
         | Pattern::Mixed(p, _)
-        | Pattern::List(p, _) => max_choice_width(p, visiting),
+        | Pattern::List(p, _) => max_choice_width(model, p, visiting),
         Pattern::Ref(_, _, pat_ref) => {
-            let ptr = pat_ref.0.as_ptr() as usize;
+            let ptr = *pat_ref;
             if visiting.contains(&ptr) {
                 return 0;
             }
             visiting.insert(ptr);
-            let borrow = pat_ref.0.borrow();
-            let result = borrow
-                .as_ref()
-                .map(|rule| max_choice_width(rule.pattern(), visiting))
+            let result = model
+                .get(ptr)
+                .map(|rule| max_choice_width(model, rule.pattern(), visiting))
                 .unwrap_or(0);
-            drop(borrow);
             visiting.remove(&ptr);
             result
         }
@@ -347,22 +348,17 @@ fn max_choice_width(pattern: &Pattern, visiting: &mut HashSet<usize>) -> usize {
 
 /// Generate a minimal set of documents covering all Choice branches and Optional paths.
 pub fn coverage_tour(
-    start: &Rc<RefCell<Option<DefineRule>>>,
+    model: &Model,
     analysis: &Analysis,
     vocab: &Vocabulary,
     default_fuel: usize,
     pretty: bool,
 ) -> Vec<String> {
-    let borrow = start.borrow();
-    let rule = match borrow.as_ref() {
-        Some(r) => r,
-        None => return vec![],
-    };
-    let pattern = rule.pattern();
+    let pattern = model.start_rule().pattern();
 
     // Determine how many documents to generate
-    let max_branches = max_choice_width(pattern, &mut HashSet::new()).max(2);
-    let n_decisions = count_decisions(pattern, &mut HashSet::new());
+    let max_branches = max_choice_width(model, pattern, &mut HashSet::new()).max(2);
+    let n_decisions = count_decisions(model, pattern, &mut HashSet::new());
     // We generate one document per branch index + a few variations
     let n_docs = max_branches.max(n_decisions.min(16));
 
@@ -372,7 +368,7 @@ pub fn coverage_tour(
         // Build a tape: all decisions at position `doc_idx % max_branches`,
         // repeating the same choice throughout to maximize coverage of a single branch level
         let tape: Vec<usize> = (0..n_decisions.max(1)).map(|_| doc_idx).collect();
-        let mut tape_gen = TapeGen::new(analysis, vocab, tape, default_fuel);
+        let mut tape_gen = TapeGen::new(model, analysis, vocab, tape, default_fuel);
         let output = tape_gen.generate(pattern, default_fuel, &mut HashSet::new());
         results.push(crate::exemplifier::document::serialize_document(
             &output, pretty,

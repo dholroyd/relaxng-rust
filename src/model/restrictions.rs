@@ -1,4 +1,4 @@
-use crate::model::{NameClass, Pattern};
+use crate::model::{Model, NameClass, PatRef, Pattern};
 use codemap::Span;
 use std::collections::{HashMap, HashSet};
 
@@ -268,8 +268,9 @@ struct Found<T> {
 }
 
 /// Check all section 7 restrictions on a compiled schema.
-pub fn check_restrictions(start: &Pattern) -> Result<(), Violation> {
+pub fn check_restrictions(model: &Model, start: &Pattern) -> Result<(), Violation> {
     let mut checker = Checker {
+        model,
         content_types: HashMap::new(),
         not_allowed: HashMap::new(),
     };
@@ -286,19 +287,16 @@ fn is_infinite_name_class(nc: &NameClass) -> bool {
     }
 }
 
-fn ref_key(pat_ref: &crate::model::PatRef) -> usize {
-    pat_ref.0.as_ptr() as usize
-}
-
-struct Checker {
-    /// Content type of each define reached so far, keyed by `ref_key()`; `None` while that
+struct Checker<'a> {
+    model: &'a Model,
+    /// Content type of each define reached so far, keyed by definition; `None` while that
     /// define is still being walked
-    content_types: HashMap<usize, Option<ContentType>>,
-    /// Whether each define simplifies to notAllowed, keyed by `ref_key()`
-    not_allowed: HashMap<usize, bool>,
+    content_types: HashMap<PatRef, Option<ContentType>>,
+    /// Whether each define simplifies to notAllowed, keyed by definition
+    not_allowed: HashMap<PatRef, bool>,
 }
 
-impl Checker {
+impl Checker<'_> {
     /// Whether the pattern would become notAllowed under the simplification rules of
     /// section 4.20, which the restrictions of section 7 are defined to apply after.
     ///
@@ -316,17 +314,16 @@ impl Checker {
             }
             Pattern::Choice(children, _) => children.iter().all(|c| self.is_not_allowed(c)),
             Pattern::Ref(_, _, pat_ref) => {
-                let key = ref_key(pat_ref);
+                let key = *pat_ref;
                 if let Some(&result) = self.not_allowed.get(&key) {
                     return result;
                 }
                 // Recursion that doesn't pass through an element has already been rejected,
                 // and we don't descend into elements, so this placeholder is never read back.
                 self.not_allowed.insert(key, false);
-                let result = pat_ref
-                    .0
-                    .borrow()
-                    .as_ref()
+                let model = self.model;
+                let result = model
+                    .get(*pat_ref)
                     .is_some_and(|rule| self.is_not_allowed(rule.pattern()));
                 self.not_allowed.insert(key, result);
                 result
@@ -377,7 +374,7 @@ impl Checker {
             }
 
             Pattern::Ref(_, _, pat_ref) => {
-                let key = ref_key(pat_ref);
+                let key = *pat_ref;
                 match self.content_types.get(&key) {
                     Some(Some(ct)) => Ok(*ct),
                     Some(None) => {
@@ -388,8 +385,7 @@ impl Checker {
                         // First visit: insert sentinel, walk, cache result.
                         self.content_types.insert(key, None);
                         let ct = {
-                            let borrowed = pat_ref.0.borrow();
-                            if let Some(rule) = borrowed.as_ref() {
+                            if let Some(rule) = self.model.get(*pat_ref) {
                                 self.walk(flags, rule.pattern())?
                             } else {
                                 ContentType::Empty
@@ -641,7 +637,7 @@ impl Checker {
         &mut self,
         pattern: &Pattern,
         attrs: &mut Vec<Found<NameClass>>,
-        seen_refs: &mut HashSet<usize>,
+        seen_refs: &mut HashSet<PatRef>,
     ) {
         if self.is_not_allowed(pattern) {
             return;
@@ -655,11 +651,10 @@ impl Checker {
             }
             Pattern::Element(_, _, _, _) => {}
             Pattern::Ref(_, _, pat_ref) => {
-                if seen_refs.insert(ref_key(pat_ref)) {
-                    let borrowed = pat_ref.0.borrow();
-                    if let Some(rule) = borrowed.as_ref() {
-                        self.collect_attributes(rule.pattern(), attrs, seen_refs);
-                    }
+                if seen_refs.insert(*pat_ref)
+                    && let Some(rule) = self.model.get(*pat_ref)
+                {
+                    self.collect_attributes(rule.pattern(), attrs, seen_refs);
                 }
             }
             Pattern::Group(children, _)
@@ -690,7 +685,7 @@ impl Checker {
         &mut self,
         pattern: &Pattern,
         elems: &mut Vec<Found<NameClass>>,
-        seen_refs: &mut HashSet<usize>,
+        seen_refs: &mut HashSet<PatRef>,
     ) {
         if self.is_not_allowed(pattern) {
             return;
@@ -703,11 +698,10 @@ impl Checker {
                 });
             }
             Pattern::Ref(_, _, pat_ref) => {
-                if seen_refs.insert(ref_key(pat_ref)) {
-                    let borrowed = pat_ref.0.borrow();
-                    if let Some(rule) = borrowed.as_ref() {
-                        self.collect_elements(rule.pattern(), elems, seen_refs);
-                    }
+                if seen_refs.insert(*pat_ref)
+                    && let Some(rule) = self.model.get(*pat_ref)
+                {
+                    self.collect_elements(rule.pattern(), elems, seen_refs);
                 }
             }
             Pattern::Group(children, _)
@@ -738,7 +732,7 @@ impl Checker {
     fn find_text(
         &mut self,
         pattern: &Pattern,
-        seen_refs: &mut HashSet<usize>,
+        seen_refs: &mut HashSet<PatRef>,
     ) -> Option<Found<()>> {
         if self.is_not_allowed(pattern) {
             return None;
@@ -750,11 +744,10 @@ impl Checker {
             }),
             Pattern::Element(_, _, _, _) | Pattern::Attribute(_, _, _, _) => None,
             Pattern::Ref(_, _, pat_ref) => {
-                if seen_refs.insert(ref_key(pat_ref)) {
-                    let borrowed = pat_ref.0.borrow();
-                    if let Some(rule) = borrowed.as_ref() {
-                        return self.find_text(rule.pattern(), seen_refs);
-                    }
+                if seen_refs.insert(*pat_ref)
+                    && let Some(rule) = self.model.get(*pat_ref)
+                {
+                    return self.find_text(rule.pattern(), seen_refs);
                 }
                 None
             }

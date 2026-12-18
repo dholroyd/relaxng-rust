@@ -11,8 +11,8 @@ use std::str::FromStr;
 
 /// XSD 1.0 anyURI lexical check: the value must be a valid URI reference
 /// once the characters that XLink 1.0 §5.4 says to escape (controls, space,
-/// `<>"{}|\\^\``, DEL and non-ASCII) have been %-escaped. This is what Jing
-/// does. Other URI syntax, such as `%`, `#` and `:`, still has to be valid.
+/// `<>"{}|\\^\``, DEL and non-ASCII) have been %-escaped. Other URI syntax,
+/// such as `%`, `#` and `:`, still has to be valid.
 fn is_valid_any_uri(value: &str) -> bool {
     use std::borrow::Cow;
     use std::fmt::Write;
@@ -38,7 +38,42 @@ fn is_valid_any_uri(value: &str) -> bool {
     } else {
         Cow::Borrowed(value)
     };
-    uriparse::URIReference::try_from(escaped.as_ref()).is_ok()
+    let uri = escaped.as_ref();
+    if uriparse::URIReference::try_from(uri).is_ok() {
+        return true;
+    }
+
+    // XSD 1.0 §3.2.17.1 uses RFC 2396 as amended by RFC 2732. This adds
+    // '[' and ']' to uric, which both query and fragment allow. uriparse
+    // follows RFC 3986, so mask them only in those components and retry.
+    let Some(start) = uri.find(['?', '#']) else {
+        return false;
+    };
+    let (prefix, suffix) = uri.split_at(start);
+    if !suffix.contains(['[', ']']) {
+        return false;
+    }
+
+    // RFC 2396 requires a path or authority before a relative query,
+    // and a scheme-specific part between a scheme and a fragment.
+    if uri.starts_with('?') {
+        return false;
+    }
+    if suffix.starts_with('#')
+        && let Some(scheme) = prefix.strip_suffix(':')
+        && uriparse::Scheme::try_from(scheme).is_ok()
+    {
+        return false;
+    }
+
+    // A non-hex character keeps malformed percent escapes invalid.
+    let mut masked = escaped.into_owned().into_bytes();
+    for byte in &mut masked[start..] {
+        if matches!(*byte, b'[' | b']') {
+            *byte = b'_';
+        }
+    }
+    uriparse::URIReference::try_from(masked.as_slice()).is_ok()
 }
 
 mod violation;
@@ -3195,22 +3230,45 @@ mod test {
         let ctx = Context::new(file);
         let c = Compiler;
         let dt = c.any_uri(&ctx, &[]).unwrap();
-        // Characters that XLink escaping makes valid: spaces, non-ASCII etc.
         for value in [
             "https://example.com/x",
+            // XLink escaping
             "a name with spaces",
             "\u{fc}n\u{ef}code",
             "<x>",
             "a|b",
             "",
+            // RFC 2732 brackets in IP literals, queries and fragments
+            "http://[::1]/",
+            "http://[::1]/?q=[]",
+            "https://example.org/page?q=a%20b&lang=en#![tab]section/path",
+            "#[x]",
+            "p?q=[x]",
+            "p?x=[",
+            "p/:#]",
+            "a b#[]",
         ] {
             assert!(
                 crate::model::datatype::Datatype::is_valid(&dt, value),
                 "anyURI must accept {value:?}"
             );
         }
-        // Still invalid after escaping (Jing rejects these too)
-        for value in ["100%", "%zz", "a#b#c", "1abc:foo", ":foo", "http://["] {
+        for value in [
+            "100%",
+            "%zz",
+            "a#b#c",
+            "1abc:foo",
+            ":foo",
+            "http://[",
+            "http://h/a[b]",
+            "p?q=%a[",
+            "p#[]#x",
+            "1abc:foo#[]",
+            // The bracket fallback requires a valid RFC 2396 prefix.
+            "foo:#[]",
+            "?q=[x]",
+            "?x#[]",
+        ] {
             assert!(
                 !crate::model::datatype::Datatype::is_valid(&dt, value),
                 "anyURI must reject {value:?}"

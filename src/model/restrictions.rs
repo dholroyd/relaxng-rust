@@ -1,6 +1,6 @@
-use crate::model::{Model, NameClass, PatRef, Pattern};
+use crate::model::{Model, NameClass, Pattern};
 use codemap::Span;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Content type per RelaxNG spec section 7.2
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -261,21 +261,66 @@ impl Violation {
     }
 }
 
-/// A pattern found within some branch of a group or interleave, by name class where it has one
-struct Found<T> {
-    item: T,
+/// A pattern found within some branch of a group or interleave, by name class
+#[derive(Clone, Copy)]
+struct Found<'a> {
+    name: &'a NameClass,
     span: Span,
+}
+
+/// What a pattern contributes to the 7.3 and 7.4 checks of an enclosing group or interleave:
+/// what can be found without passing through an element (or, for elements and text, an
+/// attribute), skipping anything that simplifies to notAllowed.
+#[derive(Clone, Default)]
+struct Summary<'a> {
+    attributes: Vec<Found<'a>>,
+    elements: Vec<Found<'a>>,
+    text: Option<Span>,
+}
+
+impl<'a> Summary<'a> {
+    /// Combines the summaries of sibling patterns, keeping only the first of any finds of
+    /// the same pattern, so that a define reached many ways doesn't multiply its finds.
+    fn merge(parts: &[Summary<'a>]) -> Summary<'a> {
+        Summary {
+            attributes: merge_unique(parts.iter().map(|p| &p.attributes[..])),
+            elements: merge_unique(parts.iter().map(|p| &p.elements[..])),
+            text: parts.iter().find_map(|p| p.text),
+        }
+    }
+}
+
+fn merge_unique<'s, 'a: 's>(
+    parts: impl Iterator<Item = &'s [Found<'a>]> + Clone,
+) -> Vec<Found<'a>> {
+    let total: usize = parts.clone().map(<[_]>::len).sum();
+    let mut out: Vec<Found<'a>> = Vec::with_capacity(total);
+    let key = |f: &Found| f.name as *const NameClass;
+    if total <= 16 {
+        for f in parts.flatten() {
+            if !out.iter().any(|o| key(o) == key(f)) {
+                out.push(*f);
+            }
+        }
+    } else {
+        let mut seen = HashSet::with_capacity(total);
+        out.extend(parts.flatten().filter(|f| seen.insert(key(f))));
+    }
+    out
 }
 
 /// Check all section 7 restrictions on a compiled schema.
 pub fn check_restrictions(model: &Model, start: &Pattern) -> Result<(), Violation> {
     let mut checker = Checker {
         model,
-        content_types: HashMap::new(),
-        not_allowed: HashMap::new(),
+        refs: (0..model.len()).map(|_| RefState::Unvisited).collect(),
+        not_allowed: vec![None; model.len()],
+        element_bodies: Vec::new(),
     };
-    checker.walk(Flags::start(), start)?;
-    Ok(())
+    checker.walk(Flags::start(), start, true)?;
+    // Walking element bodies afterwards means no define is summarised while a ref to it is
+    // still being walked
+    checker.walk_element_bodies()
 }
 
 /// Check if a name class is "infinite" (contains AnyName or NsName)
@@ -287,16 +332,29 @@ fn is_infinite_name_class(nc: &NameClass) -> bool {
     }
 }
 
-struct Checker<'a> {
-    model: &'a Model,
-    /// Content type of each define reached so far, keyed by definition; `None` while that
-    /// define is still being walked
-    content_types: HashMap<PatRef, Option<ContentType>>,
-    /// Whether each define simplifies to notAllowed, keyed by definition
-    not_allowed: HashMap<PatRef, bool>,
+enum RefState<'a> {
+    Unvisited,
+    InProgress,
+    Done(ContentType, Summary<'a>),
 }
 
-impl Checker<'_> {
+struct Checker<'a> {
+    model: &'a Model,
+    refs: Vec<RefState<'a>>,
+    /// Whether each define simplifies to notAllowed, by definition
+    not_allowed: Vec<Option<bool>>,
+    element_bodies: Vec<&'a Pattern>,
+}
+
+impl<'a> Checker<'a> {
+    fn walk_element_bodies(&mut self) -> Result<(), Violation> {
+        for body in std::mem::take(&mut self.element_bodies) {
+            self.walk(Flags::start().enter_element(), body, true)?;
+            self.walk_element_bodies()?;
+        }
+        Ok(())
+    }
+
     /// Whether the pattern would become notAllowed under the simplification rules of
     /// section 4.20, which the restrictions of section 7 are defined to apply after.
     ///
@@ -314,18 +372,17 @@ impl Checker<'_> {
             }
             Pattern::Choice(children, _) => children.iter().all(|c| self.is_not_allowed(c)),
             Pattern::Ref(_, _, pat_ref) => {
-                let key = *pat_ref;
-                if let Some(&result) = self.not_allowed.get(&key) {
+                if let Some(result) = self.not_allowed[pat_ref.index()] {
                     return result;
                 }
                 // Recursion that doesn't pass through an element has already been rejected,
                 // and we don't descend into elements, so this placeholder is never read back.
-                self.not_allowed.insert(key, false);
+                self.not_allowed[pat_ref.index()] = Some(false);
                 let model = self.model;
                 let result = model
                     .get(*pat_ref)
                     .is_some_and(|rule| self.is_not_allowed(rule.pattern()));
-                self.not_allowed.insert(key, result);
+                self.not_allowed[pat_ref.index()] = Some(result);
                 result
             }
             Pattern::Optional(_, _)
@@ -338,13 +395,21 @@ impl Checker<'_> {
         }
     }
 
-    /// Main recursive walk. Returns the content type of the pattern.
-    fn walk(&mut self, flags: Flags, pattern: &Pattern) -> Result<ContentType, Violation> {
+    /// Main recursive walk. Returns the content type of the pattern, and its summary.
+    ///
+    /// `maybe_not_allowed` is false where the caller already knows that `pattern` does not
+    /// simplify to notAllowed.
+    fn walk(
+        &mut self,
+        flags: Flags,
+        pattern: &'a Pattern,
+        maybe_not_allowed: bool,
+    ) -> Result<(ContentType, Summary<'a>), Violation> {
         let at = |kind| Violation::at(kind, pattern.span());
         // A pattern that simplifies to notAllowed is removed (or makes its parent notAllowed),
         // so no restriction applies within it
-        if self.is_not_allowed(pattern) {
-            return Ok(ContentType::Empty);
+        if maybe_not_allowed && self.is_not_allowed(pattern) {
+            return Ok((ContentType::Empty, Summary::default()));
         }
 
         match pattern {
@@ -355,12 +420,12 @@ impl Checker<'_> {
                 if flags.in_start {
                     return Err(at(RestrictionKind::StartContainsEmpty));
                 }
-                Ok(ContentType::Empty)
+                Ok((ContentType::Empty, Summary::default()))
             }
 
-            Pattern::NotAllowed(_) => Ok(ContentType::Empty),
+            Pattern::NotAllowed(_) => Ok((ContentType::Empty, Summary::default())),
 
-            Pattern::Text(_) => {
+            Pattern::Text(span) => {
                 if flags.in_list {
                     return Err(at(RestrictionKind::ListContainsText));
                 }
@@ -370,45 +435,49 @@ impl Checker<'_> {
                 if flags.in_start {
                     return Err(at(RestrictionKind::StartContainsText));
                 }
-                Ok(ContentType::Complex)
+                let summary = Summary {
+                    text: Some(*span),
+                    ..Summary::default()
+                };
+                Ok((ContentType::Complex, summary))
             }
 
-            Pattern::Ref(_, _, pat_ref) => {
-                let key = *pat_ref;
-                match self.content_types.get(&key) {
-                    Some(Some(ct)) => Ok(*ct),
-                    Some(None) => {
-                        // Currently being computed — recursive reference.
-                        Ok(ContentType::Complex)
-                    }
-                    None => {
-                        // First visit: insert sentinel, walk, cache result.
-                        self.content_types.insert(key, None);
-                        let ct = {
-                            if let Some(rule) = self.model.get(*pat_ref) {
-                                self.walk(flags, rule.pattern())?
-                            } else {
-                                ContentType::Empty
-                            }
-                        };
-                        self.content_types.insert(key, Some(ct));
-                        Ok(ct)
-                    }
+            Pattern::Ref(_, _, pat_ref) => match &self.refs[pat_ref.index()] {
+                RefState::Done(ct, summary) => Ok((*ct, summary.clone())),
+                RefState::InProgress => {
+                    unreachable!("recursion not through an element should have been rejected")
                 }
-            }
+                RefState::Unvisited => {
+                    self.refs[pat_ref.index()] = RefState::InProgress;
+                    let model = self.model;
+                    let result = match model.get(*pat_ref) {
+                        Some(rule) => self.walk(flags, rule.pattern(), false)?,
+                        None => (ContentType::Empty, Summary::default()),
+                    };
+                    self.refs[pat_ref.index()] = RefState::Done(result.0, result.1.clone());
+                    Ok(result)
+                }
+            },
 
-            Pattern::Element(_, body, _, _) => {
+            Pattern::Element(nc, body, span, _) => {
                 if flags.in_list {
                     return Err(at(RestrictionKind::ListContainsElement));
                 }
                 if flags.in_data_except {
                     return Err(at(RestrictionKind::DataExceptContainsElement));
                 }
-                self.walk(flags.enter_element(), body)?;
-                Ok(ContentType::Complex)
+                self.element_bodies.push(body);
+                let summary = Summary {
+                    elements: vec![Found {
+                        name: nc,
+                        span: *span,
+                    }],
+                    ..Summary::default()
+                };
+                Ok((ContentType::Complex, summary))
             }
 
-            Pattern::Attribute(nc, body, _, _) => {
+            Pattern::Attribute(nc, body, span, _) => {
                 if flags.in_attribute {
                     return Err(at(RestrictionKind::AttributeContainsAttribute));
                 }
@@ -436,15 +505,22 @@ impl Checker<'_> {
                     return Err(at(RestrictionKind::AttributeInfiniteNameClass));
                 }
 
-                self.walk(flags.enter_attribute(), body)?;
-                Ok(ContentType::Empty)
+                self.walk(flags.enter_attribute(), body, false)?;
+                let summary = Summary {
+                    attributes: vec![Found {
+                        name: nc,
+                        span: *span,
+                    }],
+                    ..Summary::default()
+                };
+                Ok((ContentType::Empty, summary))
             }
 
             Pattern::DatatypeValue { .. } => {
                 if flags.in_start {
                     return Err(at(RestrictionKind::StartContainsValue));
                 }
-                Ok(ContentType::Simple)
+                Ok((ContentType::Simple, Summary::default()))
             }
 
             Pattern::DatatypeName { except, .. } => {
@@ -452,9 +528,9 @@ impl Checker<'_> {
                     return Err(at(RestrictionKind::StartContainsData));
                 }
                 if let Some(except) = except {
-                    self.walk(flags.enter_data_except(), except)?;
+                    self.walk(flags.enter_data_except(), except, true)?;
                 }
-                Ok(ContentType::Simple)
+                Ok((ContentType::Simple, Summary::default()))
             }
 
             Pattern::List(body, _) => {
@@ -467,8 +543,8 @@ impl Checker<'_> {
                 if flags.in_start {
                     return Err(at(RestrictionKind::StartContainsList));
                 }
-                self.walk(flags.enter_list(), body)?;
-                Ok(ContentType::Simple)
+                let (_, summary) = self.walk(flags.enter_list(), body, false)?;
+                Ok((ContentType::Simple, summary))
             }
 
             Pattern::OneOrMore(body, _) | Pattern::ZeroOrMore(body, _) => {
@@ -478,12 +554,13 @@ impl Checker<'_> {
                 if flags.in_start {
                     return Err(at(RestrictionKind::StartContainsOneOrMore));
                 }
-                self.walk(flags.enter_one_or_more(), body)
+                let maybe = matches!(pattern, Pattern::ZeroOrMore(..));
+                self.walk(flags.enter_one_or_more(), body, maybe)
             }
 
-            Pattern::Optional(body, _) => self.walk(flags, body),
+            Pattern::Optional(body, _) => self.walk(flags, body, true),
 
-            Pattern::Mixed(body, _) => {
+            Pattern::Mixed(body, span) => {
                 // Mixed = interleave(text, body)
                 if flags.in_list {
                     return Err(at(RestrictionKind::ListContainsInterleave));
@@ -495,7 +572,8 @@ impl Checker<'_> {
                     return Err(at(RestrictionKind::StartContainsInterleave));
                 }
 
-                let ct = self.walk(flags.enter_group_or_interleave(), body)?;
+                let (ct, mut summary) =
+                    self.walk(flags.enter_group_or_interleave(), body, false)?;
 
                 // Check 7.2: text is Complex, so if body is Simple that's an error
                 if ct == ContentType::Simple {
@@ -503,15 +581,15 @@ impl Checker<'_> {
                 }
 
                 // Check 7.4: text overlap - if body contains text, there are two text patterns
-                if let Some(text) = self.find_text(body, &mut HashSet::new()) {
+                if let Some(text) = summary.text {
                     return Err(Violation {
                         kind: RestrictionKind::InterleaveTextOverlap,
-                        span: text.span,
-                        other_span: Some(pattern.span()),
+                        span: text,
+                        other_span: Some(*span),
                     });
                 }
-
-                Ok(ContentType::Complex)
+                summary.text = Some(*span);
+                Ok((ContentType::Complex, summary))
             }
 
             Pattern::Group(children, _) => {
@@ -539,11 +617,13 @@ impl Checker<'_> {
 
             Pattern::Choice(children, _) => {
                 let mut max_ct = ContentType::Empty;
+                let mut summaries = Vec::with_capacity(children.len());
                 for child in children {
-                    let ct = self.walk(flags, child)?;
+                    let (ct, summary) = self.walk(flags, child, true)?;
                     max_ct = std::cmp::max(max_ct, ct);
+                    summaries.push(summary);
                 }
-                Ok(max_ct)
+                Ok((max_ct, Summary::merge(&summaries)))
             }
         }
     }
@@ -553,9 +633,9 @@ impl Checker<'_> {
         &mut self,
         flags: Flags,
         span: Span,
-        children: &[Pattern],
+        children: &'a [Pattern],
         is_interleave: bool,
-    ) -> Result<ContentType, Violation> {
+    ) -> Result<(ContentType, Summary<'a>), Violation> {
         // Count non-empty children (after effective NotAllowed/Empty filtering)
         // If only one non-empty child, this group/interleave is effectively transparent
         let non_trivial = children
@@ -570,11 +650,13 @@ impl Checker<'_> {
             flags
         };
 
-        // Walk children and collect content types
-        let mut content_types = Vec::new();
+        // This group isn't notAllowed (or it wouldn't be walked), so neither is any child
+        let mut content_types = Vec::with_capacity(children.len());
+        let mut summaries = Vec::with_capacity(children.len());
         for child in children {
-            let ct = self.walk(inner_flags, child)?;
+            let (ct, summary) = self.walk(inner_flags, child, false)?;
             content_types.push(ct);
+            summaries.push(summary);
         }
 
         // 7.2: check content type compatibility (does not apply inside list)
@@ -590,194 +672,49 @@ impl Checker<'_> {
         }
 
         // 7.3: check attribute name overlap between branches
-        let attrs: Vec<_> = children
-            .iter()
-            .map(|child| {
-                let mut found = Vec::new();
-                self.collect_attributes(child, &mut found, &mut HashSet::new());
-                found
-            })
-            .collect();
-        check_name_overlap(&attrs, RestrictionKind::AttributeNameOverlap)?;
+        check_name_overlap(
+            summaries.iter().map(|s| &s.attributes[..]),
+            RestrictionKind::AttributeNameOverlap,
+        )?;
 
         // 7.4: interleave-specific checks
         if is_interleave {
-            let elems: Vec<_> = children
-                .iter()
-                .map(|child| {
-                    let mut found = Vec::new();
-                    self.collect_elements(child, &mut found, &mut HashSet::new());
-                    found
-                })
-                .collect();
-            check_name_overlap(&elems, RestrictionKind::InterleaveElementOverlap)?;
+            check_name_overlap(
+                summaries.iter().map(|s| &s.elements[..]),
+                RestrictionKind::InterleaveElementOverlap,
+            )?;
 
-            let mut texts = children
-                .iter()
-                .filter_map(|child| self.find_text(child, &mut HashSet::new()));
+            let mut texts = summaries.iter().filter_map(|s| s.text);
             if let (Some(first), Some(second)) = (texts.next(), texts.next()) {
                 return Err(Violation {
                     kind: RestrictionKind::InterleaveTextOverlap,
-                    span: second.span,
-                    other_span: Some(first.span),
+                    span: second,
+                    other_span: Some(first),
                 });
             }
         }
 
+        let summary = Summary::merge(&summaries);
         // Content type is max of children
-        Ok(content_types
+        let ct = content_types
             .into_iter()
             .max()
-            .unwrap_or(ContentType::Empty))
-    }
-
-    /// Collect attribute name-classes from a pattern tree, stopping at Element boundaries
-    /// and skipping anything that simplifies to notAllowed.
-    fn collect_attributes(
-        &mut self,
-        pattern: &Pattern,
-        attrs: &mut Vec<Found<NameClass>>,
-        seen_refs: &mut HashSet<PatRef>,
-    ) {
-        if self.is_not_allowed(pattern) {
-            return;
-        }
-        match pattern {
-            Pattern::Attribute(nc, _, span, _) => {
-                attrs.push(Found {
-                    item: nc.clone(),
-                    span: *span,
-                });
-            }
-            Pattern::Element(_, _, _, _) => {}
-            Pattern::Ref(_, _, pat_ref) => {
-                if seen_refs.insert(*pat_ref)
-                    && let Some(rule) = self.model.get(*pat_ref)
-                {
-                    self.collect_attributes(rule.pattern(), attrs, seen_refs);
-                }
-            }
-            Pattern::Group(children, _)
-            | Pattern::Interleave(children, _)
-            | Pattern::Choice(children, _) => {
-                for child in children {
-                    self.collect_attributes(child, attrs, seen_refs);
-                }
-            }
-            Pattern::OneOrMore(body, _)
-            | Pattern::ZeroOrMore(body, _)
-            | Pattern::Optional(body, _)
-            | Pattern::Mixed(body, _)
-            | Pattern::List(body, _) => {
-                self.collect_attributes(body, attrs, seen_refs);
-            }
-            Pattern::Empty(_)
-            | Pattern::Text(_)
-            | Pattern::NotAllowed(_)
-            | Pattern::DatatypeValue { .. }
-            | Pattern::DatatypeName { .. } => {}
-        }
-    }
-
-    /// Collect element name-classes from a pattern tree, stopping at Element body boundaries
-    /// and skipping anything that simplifies to notAllowed.
-    fn collect_elements(
-        &mut self,
-        pattern: &Pattern,
-        elems: &mut Vec<Found<NameClass>>,
-        seen_refs: &mut HashSet<PatRef>,
-    ) {
-        if self.is_not_allowed(pattern) {
-            return;
-        }
-        match pattern {
-            Pattern::Element(nc, _, span, _) => {
-                elems.push(Found {
-                    item: nc.clone(),
-                    span: *span,
-                });
-            }
-            Pattern::Ref(_, _, pat_ref) => {
-                if seen_refs.insert(*pat_ref)
-                    && let Some(rule) = self.model.get(*pat_ref)
-                {
-                    self.collect_elements(rule.pattern(), elems, seen_refs);
-                }
-            }
-            Pattern::Group(children, _)
-            | Pattern::Interleave(children, _)
-            | Pattern::Choice(children, _) => {
-                for child in children {
-                    self.collect_elements(child, elems, seen_refs);
-                }
-            }
-            Pattern::OneOrMore(body, _)
-            | Pattern::ZeroOrMore(body, _)
-            | Pattern::Optional(body, _)
-            | Pattern::Mixed(body, _)
-            | Pattern::List(body, _) => {
-                self.collect_elements(body, elems, seen_refs);
-            }
-            Pattern::Attribute(_, _, _, _) => {}
-            Pattern::Empty(_)
-            | Pattern::Text(_)
-            | Pattern::NotAllowed(_)
-            | Pattern::DatatypeValue { .. }
-            | Pattern::DatatypeName { .. } => {}
-        }
-    }
-
-    /// Find a Text node in a pattern tree (for the interleave text overlap check), skipping
-    /// anything that simplifies to notAllowed.
-    fn find_text(
-        &mut self,
-        pattern: &Pattern,
-        seen_refs: &mut HashSet<PatRef>,
-    ) -> Option<Found<()>> {
-        if self.is_not_allowed(pattern) {
-            return None;
-        }
-        match pattern {
-            Pattern::Text(span) | Pattern::Mixed(_, span) => Some(Found {
-                item: (),
-                span: *span,
-            }),
-            Pattern::Element(_, _, _, _) | Pattern::Attribute(_, _, _, _) => None,
-            Pattern::Ref(_, _, pat_ref) => {
-                if seen_refs.insert(*pat_ref)
-                    && let Some(rule) = self.model.get(*pat_ref)
-                {
-                    return self.find_text(rule.pattern(), seen_refs);
-                }
-                None
-            }
-            Pattern::Group(children, _)
-            | Pattern::Interleave(children, _)
-            | Pattern::Choice(children, _) => {
-                children.iter().find_map(|c| self.find_text(c, seen_refs))
-            }
-            Pattern::OneOrMore(body, _)
-            | Pattern::ZeroOrMore(body, _)
-            | Pattern::Optional(body, _)
-            | Pattern::List(body, _) => self.find_text(body, seen_refs),
-            Pattern::Empty(_)
-            | Pattern::NotAllowed(_)
-            | Pattern::DatatypeValue { .. }
-            | Pattern::DatatypeName { .. } => None,
-        }
+            .unwrap_or(ContentType::Empty);
+        Ok((ct, summary))
     }
 }
 
-/// Check that no name class collected from one branch overlaps one from a different branch
-fn check_name_overlap(
-    branches: &[Vec<Found<NameClass>>],
+/// Check that no name class found in one branch overlaps one from a different branch
+fn check_name_overlap<'s, 'a: 's>(
+    branches: impl Iterator<Item = &'s [Found<'a>]>,
     kind: RestrictionKind,
 ) -> Result<(), Violation> {
+    let branches: Vec<&[Found]> = branches.collect();
     for (i, earlier) in branches.iter().enumerate() {
         for later in &branches[i + 1..] {
-            for a in earlier {
-                for b in later {
-                    if name_class_overlaps(&a.item, &b.item) {
+            for a in *earlier {
+                for b in *later {
+                    if name_class_overlaps(a.name, b.name) {
                         return Err(Violation {
                             kind,
                             span: b.span,

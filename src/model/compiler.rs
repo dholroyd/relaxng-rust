@@ -3382,6 +3382,42 @@ mod tests {
     }
 
     #[test]
+    fn interleave_element_overlap_through_define_reached_recursively() {
+        // B is first walked within A's own element, where A's ref is still being walked
+        let text = "start = A | C\n\
+                    A = element a { B }\n\
+                    B = attribute b { text }, A\n\
+                    C = element c { B & element a { empty } }";
+        let mut c = Compiler::new(MemFiles(vec![("test.rnc", text)]), Syntax::Compact);
+        let Err(RelaxError::RestrictionViolation(v)) = c.compile(Path::new("test.rnc")) else {
+            panic!("expected a restriction violation");
+        };
+        assert_matches!(
+            v.kind,
+            restrictions::RestrictionKind::InterleaveElementOverlap
+        );
+        let line_of = |span: codemap::Span| c.codemap.look_up_span(span).begin.line;
+        assert_eq!(line_of(v.span), 3);
+        assert_eq!(line_of(v.other_span.expect("other span")), 1);
+    }
+
+    #[test]
+    fn interleave_text_overlap_through_define_reached_recursively() {
+        let text = "start = element r { A } | C\n\
+                    A = text | element a { B }\n\
+                    B = A\n\
+                    C = element c { mixed { B } }";
+        let mut c = Compiler::new(MemFiles(vec![("test.rnc", text)]), Syntax::Compact);
+        let Err(RelaxError::RestrictionViolation(v)) = c.compile(Path::new("test.rnc")) else {
+            panic!("expected a restriction violation");
+        };
+        assert_matches!(v.kind, restrictions::RestrictionKind::InterleaveTextOverlap);
+        let line_of = |span: codemap::Span| c.codemap.look_up_span(span).begin.line;
+        assert_eq!(line_of(v.span), 1);
+        assert_eq!(line_of(v.other_span.expect("other span")), 3);
+    }
+
+    #[test]
     fn unreferenced_pattern_named_start_is_unreachable() {
         let mut c = Compiler::new(
             MemFiles(vec![(

@@ -5,7 +5,7 @@
 //! (definitions mapped to elements) in more than one way.
 
 use crate::model::restrictions;
-use crate::model::{NameClass, Pattern};
+use crate::model::{Model, NameClass, PatRef, Pattern};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
@@ -521,12 +521,16 @@ struct ElementInfo {
 
 /// Walk the pattern tree and enumerate all Element patterns, assigning each a unique LabelId.
 /// Returns the list of elements and a map from Pattern pointer address to LabelId.
-fn enumerate_elements(start: &Pattern) -> (Vec<ElementInfo>, HashMap<usize, LabelId>) {
+fn enumerate_elements(
+    model: &Model,
+    start: &Pattern,
+) -> (Vec<ElementInfo>, HashMap<usize, LabelId>) {
     let mut elements = Vec::new();
     let mut ptr_to_label: HashMap<usize, LabelId> = HashMap::new();
     let mut seen_refs = HashSet::new();
     let mut next_label = 0u32;
     enumerate_walk(
+        model,
         start,
         &mut elements,
         &mut ptr_to_label,
@@ -537,10 +541,11 @@ fn enumerate_elements(start: &Pattern) -> (Vec<ElementInfo>, HashMap<usize, Labe
 }
 
 fn enumerate_walk(
+    model: &Model,
     pattern: &Pattern,
     elements: &mut Vec<ElementInfo>,
     ptr_to_label: &mut HashMap<usize, LabelId>,
-    seen_refs: &mut HashSet<usize>,
+    seen_refs: &mut HashSet<PatRef>,
     next_label: &mut u32,
 ) {
     match pattern {
@@ -555,14 +560,14 @@ fn enumerate_walk(
                     span: *span,
                 });
                 // Recurse into body to find nested elements
-                enumerate_walk(body, elements, ptr_to_label, seen_refs, next_label);
+                enumerate_walk(model, body, elements, ptr_to_label, seen_refs, next_label);
             }
         }
         Pattern::Choice(children, _)
         | Pattern::Interleave(children, _)
         | Pattern::Group(children, _) => {
             for child in children {
-                enumerate_walk(child, elements, ptr_to_label, seen_refs, next_label);
+                enumerate_walk(model, child, elements, ptr_to_label, seen_refs, next_label);
             }
         }
         Pattern::OneOrMore(body, _)
@@ -570,30 +575,30 @@ fn enumerate_walk(
         | Pattern::Optional(body, _)
         | Pattern::Mixed(body, _)
         | Pattern::List(body, _) => {
-            enumerate_walk(body, elements, ptr_to_label, seen_refs, next_label);
+            enumerate_walk(model, body, elements, ptr_to_label, seen_refs, next_label);
         }
         Pattern::Attribute(_, body, _, _) => {
             // Attributes can contain elements in their value patterns (rare but possible)
-            enumerate_walk(body, elements, ptr_to_label, seen_refs, next_label);
+            enumerate_walk(model, body, elements, ptr_to_label, seen_refs, next_label);
         }
         Pattern::Ref(_, _, pat_ref) => {
-            let ptr = pat_ref.0.as_ptr() as usize;
-            if seen_refs.insert(ptr) {
-                let borrowed = pat_ref.0.borrow();
-                if let Some(rule) = borrowed.as_ref() {
-                    enumerate_walk(
-                        rule.pattern(),
-                        elements,
-                        ptr_to_label,
-                        seen_refs,
-                        next_label,
-                    );
-                }
+            let ptr = *pat_ref;
+            if seen_refs.insert(ptr)
+                && let Some(rule) = model.get(ptr)
+            {
+                enumerate_walk(
+                    model,
+                    rule.pattern(),
+                    elements,
+                    ptr_to_label,
+                    seen_refs,
+                    next_label,
+                );
             }
         }
         Pattern::DatatypeName { except, .. } => {
             if let Some(e) = except {
-                enumerate_walk(e, elements, ptr_to_label, seen_refs, next_label);
+                enumerate_walk(model, e, elements, ptr_to_label, seen_refs, next_label);
             }
         }
         Pattern::Empty(_)
@@ -616,17 +621,19 @@ fn enumerate_walk(
 /// structure of their construction. Without this, shuffle products of the
 /// unreduced NFAs can reach hundreds of thousands of states.
 fn pattern_to_nfa(
+    model: &Model,
     pattern: &Pattern,
     ptr_to_label: &HashMap<usize, LabelId>,
-    seen_refs: &mut HashSet<usize>,
+    seen_refs: &mut HashSet<PatRef>,
 ) -> Result<Nfa, StateSpaceOverflow> {
-    Ok(pattern_to_nfa_inner(pattern, ptr_to_label, seen_refs)?.reduce())
+    Ok(pattern_to_nfa_inner(model, pattern, ptr_to_label, seen_refs)?.reduce())
 }
 
 fn pattern_to_nfa_inner(
+    model: &Model,
     pattern: &Pattern,
     ptr_to_label: &HashMap<usize, LabelId>,
-    seen_refs: &mut HashSet<usize>,
+    seen_refs: &mut HashSet<PatRef>,
 ) -> Result<Nfa, StateSpaceOverflow> {
     let nfa = match pattern {
         Pattern::Element(_, _, _, _) => {
@@ -641,14 +648,15 @@ fn pattern_to_nfa_inner(
         Pattern::Choice(children, _) => {
             let nfas = children
                 .iter()
-                .map(|c| pattern_to_nfa(c, ptr_to_label, seen_refs))
+                .map(|c| pattern_to_nfa(model, c, ptr_to_label, seen_refs))
                 .collect::<Result<Vec<Nfa>, _>>()?;
             Nfa::alternate(nfas)?
         }
         Pattern::Group(children, _) => {
             let mut result = Nfa::new_empty();
             for child in children {
-                result = result.concatenate(pattern_to_nfa(child, ptr_to_label, seen_refs)?)?;
+                result =
+                    result.concatenate(pattern_to_nfa(model, child, ptr_to_label, seen_refs)?)?;
             }
             result
         }
@@ -658,9 +666,9 @@ fn pattern_to_nfa_inner(
             match first {
                 None => Nfa::new_empty(),
                 Some(first) => {
-                    let mut result = pattern_to_nfa(first, ptr_to_label, seen_refs)?;
+                    let mut result = pattern_to_nfa(model, first, ptr_to_label, seen_refs)?;
                     for child in iter {
-                        let child_nfa = pattern_to_nfa(child, ptr_to_label, seen_refs)?;
+                        let child_nfa = pattern_to_nfa(model, child, ptr_to_label, seen_refs)?;
                         result = result.shuffle(&child_nfa)?;
                     }
                     result
@@ -670,26 +678,27 @@ fn pattern_to_nfa_inner(
         Pattern::Mixed(body, _) => {
             // Mixed = interleave(text, body). Text contributes no element children,
             // so the NFA is just the body's NFA.
-            pattern_to_nfa(body, ptr_to_label, seen_refs)?
+            pattern_to_nfa(model, body, ptr_to_label, seen_refs)?
         }
-        Pattern::OneOrMore(body, _) => pattern_to_nfa(body, ptr_to_label, seen_refs)?.one_or_more(),
+        Pattern::OneOrMore(body, _) => {
+            pattern_to_nfa(model, body, ptr_to_label, seen_refs)?.one_or_more()
+        }
         Pattern::ZeroOrMore(body, _) => {
-            pattern_to_nfa(body, ptr_to_label, seen_refs)?.zero_or_more()?
+            pattern_to_nfa(model, body, ptr_to_label, seen_refs)?.zero_or_more()?
         }
-        Pattern::Optional(body, _) => pattern_to_nfa(body, ptr_to_label, seen_refs)?.optional()?,
+        Pattern::Optional(body, _) => {
+            pattern_to_nfa(model, body, ptr_to_label, seen_refs)?.optional()?
+        }
         Pattern::Ref(_, _, pat_ref) => {
-            let ptr = pat_ref.0.as_ptr() as usize;
+            let ptr = *pat_ref;
             if !seen_refs.insert(ptr) {
                 // Cycle — RELAX NG spec requires recursion through Element,
                 // so this shouldn't happen in valid schemas. Return dead NFA.
                 return Ok(Nfa::new_dead());
             }
-            let result = {
-                let borrowed = pat_ref.0.borrow();
-                match borrowed.as_ref() {
-                    Some(rule) => pattern_to_nfa(rule.pattern(), ptr_to_label, seen_refs),
-                    None => Ok(Nfa::new_dead()),
-                }
+            let result = match model.get(ptr) {
+                Some(rule) => pattern_to_nfa(model, rule.pattern(), ptr_to_label, seen_refs),
+                None => Ok(Nfa::new_dead()),
             };
             seen_refs.remove(&ptr);
             result?
@@ -1070,9 +1079,12 @@ pub enum AmbiguityKind {
 ///
 /// Returns `Err` if the grammar's content models are too large for the check to
 /// represent, in which case nothing is known about the grammar's ambiguity.
-pub fn check_ambiguity(start: &Pattern) -> Result<Vec<AmbiguityWarning>, StateSpaceOverflow> {
+pub fn check_ambiguity(
+    model: &Model,
+    start: &Pattern,
+) -> Result<Vec<AmbiguityWarning>, StateSpaceOverflow> {
     // Phase 1: Enumerate all Element patterns
-    let (elements, ptr_to_label) = enumerate_elements(start);
+    let (elements, ptr_to_label) = enumerate_elements(model, start);
     let n = elements.len();
 
     if n == 0 {
@@ -1080,7 +1092,7 @@ pub fn check_ambiguity(start: &Pattern) -> Result<Vec<AmbiguityWarning>, StateSp
     }
 
     // Phase 2: Build NFAs for each element's content model
-    let nfas = build_content_nfas(start, &elements, &ptr_to_label)?;
+    let nfas = build_content_nfas(model, start, &elements, &ptr_to_label)?;
 
     // Phase 3: Initialize score matrix
     let mut score = ScoreMatrix::new(n);
@@ -1183,13 +1195,14 @@ pub fn check_ambiguity(start: &Pattern) -> Result<Vec<AmbiguityWarning>, StateSp
 
 /// Build NFA content models for each element by re-walking the pattern tree.
 fn build_content_nfas(
+    model: &Model,
     start: &Pattern,
     elements: &[ElementInfo],
     ptr_to_label: &HashMap<usize, LabelId>,
 ) -> Result<Vec<Nfa>, StateSpaceOverflow> {
     let mut nfas: Vec<Option<Nfa>> = (0..elements.len()).map(|_| None).collect();
     let mut seen_refs = HashSet::new();
-    build_nfas_walk(start, ptr_to_label, &mut nfas, &mut seen_refs)?;
+    build_nfas_walk(model, start, ptr_to_label, &mut nfas, &mut seen_refs)?;
 
     // Fill any missing NFAs with empty (shouldn't happen)
     Ok(nfas
@@ -1199,10 +1212,11 @@ fn build_content_nfas(
 }
 
 fn build_nfas_walk(
+    model: &Model,
     pattern: &Pattern,
     ptr_to_label: &HashMap<usize, LabelId>,
     nfas: &mut [Option<Nfa>],
-    seen_refs: &mut HashSet<usize>,
+    seen_refs: &mut HashSet<PatRef>,
 ) -> Result<(), StateSpaceOverflow> {
     match pattern {
         Pattern::Element(_, body, _, _) => {
@@ -1211,9 +1225,9 @@ fn build_nfas_walk(
                 let idx = label.0 as usize;
                 if nfas[idx].is_none() {
                     let mut nfa_seen = HashSet::new();
-                    nfas[idx] = Some(pattern_to_nfa(body, ptr_to_label, &mut nfa_seen)?);
+                    nfas[idx] = Some(pattern_to_nfa(model, body, ptr_to_label, &mut nfa_seen)?);
                     // Continue into body to build NFAs for nested elements
-                    build_nfas_walk(body, ptr_to_label, nfas, seen_refs)?;
+                    build_nfas_walk(model, body, ptr_to_label, nfas, seen_refs)?;
                 }
             }
         }
@@ -1221,7 +1235,7 @@ fn build_nfas_walk(
         | Pattern::Interleave(children, _)
         | Pattern::Group(children, _) => {
             for child in children {
-                build_nfas_walk(child, ptr_to_label, nfas, seen_refs)?;
+                build_nfas_walk(model, child, ptr_to_label, nfas, seen_refs)?;
             }
         }
         Pattern::OneOrMore(body, _)
@@ -1229,23 +1243,22 @@ fn build_nfas_walk(
         | Pattern::Optional(body, _)
         | Pattern::Mixed(body, _)
         | Pattern::List(body, _) => {
-            build_nfas_walk(body, ptr_to_label, nfas, seen_refs)?;
+            build_nfas_walk(model, body, ptr_to_label, nfas, seen_refs)?;
         }
         Pattern::Attribute(_, body, _, _) => {
-            build_nfas_walk(body, ptr_to_label, nfas, seen_refs)?;
+            build_nfas_walk(model, body, ptr_to_label, nfas, seen_refs)?;
         }
         Pattern::Ref(_, _, pat_ref) => {
-            let ptr = pat_ref.0.as_ptr() as usize;
-            if seen_refs.insert(ptr) {
-                let borrowed = pat_ref.0.borrow();
-                if let Some(rule) = borrowed.as_ref() {
-                    build_nfas_walk(rule.pattern(), ptr_to_label, nfas, seen_refs)?;
-                }
+            let ptr = *pat_ref;
+            if seen_refs.insert(ptr)
+                && let Some(rule) = model.get(ptr)
+            {
+                build_nfas_walk(model, rule.pattern(), ptr_to_label, nfas, seen_refs)?;
             }
         }
         Pattern::DatatypeName { except, .. } => {
             if let Some(e) = except {
-                build_nfas_walk(e, ptr_to_label, nfas, seen_refs)?;
+                build_nfas_walk(model, e, ptr_to_label, nfas, seen_refs)?;
             }
         }
         Pattern::Empty(_)
@@ -1264,6 +1277,10 @@ fn build_nfas_walk(
 mod tests {
     use super::*;
     use crate::model::NameClass;
+
+    fn no_defs() -> Model {
+        Model::new(Vec::new(), PatRef(0))
+    }
 
     /// A placeholder source location for hand-built patterns
     fn sp() -> codemap::Span {
@@ -1472,7 +1489,7 @@ mod tests {
                 sp(),
             ),
         );
-        let warnings = check_ambiguity(&root).unwrap();
+        let warnings = check_ambiguity(&no_defs(), &root).unwrap();
         assert!(
             warnings.is_empty(),
             "Different element names should not be ambiguous"
@@ -1495,7 +1512,7 @@ mod tests {
                 sp(),
             ),
         );
-        let warnings = check_ambiguity(&root).unwrap();
+        let warnings = check_ambiguity(&no_defs(), &root).unwrap();
         assert!(
             !warnings.is_empty(),
             "Same name, same content should be ambiguous"
@@ -1518,7 +1535,7 @@ mod tests {
                 sp(),
             ),
         );
-        let warnings = check_ambiguity(&root).unwrap();
+        let warnings = check_ambiguity(&no_defs(), &root).unwrap();
         assert!(
             warnings.is_empty(),
             "Same name but disjoint content should not be ambiguous"
@@ -1558,7 +1575,7 @@ mod tests {
                 sp(),
             ),
         );
-        let warnings = check_ambiguity(&root).unwrap();
+        let warnings = check_ambiguity(&no_defs(), &root).unwrap();
         assert!(
             !warnings.is_empty(),
             "Overlapping content models should be ambiguous"
@@ -1600,8 +1617,8 @@ mod tests {
         let body = Pattern::Interleave(arms, sp());
         let root = make_element("", "root", body);
 
-        let (elements, ptr_to_label) = enumerate_elements(&root);
-        let nfas = build_content_nfas(&root, &elements, &ptr_to_label).unwrap();
+        let (elements, ptr_to_label) = enumerate_elements(&no_defs(), &root);
+        let nfas = build_content_nfas(&no_defs(), &root, &elements, &ptr_to_label).unwrap();
         let root_nfa = &nfas[0];
         assert!(
             root_nfa.num_states <= 4,
@@ -1616,7 +1633,8 @@ mod tests {
     fn label_free_unsatisfiable_collapses_to_dead() {
         // group { attribute a { text }?, notAllowed } accepts nothing
         let pattern = Pattern::Group(vec![optional_attr("a"), Pattern::NotAllowed(sp())], sp());
-        let nfa = pattern_to_nfa(&pattern, &HashMap::new(), &mut HashSet::new()).unwrap();
+        let nfa =
+            pattern_to_nfa(&no_defs(), &pattern, &HashMap::new(), &mut HashSet::new()).unwrap();
         assert_eq!(nfa.num_states, 1);
         assert!(nfa.is_empty());
     }
@@ -1791,8 +1809,8 @@ mod tests {
 
     fn content_nfa_states(body: Pattern) -> u32 {
         let root = make_element("", "root", body);
-        let (elements, ptr_to_label) = enumerate_elements(&root);
-        let nfas = build_content_nfas(&root, &elements, &ptr_to_label).unwrap();
+        let (elements, ptr_to_label) = enumerate_elements(&no_defs(), &root);
+        let nfas = build_content_nfas(&no_defs(), &root, &elements, &ptr_to_label).unwrap();
         nfas[0].num_states
     }
 

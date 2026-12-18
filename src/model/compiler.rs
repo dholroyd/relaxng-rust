@@ -55,14 +55,14 @@ impl fmt::Display for RefKey {
 pub struct DefinitionInfo {
     pub name: String,
     pub span: codemap::Span,
-    pub pat_ref: Rc<RefCell<Option<model::DefineRule>>>,
+    pub pat_ref: model::PatRef,
 }
 
 /// Result of compiling a schema, including the start rule and metadata.
 pub struct CompileResult {
-    pub start: Rc<RefCell<Option<model::DefineRule>>>,
+    pub model: model::Model,
     pub definitions: Vec<DefinitionInfo>,
-    pub reachable: HashSet<usize>,
+    pub reachable: HashSet<model::PatRef>,
 }
 
 impl CompileResult {
@@ -70,10 +70,7 @@ impl CompileResult {
     pub fn unreachable_definitions(&self) -> Vec<&DefinitionInfo> {
         self.definitions
             .iter()
-            .filter(|d| {
-                !Rc::ptr_eq(&d.pat_ref, &self.start)
-                    && !self.reachable.contains(&(d.pat_ref.as_ptr() as usize))
-            })
+            .filter(|d| d.pat_ref != self.model.start() && !self.reachable.contains(&d.pat_ref))
             .collect()
     }
 }
@@ -356,7 +353,8 @@ pub(crate) struct NamespaceDecl {
 pub(crate) enum Context<'a> {
     Root {
         file: Arc<codemap::File>,
-        refs: RefCell<HashMap<RefKey, Rc<RefCell<Option<model::DefineRule>>>>>,
+        defines: RefCell<Vec<Option<model::DefineRule>>>,
+        refs: RefCell<HashMap<RefKey, model::PatRef>>,
         first_uses: RefCell<HashMap<RefKey, codemap::Span>>,
         namespaces: HashMap<String, NamespaceDecl>,
         default_namespace: String,
@@ -381,7 +379,7 @@ pub(crate) enum Context<'a> {
     },
     Grammar {
         parent: &'a Context<'a>,
-        refs: RefCell<HashMap<RefKey, Rc<RefCell<Option<model::DefineRule>>>>>,
+        refs: RefCell<HashMap<RefKey, model::PatRef>>,
         first_uses: RefCell<HashMap<RefKey, codemap::Span>>,
     },
     // We track the context of a definition since the body of that definition must not reference
@@ -416,6 +414,7 @@ impl<'a> Context<'a> {
         let datatypes = HashMap::new();
         Context::Root {
             file,
+            defines: RefCell::new(Vec::new()),
             refs: RefCell::new(HashMap::new()),
             first_uses: RefCell::new(HashMap::new()),
             namespaces,
@@ -707,17 +706,44 @@ impl<'a> Context<'a> {
         }
     }
 
+    fn defines(&self) -> &RefCell<Vec<Option<model::DefineRule>>> {
+        match self {
+            Context::Root { defines, .. } => defines,
+            Context::Include { parent, .. }
+            | Context::IncludeOverrides { parent }
+            | Context::Grammar { parent, .. }
+            | Context::Define { parent, .. }
+            | Context::Element { parent }
+            | Context::Attribute { parent, .. } => parent.defines(),
+        }
+    }
+
+    fn new_slot(&self, rule: Option<model::DefineRule>) -> model::PatRef {
+        let mut defines = self.defines().borrow_mut();
+        let r = model::PatRef(u32::try_from(defines.len()).expect("too many definitions"));
+        defines.push(rule);
+        r
+    }
+
+    fn take_rule(&self, r: model::PatRef) -> Option<model::DefineRule> {
+        self.defines().borrow_mut()[r.index()].take()
+    }
+
+    fn is_defined(&self, r: model::PatRef) -> bool {
+        self.defines().borrow()[r.index()].is_some()
+    }
+
     fn define(&self, id: &RefKey, rule: model::DefineRule) -> Result<(), RelaxError> {
         match self {
             Context::Root { refs, .. } | Context::Grammar { refs, .. } => {
-                let mut refs = refs.borrow_mut();
-                if refs.contains_key(id) {
-                    let a = refs.get(id);
-                    let mut rule_ref = a.unwrap().borrow_mut();
-                    *rule_ref =
-                        Compiler::<FsFiles>::merge(&id.to_string(), rule_ref.take(), Some(rule))?
+                let existing = refs.borrow().get(id).copied();
+                if let Some(r) = existing {
+                    let merged =
+                        Compiler::<FsFiles>::merge(&id.to_string(), self.take_rule(r), Some(rule))?;
+                    self.defines().borrow_mut()[r.index()] = merged;
                 } else {
-                    refs.insert(id.clone(), Rc::new(RefCell::new(Some(rule))));
+                    let r = self.new_slot(Some(rule));
+                    refs.borrow_mut().insert(id.clone(), r);
                 }
                 Ok(())
             }
@@ -769,14 +795,10 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn get_ref(
-        &self,
-        ref_id: &RefKey,
-    ) -> std::option::Option<std::rc::Rc<std::cell::RefCell<std::option::Option<model::DefineRule>>>>
-    {
+    fn get_ref(&self, ref_id: &RefKey) -> Option<model::PatRef> {
         match self {
             Context::Root { refs, .. } | Context::Grammar { refs, .. } => {
-                refs.borrow().get(ref_id).map(Clone::clone)
+                refs.borrow().get(ref_id).copied()
             }
             Context::Include { parent, .. }
             | Context::IncludeOverrides { parent }
@@ -791,14 +813,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn ref_iter(
-        &self,
-    ) -> impl Iterator<
-        Item = (
-            RefKey,
-            std::rc::Rc<std::cell::RefCell<std::option::Option<model::DefineRule>>>,
-        ),
-    > + '_ {
+    fn ref_iter(&self) -> impl Iterator<Item = (RefKey, model::PatRef)> + '_ {
         match self {
             Context::Root { refs, .. } | Context::Grammar { refs, .. } => {
                 refs.borrow().clone().into_iter()
@@ -821,7 +836,7 @@ impl<'a> Context<'a> {
         };
         let undefined = refs
             .iter()
-            .filter(|(_, r)| r.borrow().is_none())
+            .filter(|(_, r)| !self.is_defined(**r))
             .map(|(key, _)| {
                 (
                     key,
@@ -850,16 +865,14 @@ impl<'a> Context<'a> {
             | Context::Grammar {
                 refs, first_uses, ..
             } => {
-                let mut refs = refs.borrow_mut();
                 let key = RefKey::named(ref_id);
                 first_uses.borrow_mut().entry(key.clone()).or_insert(span);
-                if let Some(r) = refs.get(&key) {
-                    Ok(model::PatRef(r.clone()))
-                } else {
-                    let r = Rc::new(RefCell::new(None));
-                    refs.insert(key, r.clone());
-                    Ok(model::PatRef(r))
-                }
+                let existing = refs.borrow().get(&key).copied();
+                Ok(existing.unwrap_or_else(|| {
+                    let r = self.new_slot(None);
+                    refs.borrow_mut().insert(key, r);
+                    r
+                }))
             }
             Context::Include { parent, .. }
             | Context::IncludeOverrides { parent }
@@ -1003,37 +1016,38 @@ impl<FS: Files> Compiler<FS> {
         self.compile_schema(&mut ctx, schema)?;
         ctx.check_refs_defined()?;
 
-        let mut definitions = Vec::new();
-        for (def_name, r) in ctx.ref_iter() {
-            let def_span = r.borrow().as_ref().unwrap().span().to_owned();
-            definitions.push(DefinitionInfo {
+        let Some(start) = ctx.get_ref(&RefKey::Start) else {
+            return Err(RelaxError::StartRuleNotDefined { span: file.span });
+        };
+        let refs: Vec<_> = ctx.ref_iter().collect();
+        let model = model::Model::new(ctx.defines().take(), start);
+        let definitions = refs
+            .into_iter()
+            .map(|(def_name, r)| DefinitionInfo {
                 name: def_name.to_string(),
-                span: def_span,
+                span: *model[r].span(),
                 pat_ref: r,
-            });
-        }
-
-        if let Some(start) = ctx.get_ref(&RefKey::Start) {
-            let mut seen = HashSet::new();
-            let mut expanding = HashMap::new();
-            // Check for undefined references and recursive references without element
-            self.check(
-                &mut seen,
-                &mut expanding,
-                false,
-                start.borrow().as_ref().unwrap().pattern(),
-            )?;
-            // Section 7 restrictions (must run after simplification/normalization)
-            restrictions::check_restrictions(start.borrow().as_ref().unwrap().pattern())
-                .map_err(RelaxError::RestrictionViolation)?;
-            Ok(CompileResult {
-                start,
-                definitions,
-                reachable: seen,
             })
-        } else {
-            Err(RelaxError::StartRuleNotDefined { span: file.span })
-        }
+            .collect();
+
+        let mut seen = HashSet::new();
+        let mut expanding = HashMap::new();
+        // Check for undefined references and recursive references without element
+        self.check(
+            &model,
+            &mut seen,
+            &mut expanding,
+            false,
+            model.start_rule().pattern(),
+        )?;
+        // Section 7 restrictions (must run after simplification/normalization)
+        restrictions::check_restrictions(&model, model.start_rule().pattern())
+            .map_err(RelaxError::RestrictionViolation)?;
+        Ok(CompileResult {
+            model,
+            definitions,
+            reachable: seen,
+        })
     }
 
     /// Walk the pattern tree from start, checking for undefined references and
@@ -1046,15 +1060,16 @@ impl<FS: Files> Compiler<FS> {
     #[allow(clippy::only_used_in_recursion)]
     fn check(
         &self,
-        seen: &mut HashSet<usize>,
-        expanding: &mut HashMap<usize, bool>,
+        model: &model::Model,
+        seen: &mut HashSet<model::PatRef>,
+        expanding: &mut HashMap<model::PatRef, bool>,
         inside_element: bool,
         patt: &model::Pattern,
     ) -> Result<(), RelaxError> {
         match patt {
             Pattern::Choice(v, _) | Pattern::Interleave(v, _) | Pattern::Group(v, _) => {
                 for p in v {
-                    self.check(seen, expanding, inside_element, p)?
+                    self.check(model, seen, expanding, inside_element, p)?
                 }
             }
             Pattern::Mixed(p, _)
@@ -1062,15 +1077,16 @@ impl<FS: Files> Compiler<FS> {
             | Pattern::ZeroOrMore(p, _)
             | Pattern::OneOrMore(p, _)
             | Pattern::Attribute(_, p, _, _)
-            | Pattern::List(p, _) => self.check(seen, expanding, inside_element, p)?,
+            | Pattern::List(p, _) => self.check(model, seen, expanding, inside_element, p)?,
             Pattern::Element(_, p, _, _) => {
                 // Mark all currently-expanding refs as having crossed an element,
                 // but save old values so siblings outside this element aren't affected
-                let saved: Vec<(usize, bool)> = expanding.iter().map(|(&k, &v)| (k, v)).collect();
+                let saved: Vec<(model::PatRef, bool)> =
+                    expanding.iter().map(|(&k, &v)| (k, v)).collect();
                 for v in expanding.values_mut() {
                     *v = true;
                 }
-                self.check(seen, expanding, true, p)?;
+                self.check(model, seen, expanding, true, p)?;
                 // Restore the crossed-element flags for refs still in expanding
                 for (k, v) in saved {
                     if let Some(entry) = expanding.get_mut(&k) {
@@ -1083,11 +1099,10 @@ impl<FS: Files> Compiler<FS> {
             | Pattern::NotAllowed(_)
             | Pattern::DatatypeValue { .. } => {}
             Pattern::Ref(span, name, def) => {
-                let ptr = def.0.as_ptr() as usize;
+                let ptr = *def;
                 if let Some(&crossed_element) = expanding.get(&ptr) {
                     if !crossed_element {
-                        let borrowed = def.0.borrow();
-                        let def_span = borrowed.as_ref().map(|r| *r.span());
+                        let def_span = model.get(ptr).map(|r| *r.span());
                         return Err(RelaxError::RecursiveReference {
                             ref_id: name.clone(),
                             ref_span: *span,
@@ -1098,8 +1113,8 @@ impl<FS: Files> Compiler<FS> {
                     // Valid recursion through element — don't recurse further
                 } else if !seen.contains(&ptr) {
                     expanding.insert(ptr, false);
-                    if let Some(rule) = def.0.borrow().as_ref() {
-                        self.check(seen, expanding, false, rule.pattern())?
+                    if let Some(rule) = model.get(ptr) {
+                        self.check(model, seen, expanding, false, rule.pattern())?
                     } else {
                         return Err(RelaxError::UndefinedReference {
                             span: *span,
@@ -1112,7 +1127,7 @@ impl<FS: Files> Compiler<FS> {
             }
             Pattern::DatatypeName { except, .. } => {
                 if let Some(e) = except.as_ref() {
-                    self.check(seen, expanding, inside_element, e)?;
+                    self.check(model, seen, expanding, inside_element, e)?;
                 }
             }
         }
@@ -2216,8 +2231,8 @@ impl<FS: Files> Compiler<FS> {
                 }
                 child_ctx.check_refs_defined()?;
                 if let Some(r) = child_ctx.get_ref(&RefKey::Start) {
-                    r.borrow_mut()
-                        .take()
+                    child_ctx
+                        .take_rule(r)
                         .map(|d| match d {
                             model::DefineRule::AssignCombine(_, _, p)
                             | model::DefineRule::CombineOnly(_, _, p) => p,
@@ -2241,8 +2256,8 @@ impl<FS: Files> Compiler<FS> {
         self.compile_grammar_contents(&mut child_ctx, content)?;
         child_ctx.check_refs_defined()?;
         if let Some(r) = child_ctx.get_ref(&RefKey::Start) {
-            r.borrow_mut()
-                .take()
+            child_ctx
+                .take_rule(r)
                 .map(|d| match d {
                     model::DefineRule::AssignCombine(_, _, p)
                     | model::DefineRule::CombineOnly(_, _, p) => p,
@@ -2791,14 +2806,13 @@ mod tests {
             Ok(s) => s,
         };
 
-        let s = result.start.borrow();
-        let start = s.as_ref().unwrap().pattern();
-        assert_matches!(start, Pattern::Ref(_whence, _name, model::PatRef(ref1)) => {
-            assert_matches!(ref1.borrow().as_ref(), Some(model::DefineRule::AssignCombine(_, _, patt)) => {
+        let start = result.model.start_rule().pattern();
+        assert_matches!(start, Pattern::Ref(_whence, _name, ref1) => {
+            assert_matches!(result.model.get(*ref1), Some(model::DefineRule::AssignCombine(_, _, patt)) => {
                 assert_matches!(patt, Pattern::Element(_name, content_patt, _, _) => {
                     assert_matches!(**content_patt, Pattern::Choice(ref seq, _) => {
-                        assert_matches!(seq[0], Pattern::Ref(_, _, model::PatRef(ref ref2)) => {
-                            assert!(Rc::ptr_eq(ref1, ref2));
+                        assert_matches!(seq[0], Pattern::Ref(_, _, ref2) => {
+                            assert_eq!(*ref1, ref2);
                         })
                     })
                 })
@@ -2832,14 +2846,13 @@ mod tests {
                 panic!("{}", c.render_diagnostic(&e));
             }
         };
-        let s = result.start.borrow();
-        let start = s.as_ref().unwrap().pattern();
-        assert_matches!(start, Pattern::Ref(_whence, _name, model::PatRef(ref1)) => {
-            assert_matches!(ref1.borrow().as_ref(), Some(model::DefineRule::AssignCombine(_, _, patt)) => {
+        let start = result.model.start_rule().pattern();
+        assert_matches!(start, Pattern::Ref(_whence, _name, ref1) => {
+            assert_matches!(result.model.get(*ref1), Some(model::DefineRule::AssignCombine(_, _, patt)) => {
                 assert_matches!(patt, Pattern::Element(_name, content_patt, _, _) => {
                     assert_matches!(**content_patt, Pattern::Optional(ref patt, _) => {
-                        assert_matches!(**patt, Pattern::Ref(_, _, model::PatRef(ref ref2)) => {
-                            assert!(Rc::ptr_eq(ref1, ref2));
+                        assert_matches!(**patt, Pattern::Ref(_, _, ref2) => {
+                            assert_eq!(*ref1, ref2);
                         })
                     })
                 })
@@ -3010,9 +3023,9 @@ mod tests {
             let result = c
                 .compile(Path::new("main.rnc"))
                 .unwrap_or_else(|e| panic!("{main:?} failed to compile: {e:?}"));
-            let start = result.start.borrow();
+            let start = result.model.start_rule();
             let Some(model::Pattern::Element(model::NameClass::Named { namespace_uri, .. }, ..)) =
-                start.as_ref().map(|d| d.pattern())
+                Some(start.pattern())
             else {
                 panic!("{main:?}: expected named element as start pattern");
             };
@@ -3048,9 +3061,9 @@ mod tests {
         ] {
             let start = compile_include_case(main, inc)
                 .unwrap_or_else(|e| panic!("{main:?} / {inc:?} failed to compile: {e:?}"));
-            let start = start.borrow();
+            let start = start.start_rule();
             let Some(model::Pattern::Element(model::NameClass::Named { namespace_uri, .. }, ..)) =
-                start.as_ref().map(|d| d.pattern())
+                Some(start.pattern())
             else {
                 panic!("{main:?} / {inc:?}: expected named element as start pattern");
             };
@@ -3177,13 +3190,13 @@ mod tests {
     fn compile_include_case(
         main: &'static str,
         inc: &'static str,
-    ) -> Result<Rc<RefCell<Option<model::DefineRule>>>, RelaxError> {
+    ) -> Result<model::Model, RelaxError> {
         let mut c = Compiler::new(
             MemFiles(vec![("main.rnc", main), ("inc.rnc", inc)]),
             Syntax::Compact,
         );
         match c.compile(Path::new("main.rnc")) {
-            Ok(s) => Ok(s.start),
+            Ok(s) => Ok(s.model),
             Err(mut e) => {
                 while let RelaxError::IncludeError(_, inner) = e {
                     e = *inner;
@@ -3202,8 +3215,8 @@ mod tests {
             "start = element doc { empty }",
         )
         .unwrap_or_else(|e| panic!("failed to compile: {e:?}"));
-        let start = start.borrow();
-        let model::Pattern::Element(_, content, ..) = start.as_ref().unwrap().pattern() else {
+        let start = start.start_rule();
+        let model::Pattern::Element(_, content, ..) = start.pattern() else {
             panic!("expected element as start pattern");
         };
         let model::Pattern::Optional(ref attr, _) = **content else {
@@ -3230,9 +3243,9 @@ mod tests {
             "start = element doc { empty }",
         )
         .unwrap_or_else(|e| panic!("failed to compile: {e:?}"));
-        let start = start.borrow();
+        let start = start.start_rule();
         let model::Pattern::Element(model::NameClass::Named { namespace_uri, .. }, ..) =
-            start.as_ref().unwrap().pattern()
+            start.pattern()
         else {
             panic!("expected named element as start pattern");
         };
@@ -3247,8 +3260,8 @@ mod tests {
             "start = element doc { empty }",
         )
         .unwrap_or_else(|e| panic!("failed to compile: {e:?}"));
-        let start = start.borrow();
-        let model::Pattern::Element(_, content, ..) = start.as_ref().unwrap().pattern() else {
+        let start = start.start_rule();
+        let model::Pattern::Element(_, content, ..) = start.pattern() else {
             panic!("expected element as start pattern");
         };
         assert_matches!(**content, model::Pattern::DatatypeName { .. });
@@ -3322,10 +3335,8 @@ mod tests {
                 .compile(Path::new(name))
                 .unwrap_or_else(|e| panic!("{name} failed to compile: {e:?}"));
             assert!(result.unreachable_definitions().is_empty(), "{name}");
-            let start = result.start.borrow();
-            let Some(model::Pattern::Element(_, content, _, _)) =
-                start.as_ref().map(|d| d.pattern())
-            else {
+            let start = result.model.start_rule();
+            let Some(model::Pattern::Element(_, content, _, _)) = Some(start.pattern()) else {
                 panic!("{name}: expected element as start pattern");
             };
             assert_matches!(**content, model::Pattern::Ref(_, ref n, _) if n == "start");

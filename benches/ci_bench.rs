@@ -8,19 +8,15 @@
 //! `Cargo.lock`; see `.github/workflows/benchmark.yml`.
 
 use gungraun::{library_benchmark, library_benchmark_group, main};
-use relaxng::model::{Compiler, DefineRule, Files, RelaxError, Syntax};
+use relaxng::model::{Compiler, Files, Model, RelaxError, Syntax};
 use relaxng::validator::{Validator, validate_slice};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::path::Path;
-use std::rc::Rc;
 
 mod document;
 
 use document::{SCHEMA, make_document};
-
-type Schema = Rc<RefCell<Option<DefineRule>>>;
 
 struct InMemoryFiles(HashMap<String, String>);
 
@@ -35,31 +31,31 @@ impl Files for InMemoryFiles {
     }
 }
 
-fn compile_schema() -> Schema {
+fn compile_schema() -> Model {
     let mut resources = HashMap::new();
     resources.insert("schema.rnc".to_string(), SCHEMA.to_string());
     let mut compiler = Compiler::new(InMemoryFiles(resources), Syntax::Compact);
     compiler
         .compile(Path::new("schema.rnc"))
         .expect("compile schema")
-        .start
+        .model
 }
 
 /// Setup for the `validate` benchmarks, which runs outside the measured region.
-fn setup_validate(sections: usize) -> (Schema, String) {
+fn setup_validate(sections: usize) -> (Model, String) {
     (compile_schema(), make_document(sections))
 }
 
 #[library_benchmark]
-fn compile() -> Schema {
+fn compile() -> Model {
     black_box(compile_schema())
 }
 
 #[library_benchmark]
 #[bench::sections_5(setup_validate(5))]
 #[bench::sections_50(setup_validate(50))]
-fn validate((schema, doc): (Schema, String)) {
-    let mut v = Validator::new(schema, |_: &_, err| panic!("Validation error: {err:?}")).unwrap();
+fn validate((schema, doc): (Model, String)) {
+    let mut v = Validator::new(&schema, |_: &_, err| panic!("Validation error: {err:?}")).unwrap();
     validate_slice(&mut v, black_box(doc.as_bytes())).unwrap();
 }
 

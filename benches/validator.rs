@@ -1,10 +1,8 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use relaxng::model::{Compiler, Files, Syntax};
+use relaxng::model::{Compiler, Files, Model, Syntax};
 use relaxng::validator::{Validator, validate_slice};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
-use std::rc::Rc;
 
 mod document;
 
@@ -23,17 +21,17 @@ impl Files for InMemoryFiles {
     }
 }
 
-fn compile_schema() -> Rc<RefCell<Option<relaxng::model::DefineRule>>> {
+fn compile_schema() -> Model {
     let mut resources = HashMap::new();
     resources.insert("schema.rnc".to_string(), SCHEMA.to_string());
     let mut compiler = Compiler::new(InMemoryFiles(resources), Syntax::Compact);
     compiler
         .compile(Path::new("schema.rnc"))
         .expect("compile schema")
-        .start
+        .model
 }
 
-fn validate(schema: Rc<RefCell<Option<relaxng::model::DefineRule>>>, doc: &str) {
+fn validate(schema: &Model, doc: &str) {
     let mut v = Validator::new(schema, |_: &_, err| panic!("Validation error: {err:?}")).unwrap();
     validate_slice(&mut v, doc.as_bytes()).unwrap();
 }
@@ -51,7 +49,7 @@ fn bench_validate(c: &mut Criterion) {
     for sections in [5, 20, 50] {
         let doc = make_document(sections);
         group.bench_with_input(BenchmarkId::from_parameter(sections), &doc, |b, doc| {
-            b.iter(|| validate(schema.clone(), doc));
+            b.iter(|| validate(&schema, doc));
         });
     }
     group.finish();

@@ -5,9 +5,8 @@ use crate::validator::nameclass::{NameKey, NameMatcher, SchemaNames};
 use fnv::FnvHashMap;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::io;
-use std::rc::Rc;
 
 pub(crate) const MAX_PATTERNS: usize = 1 << 16;
 
@@ -603,32 +602,6 @@ impl Schema {
 // Schema builder (compile-time)
 // ---------------------------------------------------------------------------
 
-/// Identity key for a schema definition, used to deduplicate recursive `Ref`
-/// patterns during compilation.  Holds a clone of the model's `Rc` so that the
-/// heap allocation (and therefore its address) is guaranteed to remain stable.
-#[derive(Clone)]
-struct DefineId(Rc<RefCell<Option<model::DefineRule>>>);
-
-impl DefineId {
-    fn of(r: &PatRef) -> Self {
-        Self(r.0.clone())
-    }
-}
-
-impl PartialEq for DefineId {
-    fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for DefineId {}
-
-impl Hash for DefineId {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        Rc::as_ptr(&self.0).hash(state)
-    }
-}
-
 /// Build-time state for compiling a relaxng-model schema into the internal
 /// pattern representation.  Uses `Vec<Option<Pat>>` so that recursive `Ref`
 /// patterns can reserve a slot (`None`) before the referenced definition has
@@ -642,7 +615,7 @@ struct SchemaBuilder {
     names: Interner<NameClass>,
     datatypes: Interner<datatype::Datatypes>,
     datatype_values: Interner<datatype::DatatypeValues>,
-    refs: HashMap<DefineId, PatId>,
+    refs: HashMap<PatRef, PatId>,
     span_map: HashMap<u16, Vec<codemap::Span>>,
     /// Deferred `(placeholder, target)` pairs where the target was still an
     /// unresolved slot at the time `resolve_ref` was called (mutual recursion).
@@ -791,11 +764,11 @@ impl SchemaBuilder {
         self.push(Pat::List(p))
     }
 
-    fn get_ref(&self, id: &DefineId) -> Option<PatId> {
+    fn get_ref(&self, id: &PatRef) -> Option<PatId> {
         self.refs.get(id).copied()
     }
 
-    fn reserve_slot(&mut self, define_id: DefineId, _name: &str) -> PatId {
+    fn reserve_slot(&mut self, define_id: PatRef, _name: &str) -> PatId {
         if self.patterns.len() > 0xffff {
             self.overflowed = true;
             return *self.memo.get(&Pat::NotAllowed).unwrap_or(&PatId(0));
@@ -959,37 +932,37 @@ fn compute_flags(patterns: &mut [Pat]) {
 // Schema compilation
 // ---------------------------------------------------------------------------
 
-fn compile_pattern(s: &mut SchemaBuilder, p: &model::Pattern) -> PatId {
+fn compile_pattern(s: &mut SchemaBuilder, defs: &model::Model, p: &model::Pattern) -> PatId {
     match p {
         model::Pattern::Choice(v, _) => {
             let mut iter = v.iter().rev();
-            let mut right = compile_pattern(s, iter.next().unwrap());
+            let mut right = compile_pattern(s, defs, iter.next().unwrap());
             for left in iter {
-                let l = compile_pattern(s, left);
+                let l = compile_pattern(s, defs, left);
                 right = s.choice(l, right);
             }
             right
         }
         model::Pattern::Interleave(v, _) => {
             let mut iter = v.iter().rev();
-            let mut right = compile_pattern(s, iter.next().unwrap());
+            let mut right = compile_pattern(s, defs, iter.next().unwrap());
             for left in iter {
-                let l = compile_pattern(s, left);
+                let l = compile_pattern(s, defs, left);
                 right = s.interleave(l, right);
             }
             right
         }
         model::Pattern::Group(v, _) => {
             let mut iter = v.iter().rev();
-            let mut right = compile_pattern(s, iter.next().unwrap());
+            let mut right = compile_pattern(s, defs, iter.next().unwrap());
             for left in iter {
-                let l = compile_pattern(s, left);
+                let l = compile_pattern(s, defs, left);
                 right = s.group(l, right);
             }
             right
         }
         model::Pattern::Mixed(p, _) => {
-            let inner = compile_pattern(s, p);
+            let inner = compile_pattern(s, defs, p);
             s.mixed(inner)
         }
         model::Pattern::Empty(_) => s.empty(),
@@ -1000,40 +973,40 @@ fn compile_pattern(s: &mut SchemaBuilder, p: &model::Pattern) -> PatId {
         }
         model::Pattern::NotAllowed(_) => s.not_allowed(),
         model::Pattern::Optional(p, _) => {
-            let inner = compile_pattern(s, p);
+            let inner = compile_pattern(s, defs, p);
             let empty = s.empty();
             s.choice(inner, empty)
         }
         model::Pattern::ZeroOrMore(p, _) => {
-            let inner = compile_pattern(s, p);
+            let inner = compile_pattern(s, defs, p);
             let one = s.one_or_more(inner);
             let empty = s.empty();
             s.choice(one, empty)
         }
         model::Pattern::OneOrMore(p, _) => {
-            let inner = compile_pattern(s, p);
+            let inner = compile_pattern(s, defs, p);
             s.one_or_more(inner)
         }
         model::Pattern::Attribute(name, p, span, _) => {
-            let content = compile_pattern(s, p);
+            let content = compile_pattern(s, defs, p);
             let id = s.attribute(name.clone(), content);
             s.record_source_span(id, *span);
             id
         }
         model::Pattern::Element(name, p, span, _) => {
-            let content = compile_pattern(s, p);
+            let content = compile_pattern(s, defs, p);
             let id = s.element(name.clone(), content);
             s.record_source_span(id, *span);
             id
         }
         model::Pattern::Ref(whence, name, r) => {
-            let define_id = DefineId::of(r);
+            let define_id = *r;
             if let Some(id) = s.get_ref(&define_id) {
                 id
             } else {
                 let placeholder_id = s.reserve_slot(define_id, name);
-                if let Some(thing) = Rc::as_ref(&r.0).borrow().as_ref() {
-                    let id = compile_pattern(s, thing.pattern());
+                if let Some(thing) = defs.get(*r) {
+                    let id = compile_pattern(s, defs, thing.pattern());
                     s.resolve_ref(placeholder_id, id, name);
                     placeholder_id
                 } else {
@@ -1051,13 +1024,13 @@ fn compile_pattern(s: &mut SchemaBuilder, p: &model::Pattern) -> PatId {
             except,
             span,
         } => {
-            let except_id = except.as_ref().map(|e| compile_pattern(s, e));
+            let except_id = except.as_ref().map(|e| compile_pattern(s, defs, e));
             let id = s.datatype_name(datatype.clone(), except_id);
             s.record_source_span(id, *span);
             id
         }
         model::Pattern::List(p, _) => {
-            let inner = compile_pattern(s, p);
+            let inner = compile_pattern(s, defs, p);
             s.list(inner)
         }
     }
@@ -1069,14 +1042,9 @@ fn set_bit(bits: &[Cell<u64>], idx: usize) {
 }
 
 /// Compile a model pattern into a Schema and its start PatId.
-pub(crate) fn build_schema(
-    model: &Rc<RefCell<Option<model::DefineRule>>>,
-) -> Result<(Schema, PatId), SchemaError> {
+pub(crate) fn build_schema(model: &model::Model) -> Result<(Schema, PatId), SchemaError> {
     let mut builder = SchemaBuilder::new();
-    let start = compile_pattern(
-        &mut builder,
-        Rc::as_ref(model).borrow().as_ref().unwrap().pattern(),
-    );
+    let start = compile_pattern(&mut builder, model, model.start_rule().pattern());
     if builder.overflowed {
         return Err(SchemaError::TooManyPatterns);
     }

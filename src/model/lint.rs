@@ -1,4 +1,4 @@
-use crate::model::Pattern;
+use crate::model::{Model, PatRef, Pattern};
 use std::collections::HashSet;
 
 /// Lint warnings for patterns that are technically valid but likely unintended.
@@ -25,18 +25,23 @@ pub enum LintWarning {
 }
 
 /// Walk a compiled pattern tree and collect lint warnings.
-pub fn lint_pattern(pat: &Pattern) -> Vec<LintWarning> {
+pub fn lint_pattern(model: &Model, pat: &Pattern) -> Vec<LintWarning> {
     let mut warnings = Vec::new();
     let mut seen = HashSet::new();
-    lint_walk(pat, &mut warnings, &mut seen);
+    lint_walk(model, pat, &mut warnings, &mut seen);
     warnings
 }
 
-fn lint_walk(pat: &Pattern, warnings: &mut Vec<LintWarning>, seen: &mut HashSet<usize>) {
+fn lint_walk(
+    model: &Model,
+    pat: &Pattern,
+    warnings: &mut Vec<LintWarning>,
+    seen: &mut HashSet<PatRef>,
+) {
     match pat {
         Pattern::Choice(children, _span) => {
             for child in children {
-                lint_walk(child, warnings, seen);
+                lint_walk(model, child, warnings, seen);
             }
         }
         Pattern::Group(children, span) => {
@@ -47,7 +52,7 @@ fn lint_walk(pat: &Pattern, warnings: &mut Vec<LintWarning>, seen: &mut HashSet<
                 });
             }
             for child in children {
-                lint_walk(child, warnings, seen);
+                lint_walk(model, child, warnings, seen);
             }
         }
         Pattern::Interleave(children, span) => {
@@ -58,34 +63,32 @@ fn lint_walk(pat: &Pattern, warnings: &mut Vec<LintWarning>, seen: &mut HashSet<
                 });
             }
             for child in children {
-                lint_walk(child, warnings, seen);
+                lint_walk(model, child, warnings, seen);
             }
         }
         Pattern::Optional(inner, span) => {
             check_redundant_wrapping("optional", inner, *span, warnings);
-            lint_walk(inner, warnings, seen);
+            lint_walk(model, inner, warnings, seen);
         }
         Pattern::ZeroOrMore(inner, span) => {
             check_redundant_wrapping("zeroOrMore", inner, *span, warnings);
-            lint_walk(inner, warnings, seen);
+            lint_walk(model, inner, warnings, seen);
         }
         Pattern::OneOrMore(inner, span) => {
             check_redundant_wrapping("oneOrMore", inner, *span, warnings);
-            lint_walk(inner, warnings, seen);
+            lint_walk(model, inner, warnings, seen);
         }
         Pattern::Mixed(inner, _) | Pattern::List(inner, _) => {
-            lint_walk(inner, warnings, seen);
+            lint_walk(model, inner, warnings, seen);
         }
         Pattern::Element(_, inner, _, _) | Pattern::Attribute(_, inner, _, _) => {
-            lint_walk(inner, warnings, seen);
+            lint_walk(model, inner, warnings, seen);
         }
         Pattern::Ref(_, _, pat_ref) => {
-            let ptr = pat_ref.0.as_ptr() as usize;
-            if seen.insert(ptr) {
-                let borrowed = pat_ref.0.borrow();
-                if let Some(rule) = borrowed.as_ref() {
-                    lint_walk(rule.pattern(), warnings, seen);
-                }
+            if seen.insert(*pat_ref)
+                && let Some(rule) = model.get(*pat_ref)
+            {
+                lint_walk(model, rule.pattern(), warnings, seen);
             }
         }
         Pattern::DatatypeName {
@@ -104,7 +107,7 @@ fn lint_walk(pat: &Pattern, warnings: &mut Vec<LintWarning>, seen: &mut HashSet<
                 });
             }
             if let Some(e) = except {
-                lint_walk(e, warnings, seen);
+                lint_walk(model, e, warnings, seen);
             }
         }
         Pattern::Empty(_)
@@ -163,9 +166,11 @@ fn check_redundant_wrapping(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DefineRule, PatRef};
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use crate::model::DefineRule;
+
+    fn no_defs() -> Model {
+        Model::new(Vec::new(), PatRef(0))
+    }
 
     fn dummy_span() -> codemap::Span {
         let mut codemap = codemap::CodeMap::new();
@@ -188,14 +193,14 @@ mod tests {
     #[test]
     fn no_warnings_for_clean_pattern() {
         let pat = Pattern::Choice(vec![empty(), text()], dummy_span());
-        let warnings = lint_pattern(&pat);
+        let warnings = lint_pattern(&no_defs(), &pat);
         assert!(warnings.is_empty());
     }
 
     #[test]
     fn dead_group_detected() {
         let pat = Pattern::Group(vec![text(), not_allowed()], dummy_span());
-        let warnings = lint_pattern(&pat);
+        let warnings = lint_pattern(&no_defs(), &pat);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].is_dead_composite());
         if let LintWarning::DeadComposite { kind, .. } = &warnings[0] {
@@ -206,7 +211,7 @@ mod tests {
     #[test]
     fn dead_interleave_detected() {
         let pat = Pattern::Interleave(vec![text(), not_allowed()], dummy_span());
-        let warnings = lint_pattern(&pat);
+        let warnings = lint_pattern(&no_defs(), &pat);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].is_dead_composite());
         if let LintWarning::DeadComposite { kind, .. } = &warnings[0] {
@@ -218,7 +223,7 @@ mod tests {
     fn redundant_optional_optional() {
         let inner = Pattern::Optional(Box::new(empty()), dummy_span());
         let pat = Pattern::Optional(Box::new(inner), dummy_span());
-        let warnings = lint_pattern(&pat);
+        let warnings = lint_pattern(&no_defs(), &pat);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].is_redundant_wrapping());
         if let LintWarning::RedundantWrapping { outer, inner, .. } = &warnings[0] {
@@ -231,7 +236,7 @@ mod tests {
     fn redundant_optional_zero_or_more() {
         let inner = Pattern::ZeroOrMore(Box::new(text()), dummy_span());
         let pat = Pattern::Optional(Box::new(inner), dummy_span());
-        let warnings = lint_pattern(&pat);
+        let warnings = lint_pattern(&no_defs(), &pat);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].is_redundant_wrapping());
         if let LintWarning::RedundantWrapping { outer, inner, .. } = &warnings[0] {
@@ -244,7 +249,7 @@ mod tests {
     fn redundant_zero_or_more_zero_or_more() {
         let inner = Pattern::ZeroOrMore(Box::new(text()), dummy_span());
         let pat = Pattern::ZeroOrMore(Box::new(inner), dummy_span());
-        let warnings = lint_pattern(&pat);
+        let warnings = lint_pattern(&no_defs(), &pat);
         assert_eq!(warnings.len(), 1);
         if let LintWarning::RedundantWrapping { outer, inner, .. } = &warnings[0] {
             assert_eq!(*outer, "zeroOrMore");
@@ -256,7 +261,7 @@ mod tests {
     fn redundant_zero_or_more_one_or_more() {
         let inner = Pattern::OneOrMore(Box::new(text()), dummy_span());
         let pat = Pattern::ZeroOrMore(Box::new(inner), dummy_span());
-        let warnings = lint_pattern(&pat);
+        let warnings = lint_pattern(&no_defs(), &pat);
         assert_eq!(warnings.len(), 1);
         if let LintWarning::RedundantWrapping { outer, inner, .. } = &warnings[0] {
             assert_eq!(*outer, "zeroOrMore");
@@ -268,7 +273,7 @@ mod tests {
     fn redundant_zero_or_more_optional() {
         let inner = Pattern::Optional(Box::new(text()), dummy_span());
         let pat = Pattern::ZeroOrMore(Box::new(inner), dummy_span());
-        let warnings = lint_pattern(&pat);
+        let warnings = lint_pattern(&no_defs(), &pat);
         assert_eq!(warnings.len(), 1);
         if let LintWarning::RedundantWrapping { outer, inner, .. } = &warnings[0] {
             assert_eq!(*outer, "zeroOrMore");
@@ -280,7 +285,7 @@ mod tests {
     fn redundant_one_or_more_zero_or_more() {
         let inner = Pattern::ZeroOrMore(Box::new(text()), dummy_span());
         let pat = Pattern::OneOrMore(Box::new(inner), dummy_span());
-        let warnings = lint_pattern(&pat);
+        let warnings = lint_pattern(&no_defs(), &pat);
         assert_eq!(warnings.len(), 1);
         if let LintWarning::RedundantWrapping { outer, inner, .. } = &warnings[0] {
             assert_eq!(*outer, "oneOrMore");
@@ -293,7 +298,7 @@ mod tests {
         // oneOrMore(optional(x)) is NOT redundant — it means "1+ of (x or nothing)"
         let inner = Pattern::Optional(Box::new(text()), dummy_span());
         let pat = Pattern::OneOrMore(Box::new(inner), dummy_span());
-        let warnings = lint_pattern(&pat);
+        let warnings = lint_pattern(&no_defs(), &pat);
         assert!(warnings.is_empty());
     }
 
@@ -303,7 +308,7 @@ mod tests {
         // rules don't flag it since it's arguable. If needed, add later.
         let inner = Pattern::OneOrMore(Box::new(text()), dummy_span());
         let pat = Pattern::OneOrMore(Box::new(inner), dummy_span());
-        let warnings = lint_pattern(&pat);
+        let warnings = lint_pattern(&no_defs(), &pat);
         assert!(warnings.is_empty());
     }
 
@@ -313,9 +318,9 @@ mod tests {
         let span = dummy_span();
         let inner_pat = Pattern::Group(vec![text(), not_allowed()], dummy_span());
         let define = DefineRule::AssignCombine(span, None, inner_pat);
-        let pat_ref = Rc::new(RefCell::new(Some(define)));
-        let ref_pat = Pattern::Ref(dummy_span(), "test".to_string(), PatRef(pat_ref));
-        let warnings = lint_pattern(&ref_pat);
+        let model = Model::new(vec![Some(define)], PatRef(0));
+        let ref_pat = Pattern::Ref(dummy_span(), "test".to_string(), PatRef(0));
+        let warnings = lint_pattern(&model, &ref_pat);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].is_dead_composite());
     }
@@ -323,15 +328,14 @@ mod tests {
     #[test]
     fn handles_recursive_refs() {
         // Build a self-referencing Ref — lint should not infinite loop
-        let pat_ref: Rc<RefCell<Option<DefineRule>>> = Rc::new(RefCell::new(None));
-        let ref_pat = Pattern::Ref(dummy_span(), "rec".to_string(), PatRef(Rc::clone(&pat_ref)));
+        let ref_pat = Pattern::Ref(dummy_span(), "rec".to_string(), PatRef(0));
         let choice = Pattern::Choice(vec![text(), ref_pat], dummy_span());
         let define = DefineRule::AssignCombine(dummy_span(), None, choice);
-        *pat_ref.borrow_mut() = Some(define);
+        let model = Model::new(vec![Some(define)], PatRef(0));
 
-        let top = Pattern::Ref(dummy_span(), "rec".to_string(), PatRef(pat_ref));
+        let top = Pattern::Ref(dummy_span(), "rec".to_string(), PatRef(0));
         // Should terminate without warnings (no NotAllowed in the choice)
-        let warnings = lint_pattern(&top);
+        let warnings = lint_pattern(&model, &top);
         assert!(warnings.is_empty());
     }
 }

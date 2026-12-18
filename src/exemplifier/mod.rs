@@ -24,18 +24,16 @@ mod datatypes;
 mod document;
 mod names;
 
-use crate::model::DefineRule;
+use crate::model::Model;
 use analysis::Analysis;
 use arbitrary::Unstructured;
 use names::Vocabulary;
 use rand::RngCore;
 use rand::SeedableRng;
-use std::cell::RefCell;
-use std::rc::Rc;
 
 /// Generator for random XML instance documents conforming to a RelaxNG schema.
 pub struct Generator {
-    start: Rc<RefCell<Option<DefineRule>>>,
+    model: Model,
     analysis: Analysis,
     vocab: Vocabulary,
     default_fuel: usize,
@@ -43,32 +41,30 @@ pub struct Generator {
 }
 
 impl Generator {
-    /// Build a generator from a compiled schema start rule.
+    /// Build a generator from a compiled schema.
     ///
-    /// `start` is the value returned by [`crate::model::Compiler::compile`].
+    /// `model` is the [`crate::model::CompileResult::model`] returned by
+    /// [`crate::model::Compiler::compile`].
     /// `fuel` controls the approximate document size; larger values produce more deeply nested or
     /// repeated content.
     ///
     /// Output is pretty-printed by default; call `.pretty(false)` to get compact single-line output.
-    pub fn new(start: Rc<RefCell<Option<DefineRule>>>, fuel: usize) -> Self {
-        let (analysis, vocab) = {
-            let borrow = start.borrow();
-            if let Some(rule) = borrow.as_ref() {
-                (
-                    Analysis::new(rule.pattern()),
-                    Vocabulary::from_pattern(rule.pattern()),
-                )
-            } else {
-                (Analysis::default(), Vocabulary::default())
-            }
-        };
+    pub fn new(model: Model, fuel: usize) -> Self {
+        let pattern = model.start_rule().pattern();
+        let analysis = Analysis::new(&model, pattern);
+        let vocab = Vocabulary::from_pattern(&model, pattern);
         Generator {
-            start,
+            model,
             analysis,
             vocab,
             default_fuel: fuel,
             pretty: true,
         }
+    }
+
+    /// The compiled schema that documents are generated from.
+    pub fn model(&self) -> &Model {
+        &self.model
     }
 
     /// Control whether generated documents are pretty-printed (default: `true`).
@@ -84,19 +80,15 @@ impl Generator {
     /// function always returns a document (it never panics due to insufficient randomness).
     pub fn generate_from_bytes(&self, bytes: &[u8]) -> String {
         let mut u = Unstructured::new(bytes);
-        let borrow = self.start.borrow();
-        if let Some(rule) = borrow.as_ref() {
-            let output = document::generate_pattern(
-                rule.pattern(),
-                &mut u,
-                self.default_fuel,
-                &self.analysis,
-                &self.vocab,
-            );
-            document::serialize_document(&output, self.pretty)
-        } else {
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><error/>".to_string()
-        }
+        let output = document::generate_pattern(
+            &self.model,
+            self.model.start_rule().pattern(),
+            &mut u,
+            self.default_fuel,
+            &self.analysis,
+            &self.vocab,
+        );
+        document::serialize_document(&output, self.pretty)
     }
 
     /// Generate a document with a `u64` seed for reproducible output.
@@ -118,7 +110,7 @@ impl Generator {
     /// validates against the schema.
     pub fn coverage_tour(&self) -> Vec<String> {
         coverage::coverage_tour(
-            &self.start,
+            &self.model,
             &self.analysis,
             &self.vocab,
             self.default_fuel,
@@ -131,13 +123,13 @@ impl Generator {
 mod tests {
     use super::*;
 
-    fn compile_schema(rnc: &str) -> Rc<RefCell<Option<DefineRule>>> {
+    fn compile_schema(rnc: &str) -> Model {
         use crate::model::{Compiler, FsFiles, Syntax};
         let dir = tempfile::tempdir().expect("tmpdir");
         let path = dir.path().join("schema.rnc");
         std::fs::write(&path, rnc).expect("write schema");
         let mut compiler = Compiler::new(FsFiles, Syntax::Compact);
-        compiler.compile(&path).expect("compile schema").start
+        compiler.compile(&path).expect("compile schema").model
     }
 
     #[test]

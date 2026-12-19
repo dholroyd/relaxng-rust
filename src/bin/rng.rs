@@ -9,19 +9,19 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
-use structopt::StructOpt;
+use clap::{Parser, Subcommand};
 
-#[derive(Debug, StructOpt)]
+#[derive(Debug, Parser)]
 struct Cli {
     /// Schema syntax: auto, compact, xml (default: auto, detects from file extension)
-    #[structopt(long, default_value = "auto", possible_values = &["auto", "compact", "xml"])]
+    #[arg(long, default_value = "auto", value_parser = ["auto", "compact", "xml"])]
     syntax: String,
 
-    #[structopt(subcommand)]
+    #[command(subcommand)]
     command: Command,
 }
 
-#[derive(Debug, StructOpt)]
+#[derive(Debug, Subcommand)]
 enum Command {
     /// Validate XML documents against a RELAX NG schema
     Validate { schema: PathBuf, xml: Vec<PathBuf> },
@@ -29,7 +29,7 @@ enum Command {
     Coverage {
         schema: PathBuf,
         xml: Vec<PathBuf>,
-        #[structopt(long, default_value = "text", possible_values = &["text", "html"])]
+        #[arg(long, default_value = "text", value_parser = ["text", "html"])]
         format: String,
     },
     /// Check a schema for potential issues
@@ -37,18 +37,18 @@ enum Command {
     /// Generate example XML documents from a schema
     Example {
         schema: PathBuf,
-        #[structopt(long, default_value = "20")]
+        #[arg(long, default_value = "20")]
         fuel: usize,
-        #[structopt(long)]
+        #[arg(long)]
         seed: Option<u64>,
-        #[structopt(long, default_value = "1")]
+        #[arg(long, default_value = "1")]
         count: usize,
-        #[structopt(long)]
+        #[arg(long)]
         out_dir: Option<PathBuf>,
-        #[structopt(long)]
+        #[arg(long)]
         coverage: bool,
         /// Emit compact single-line XML instead of indented output
-        #[structopt(long)]
+        #[arg(long)]
         compact: bool,
     },
 }
@@ -62,7 +62,7 @@ fn parse_syntax(s: &str) -> Syntax {
 }
 
 fn main() {
-    let cli = Cli::from_args();
+    let cli = Cli::parse();
     let syntax = parse_syntax(&cli.syntax);
     match cli.command {
         Command::Validate { schema, xml } => validate(syntax, schema, xml),

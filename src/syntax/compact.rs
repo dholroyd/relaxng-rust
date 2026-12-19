@@ -5,10 +5,10 @@ use nom::combinator::cut;
 use nom::sequence::preceded;
 use nom::{
     branch::alt,
-    bytes::complete::{is_not, tag, take_till, take_until, take_while, take_while1},
+    bytes::complete::{is_not, tag, take_till, take_until, take_while},
     combinator::{all_consuming, eof, map, not, opt, peek, recognize, verify},
     error::ErrorKind,
-    multi::{fold_many0, fold_many1, many0, many1, separated_list0, separated_list1},
+    multi::{fold_many0, many0, many1, separated_list0, separated_list1},
     sequence::delimited,
 };
 use nom_locate::{LocatedSpan, position};
@@ -781,19 +781,21 @@ fn is_keyword(name: &str) -> bool {
 // Parse a single atomic pattern with annotations and postfix operators (?, *, +).
 // This does NOT handle binary operators (|, &, ,) — those are handled iteratively
 // in `pattern` to avoid O(n) recursion depth on long chains like `a | b | c | ...`.
-fn pattern_primary(input: Span) -> IResult<Span, Pattern> {
+//
+// Also returns the input after any whitespace and comments that follow the pattern, so that
+// callers can look for the next token without scanning them again.
+fn pattern_primary(input: Span) -> IResult<Span, (Pattern, Span)> {
     // annotatedPrimary: follow annotations here belong to the primary, inside any repetition
     let (input, primary) = lead_annotated_primary(input)?;
     let (input, primary) = data_except(input, primary)?;
-    let (input, follow) = follow_annotation_list(input)?;
+    let (input, (follow, op_at)) = follow_annotations_then_space(input)?;
     let result = with_follow_annotations(primary, follow);
 
     // repeatedPrimary: at most one postfix operator, which binds tighter than binary operators,
     // and then follow annotations for the repetition as a whole
-    let (op_at, _) = space_comment0(input)?;
     let Ok((i, op)) = satisfy::<_, _, Error<Span>>(|c| matches!(c, '?' | '*' | '+')).parse(op_at)
     else {
-        return Ok((input, result));
+        return Ok((input, (result, op_at)));
     };
     if is_data_except(&result) {
         return Err(nom::Err::Failure(Error::ExceptNeedsParentheses(op_at)));
@@ -805,15 +807,14 @@ fn pattern_primary(input: Span) -> IResult<Span, Pattern> {
         '*' => Pattern::ZeroOrMore(span, result),
         _ => Pattern::OneOrMore(span, result),
     };
-    let (i, follow) = follow_annotation_list(i)?;
-    Ok((i, with_follow_annotations(repeated, follow)))
+    let (i, (follow, after)) = follow_annotations_then_space(i)?;
+    Ok((i, (with_follow_annotations(repeated, follow), after)))
 }
 
 /// leadAnnotatedPrimary: a primary pattern, with any leading annotations (`##` documentation,
 /// and `[...]`)
 fn lead_annotated_primary(input: Span) -> IResult<Span, Pattern> {
     let (input, annotations) = maybe_annotations(input)?;
-    let (input, _) = space_comment0(input)?;
     let (input, primary) = alt((
         map(element_pattern, Pattern::Element),
         map(attribute_pattern, Pattern::Attribute),
@@ -901,11 +902,21 @@ fn with_follow_annotations(pattern: Pattern, follow: Vec<AnnotationElement>) -> 
 }
 
 fn pattern(input: Span) -> IResult<Span, Pattern> {
+    map(pattern_and_space, |(p, _)| p).parse(input)
+}
+
+/// A [`pattern`], and the input after any whitespace and comments that follow it.  The parser's
+/// remaining input is the latter.
+fn pattern_then_space(input: Span) -> IResult<Span, Pattern> {
+    let (_, (p, after)) = pattern_and_space(input)?;
+    Ok((after, p))
+}
+
+fn pattern_and_space(input: Span) -> IResult<Span, (Pattern, Span)> {
     let (input, _guard) = RecursionGuard::enter(input)?;
-    let (mut input, mut result) = pattern_primary(input)?;
+    let (mut input, (mut result, mut op_at)) = pattern_primary(input)?;
 
     loop {
-        let (op_at, _) = space_comment0(input)?;
         let Ok((i, op)) =
             satisfy::<_, _, Error<Span>>(|c| matches!(c, ',' | '&' | '|')).parse(op_at)
         else {
@@ -916,7 +927,7 @@ fn pattern(input: Span) -> IResult<Span, Pattern> {
             return Err(parens_needed());
         }
         let (i, _) = space_comment0(i)?;
-        let (i, right) = pattern_primary(i)?;
+        let (i, (right, after)) = pattern_primary(i)?;
         if is_data_except(&right) {
             return Err(parens_needed());
         }
@@ -928,8 +939,9 @@ fn pattern(input: Span) -> IResult<Span, Pattern> {
             _ => Pattern::ChoicePair(span, left, right),
         };
         input = i;
+        op_at = after;
     }
-    IResult::Ok((input, result))
+    IResult::Ok((input, (result, op_at)))
 }
 // "element" nameClass "{" pattern "}"
 fn element_pattern(input: Span) -> IResult<Span, ElementPattern> {
@@ -940,20 +952,18 @@ fn element_pattern(input: Span) -> IResult<Span, ElementPattern> {
         space_comment0,
         tag("{"),
         space_comment0,
-        cut(pattern),
-        space_comment0,
+        cut(pattern_then_space),
         cut(tag("}")),
         position,
     );
 
-    map(
-        parse,
-        |(start, _, name_class, _, _, _, pattern, _, _, end)| ElementPattern {
+    map(parse, |(start, _, name_class, _, _, _, pattern, _, end)| {
+        ElementPattern {
             span: span(start, end),
             name_class,
             pattern: Box::new(pattern),
-        },
-    )
+        }
+    })
     .parse(input)
 }
 
@@ -966,20 +976,18 @@ fn attribute_pattern(input: Span) -> IResult<Span, AttributePattern> {
         space_comment0,
         tag("{"),
         space_comment0,
-        cut(pattern),
-        space_comment0,
+        cut(pattern_then_space),
         cut(tag("}")),
         position,
     );
 
-    map(
-        parse,
-        |(start, _, name_class, _, _, _, pattern, _, _, end)| AttributePattern {
+    map(parse, |(start, _, name_class, _, _, _, pattern, _, end)| {
+        AttributePattern {
             span: span(start, end),
             name_class,
             pattern: Box::new(pattern),
-        },
-    )
+        }
+    })
     .parse(input)
 }
 fn list_pattern(input: Span) -> IResult<Span, ListPattern> {
@@ -988,13 +996,12 @@ fn list_pattern(input: Span) -> IResult<Span, ListPattern> {
         space_comment0,
         tag("{"),
         space_comment0,
-        cut(pattern),
-        space_comment0,
+        cut(pattern_then_space),
         cut(tag("}")),
         position,
     );
 
-    map(parse, |(start, _, _, _, pattern, _, _, end)| {
+    map(parse, |(start, _, _, _, pattern, _, end)| {
         ListPattern(span(start, end), Box::new(pattern))
     })
     .parse(input)
@@ -1005,13 +1012,12 @@ fn mixed_pattern(input: Span) -> IResult<Span, MixedPattern> {
         space_comment0,
         tag("{"),
         space_comment0,
-        cut(pattern),
-        space_comment0,
+        cut(pattern_then_space),
         cut(tag("}")),
         position,
     );
 
-    map(parse, |(start, _, _, _, pattern, _, _, end)| {
+    map(parse, |(start, _, _, _, pattern, _, end)| {
         MixedPattern(span(start, end), Box::new(pattern))
     })
     .parse(input)
@@ -1060,13 +1066,12 @@ fn group_pattern(input: Span) -> IResult<Span, Pattern> {
     let parse = (
         tag("("),
         space_comment0,
-        pattern,
-        space_comment0,
+        pattern_then_space,
         tag(")"),
         position,
     );
 
-    let mut parser = map(parse, |(start, _, content, _, _, end)| {
+    let mut parser = map(parse, |(start, _, content, _, end)| {
         Pattern::Group(span(start, end), Box::new(content))
     });
 
@@ -1147,7 +1152,6 @@ fn param(input: Span) -> IResult<Span, Param> {
     let parse = (
         position,
         maybe_annotations,
-        space_comment0,
         identifier_or_keyword,
         space_comment0,
         tag("="),
@@ -1156,15 +1160,14 @@ fn param(input: Span) -> IResult<Span, Param> {
         position,
     );
 
-    let mut parser = map(
-        parse,
-        |(start, annotations, _, name, _, _, _, value, end)| Param {
+    let mut parser = map(parse, |(start, annotations, name, _, _, _, value, end)| {
+        Param {
             span: span(start, end),
             annotations,
             name,
             value,
-        },
-    );
+        }
+    });
 
     parser.parse(input)
 }
@@ -1200,7 +1203,6 @@ fn name_class_primary(input: Span) -> IResult<Span, NameClass> {
 /// name class, but not an except
 fn lead_annotated_primary_name_class(input: Span) -> IResult<Span, NameClass> {
     let (input, annotations) = maybe_annotations(input)?;
-    let (input, _) = space_comment0(input)?;
     let (input, primary) = alt((
         name_led_name_class,
         map(any_name_nc, NameClass::AnyName),
@@ -1385,7 +1387,6 @@ fn name_led_member<T>(
 
 fn annotated_grammar_component(input: Span) -> IResult<Span, GrammarContent> {
     let (input, annotations) = maybe_annotations(input)?;
-    let (input, _) = space_comment0(input)?;
     let (input, mut item) = alt((
         map(start, GrammarContent::Define),
         map(define, GrammarContent::Define),
@@ -1553,7 +1554,6 @@ fn include_content(input: Span) -> IResult<Span, IncludeContent> {
 
 fn annotated_include_component(input: Span) -> IResult<Span, IncludeContent> {
     let (input, annotations) = maybe_annotations(input)?;
-    let (input, _) = space_comment0(input)?;
     let (input, mut item) = alt((
         map(start, IncludeContent::Define),
         map(define, IncludeContent::Define),
@@ -1592,20 +1592,32 @@ fn div_include_content(input: Span) -> IResult<Span, Div<IncludeContent>> {
 /// but documentation, so it is left for the annotation parsers; a `##` line anywhere else is a
 /// syntax error, as in Jing.
 fn space_comment0(input: Span) -> IResult<Span, Span> {
-    recognize(fold_many0(
-        alt((separator_chars, comment)),
-        || (),
-        |_, _| (),
-    ))
-    .parse(input)
+    let len = space_comment_len(input.fragment());
+    Ok(nom::Input::take_split(&input, len))
 }
 fn space_comment1(input: Span) -> IResult<Span, Span> {
-    recognize(fold_many1(
-        alt((separator_chars, comment)),
-        || (),
-        |_, _| (),
-    ))
-    .parse(input)
+    match space_comment_len(input.fragment()) {
+        0 => Err(nom::Err::Error(Error::Nom(input, ErrorKind::Many1))),
+        len => Ok(nom::Input::take_split(&input, len)),
+    }
+}
+
+/// The length of the whitespace and single-`#` comments at the start of `text`.  A comment ends
+/// before the newline or escaped line feed that ends its line.
+fn space_comment_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b' ' | b'\t' | b'\n' => i += 1,
+            b'#' if bytes.get(i + 1) != Some(&b'#') => {
+                i += text[i..].find(['\n', ESCAPED_LF]).unwrap_or(text.len() - i);
+            }
+            _ if text[i..].starts_with(ESCAPED_LF) => i += ESCAPED_LF.len_utf8(),
+            _ => break,
+        }
+    }
+    i
 }
 
 /// Zero or more `item`s, with optional whitespace and comments between them.  Whitespace is
@@ -1637,21 +1649,10 @@ fn after_keyword(input: Span) -> IResult<Span, Span> {
     alt((space_comment1, recognize(not(nc_name_char)))).parse(input)
 }
 
-/// Matches one or more whitespace characters.  Following escape interpretation, an escaped
-/// line feed counts as whitespace, but an escaped carriage return does not.
-fn separator_chars(input: Span) -> IResult<Span, Span> {
-    take_while1(|c| matches!(c, ' ' | '\t' | '\n' | ESCAPED_LF)).parse(input)
-}
-
 /// The remainder of a comment line; a comment is ended by either a newline or an escaped line
 /// feed
 fn rest_of_line(input: Span) -> IResult<Span, Span> {
     take_till(|c| c == '\n' || c == ESCAPED_LF).parse(input)
-}
-
-/// Matches a single-# comment but NOT ## documentation comments
-fn comment(input: Span) -> IResult<Span, Span> {
-    recognize((tag("#"), not(peek(tag("#"))), rest_of_line)).parse(input)
 }
 
 /// The content of one `##` line: the text after the run of #s, with one leading space stripped
@@ -1697,20 +1698,33 @@ fn documentation(input: Span) -> IResult<Span, Documentation> {
     ))
 }
 
-/// Parse zero or more documentation comments (separated by whitespace/single-# comments)
-fn documentations(input: Span) -> IResult<Span, Vec<Documentation>> {
-    separated_list0(space_comment1, documentation).parse(input)
-}
-
 fn maybe_initial_annotation(input: Span) -> IResult<Span, Option<InitialAnnotation>> {
     opt(map((initial_annotation, space_comment0), |(anno, _)| anno)).parse(input)
 }
 
-/// Parse optional annotations: zero or more ## doc lines, then optionally [...]
+/// Parse optional annotations: zero or more ## doc lines, then optionally [...].  The remaining
+/// input is after any whitespace and comments that follow them.
 fn maybe_annotations(input: Span) -> IResult<Span, Option<Annotations>> {
-    let (input, docs) = documentations(input)?;
-    let (input, _) = space_comment0(input)?;
-    let (input, initial) = maybe_initial_annotation(input)?;
+    match input.fragment().chars().next() {
+        Some('#' | '[' | ' ' | '\t' | '\n' | ESCAPED_LF) | None => {}
+        Some(_) => return Ok((input, None)),
+    }
+    let mut docs = vec![];
+    let mut after = input;
+    loop {
+        match documentation(after) {
+            Ok((i, doc)) => {
+                docs.push(doc);
+                after = space_comment0(i)?.0;
+            }
+            Err(nom::Err::Error(_)) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    if docs.is_empty() {
+        after = space_comment0(input)?.0;
+    }
+    let (input, initial) = maybe_initial_annotation(after)?;
     if docs.is_empty() && initial.is_none() {
         Ok((input, None))
     } else {
@@ -1746,6 +1760,27 @@ fn initial_annotation(input: Span) -> IResult<Span, InitialAnnotation> {
     );
 
     parser.parse(input)
+}
+
+/// Like [`follow_annotation_list`], but also returns the input after the whitespace and comments
+/// that follow the annotations, so that the caller needn't scan them again.
+fn follow_annotations_then_space(mut input: Span) -> IResult<Span, (Vec<AnnotationElement>, Span)> {
+    let mut follow = vec![];
+    loop {
+        let (after, _) = space_comment0(input)?;
+        if after.fragment().starts_with(">>") {
+            match follow_annotation(input) {
+                Ok((i, anno)) => {
+                    follow.push(anno);
+                    input = i;
+                    continue;
+                }
+                Err(nom::Err::Error(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        return Ok((input, (follow, after)));
+    }
 }
 
 fn follow_annotation_list(input: Span) -> IResult<Span, Vec<AnnotationElement>> {
@@ -2297,8 +2332,9 @@ mod test {
     fn test_documentations_multiple() {
         // adjacent lines are merged; a blank line or `#` comment separates documentation
         let input = "## line one\n  ##   line two\n\n## after blank\n# plain\n## after comment";
-        let (remaining, result) = documentations(Span::from(input)).expect("failed to parse");
+        let (remaining, result) = maybe_annotations(Span::from(input)).expect("failed to parse");
         assert_eq!(remaining.fragment(), &"");
+        let result = result.unwrap().documentation;
         let content: Vec<_> = result.iter().map(|d| d.content.as_str()).collect();
         // as translated by trang
         assert_eq!(

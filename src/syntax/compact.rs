@@ -815,35 +815,64 @@ fn pattern_primary(input: Span) -> IResult<Span, (Pattern, Span)> {
 /// and `[...]`)
 fn lead_annotated_primary(input: Span) -> IResult<Span, Pattern> {
     let (input, annotations) = maybe_annotations(input)?;
-    let (input, primary) = alt((
-        map(element_pattern, Pattern::Element),
-        map(attribute_pattern, Pattern::Attribute),
-        map(list_pattern, Pattern::List),
-        map(mixed_pattern, Pattern::Mixed),
-        map(datatype_value_pattern, Pattern::DatatypeValue),
-        name_led_pattern,
-        map((tag("parent"), after_keyword, identifier), |(_, _, p)| {
-            Pattern::Parent(p)
-        }),
-        map((position, tag("empty"), position), |(s, _, e)| {
-            Pattern::Empty(span(s, e))
-        }),
-        map((position, tag("text"), position), |(s, _, e)| {
-            Pattern::Text(span(s, e))
-        }),
-        map((position, tag("notAllowed"), position), |(s, _, e)| {
-            Pattern::NotAllowed(span(s, e))
-        }),
-        map(external_pattern, Pattern::External),
-        map(grammar_pattern, Pattern::Grammar),
-        group_pattern,
-    ))
-    .parse(input)?;
+    let (input, primary) = primary(input)?;
     let result = match annotations {
         Some(annos) => Pattern::Annotated(annos, Box::new(primary)),
         None => primary,
     };
     Ok((input, result))
+}
+
+/// A primary pattern, without annotations.  The first character, or the name that begins the
+/// input, decides which alternative to try, instead of trying each in turn.
+fn primary(input: Span) -> IResult<Span, Pattern> {
+    let result = match input.fragment().chars().next() {
+        // the last alternative, so its own error is reported if it fails
+        Some('(') => return group_pattern(input),
+        Some('"' | '\'') => map(datatype_value_pattern, Pattern::DatatypeValue).parse(input),
+        _ => match nc_name_text(input).map(|(_, name)| *name.fragment()) {
+            Ok(keyword) if is_keyword(keyword) => {
+                keyword_primary(keyword, input).or_else(|e| match e {
+                    // a keyword can still be the prefix of a CName, e.g. `element:x`
+                    nom::Err::Error(_) => name_led_pattern(input),
+                    e => Err(e),
+                })
+            }
+            _ => name_led_pattern(input),
+        },
+    };
+    result.map_err(|e| match e {
+        nom::Err::Error(_) => nom::Err::Error(Error::Nom(input, ErrorKind::Tag)),
+        e => e,
+    })
+}
+
+fn keyword_primary<'a>(keyword: &str, input: Span<'a>) -> IResult<Span<'a>, Pattern> {
+    match keyword {
+        "element" => map(element_pattern, Pattern::Element).parse(input),
+        "attribute" => map(attribute_pattern, Pattern::Attribute).parse(input),
+        "list" => map(list_pattern, Pattern::List).parse(input),
+        "mixed" => map(mixed_pattern, Pattern::Mixed).parse(input),
+        "parent" => map((tag("parent"), after_keyword, identifier), |(_, _, p)| {
+            Pattern::Parent(p)
+        })
+        .parse(input),
+        "empty" => map((position, tag("empty"), position), |(s, _, e)| {
+            Pattern::Empty(span(s, e))
+        })
+        .parse(input),
+        "text" => map((position, tag("text"), position), |(s, _, e)| {
+            Pattern::Text(span(s, e))
+        })
+        .parse(input),
+        "notAllowed" => map((position, tag("notAllowed"), position), |(s, _, e)| {
+            Pattern::NotAllowed(span(s, e))
+        })
+        .parse(input),
+        "external" => map(external_pattern, Pattern::External).parse(input),
+        "grammar" => map(grammar_pattern, Pattern::Grammar).parse(input),
+        _ => name_led_pattern(input),
+    }
 }
 
 /// dataExcept: if `primary` is a datatype name, with any parameters, followed by `-`, add the

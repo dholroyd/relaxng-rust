@@ -16,7 +16,7 @@ validator = ["dep:xml-syntax-reader", "dep:fnv"]
 # Generate random example documents from a schema
 exemplifier = ["dep:arbitrary", "dep:rand"]
 # The `rng` command line program
-tool = ["validator", "exemplifier", "dep:structopt", "dep:structopt-derive"]
+tool = ["validator", "exemplifier", "dep:clap"]
 
 [dependencies]
 nom = "8.0"
@@ -40,8 +40,7 @@ arbitrary = { version = "1", optional = true }
 rand = { version = "0.9", features = ["small_rng"], optional = true }
 
 # tool
-structopt = { version = "0.3.21", optional = true }
-structopt-derive = { version = "0.4.14", optional = true }
+clap = { version = "4.6", features = ["derive"], optional = true }
 
 [dev-dependencies]
 assert_matches = "1.4.0"

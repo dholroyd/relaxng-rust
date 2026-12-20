@@ -37,7 +37,7 @@ impl Explainer<'_> {
         let mut reasons = vec![];
         let default_ns = self.ns.and_then(|ns| ns.default_namespace()).unwrap_or("");
         for &v in &c.values {
-            let v = self.schema.datatype_value(v);
+            let v = self.store.datatype_value(v);
             let mut reason = Reason::new("must be equal to", quote(&v.describe()));
             // A QName can read the same as the schema's, but resolve to another name
             if let Some(actual) = v.describe_actual(value, default_ns, |p| self.lookup_prefix(p)) {
@@ -61,19 +61,19 @@ impl Explainer<'_> {
     }
 
     /// Collects the patterns that text derived from `pid` could match, following the same
-    /// structure as `Schema::text_deriv`.
+    /// structure as `PatternStore::text_deriv`.
     fn candidates(&self, pid: PatId, seen: &mut HashSet<PatId>, c: &mut Candidates) {
         if !seen.insert(pid) {
             return;
         }
-        match self.schema.patt(pid) {
+        match self.store.patt(pid) {
             Pat::Choice(p1, p2, _) | Pat::Interleave(p1, p2, _) => {
                 self.candidates(p1, seen, c);
                 self.candidates(p2, seen, c);
             }
             Pat::Group(p1, p2, _) => {
                 self.candidates(p1, seen, c);
-                if self.schema.patt(p1).is_nullable() {
+                if self.store.patt(p1).is_nullable() {
                     self.candidates(p2, seen, c);
                 }
             }
@@ -88,14 +88,14 @@ impl Explainer<'_> {
 
     /// Why `value` is not valid for the datatype, or `None` if it is
     fn datatype_reason(&self, dt: DatatypeId, value: &str) -> Option<Reason> {
-        self.schema
+        self.store
             .datatype(dt)
             .explain_invalid(value, |p| self.lookup_prefix(p))
     }
 
     fn value_matches(&self, v: DatatypeValueId, value: &str) -> bool {
         let default_ns = self.ns.and_then(|ns| ns.default_namespace()).unwrap_or("");
-        self.schema
+        self.store
             .datatype_value(v)
             .is_valid_with_ns(value, default_ns, |p| self.lookup_prefix(p))
     }
@@ -113,7 +113,7 @@ impl Explainer<'_> {
         match c.values.iter().find(|&&v| self.value_matches(v, value)) {
             Some(&v) => Reason::new(
                 "must not be equal to",
-                quote(&self.schema.datatype_value(v).describe()),
+                quote(&self.store.datatype_value(v).describe()),
             ),
             None => Reason::phrase("is a value the schema excludes".to_string()),
         }
@@ -179,12 +179,12 @@ impl Explainer<'_> {
     ) -> Option<(usize, PatId)> {
         let mut at = list;
         for (i, item) in items.iter().enumerate() {
-            let d = self.schema.text_deriv(at, item, ns).ok()?;
-            if let Pat::NotAllowed = self.schema.patt(d) {
+            let d = self.store.text_deriv(at, item, ns).ok()?;
+            if let Pat::NotAllowed = self.store.patt(d) {
                 return Some((i, at));
             }
             at = d;
         }
-        (!self.schema.patt(at).is_nullable()).then_some((items.len(), at))
+        (!self.store.patt(at).is_nullable()).then_some((items.len(), at))
     }
 }

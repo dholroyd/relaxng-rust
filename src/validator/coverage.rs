@@ -1,5 +1,5 @@
 use crate::validator::nameclass::{describe_datatype, describe_datatype_value, describe_nameclass};
-use crate::validator::schema::{Pat, Schema};
+use crate::validator::schema::{Pat, PatternStore};
 use std::cell::Cell;
 
 /// Description of a trackable pattern in the schema.
@@ -59,19 +59,18 @@ impl CoverageReport {
     }
 }
 
-impl Schema {
+impl PatternStore<'_> {
     /// Build a coverage report from the current schema state.
     /// Returns `None` if coverage tracking was not enabled.
     pub(crate) fn build_coverage_report(&self) -> Option<CoverageReport> {
         let covered = self.coverage.as_ref()?.iter().map(Cell::get).collect();
-        let inner = self.inner.borrow();
-        let count = self.compile_time_count as usize;
+        let compiled = self.compiled;
         let mut patterns = Vec::new();
-        for i in 0..count {
-            let pat = &inner.patterns[i];
+        for i in 0..compiled.len() {
+            let pat = compiled.pattern(i);
             // Skip resolved-Ref duplicates: if the memo maps this pattern to
             // a different (canonical) PatId, this slot is a placeholder copy.
-            if inner.memo.get(pat).is_some_and(|c| c.0 as usize != i) {
+            if compiled.canonical(pat).is_some_and(|c| c.0 as usize != i) {
                 continue;
             }
             let (kind, name) = match pat {
@@ -96,14 +95,14 @@ impl Schema {
                 Pat::Text => {
                     // The Text sentinel is always pre-populated; only report it
                     // if the schema actually references it (has source spans).
-                    if !inner.span_map.contains_key(&(i as u16)) {
+                    if compiled.spans(i).is_none() {
                         continue;
                     }
                     ("Text", "text".to_string())
                 }
                 _ => continue,
             };
-            let spans = inner.span_map.get(&(i as u16)).cloned().unwrap_or_default();
+            let spans = compiled.spans(i).cloned().unwrap_or_default();
             patterns.push(TrackablePattern {
                 pat_id: i as u16,
                 kind,

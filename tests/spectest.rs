@@ -1,6 +1,6 @@
 use libtest_mimic::{Arguments, Failed, Trial};
 use relaxng::model::Compiler;
-use relaxng::validator::{Validator, validate_slice};
+use relaxng::validator::{Schema, Validator, validate_slice};
 use roxmltree::{ExpandedName, Node};
 
 use std::collections::HashMap;
@@ -166,12 +166,12 @@ fn run_test(test_case: TestCase) -> Result<(), Failed> {
                 }
             };
 
+            let compiled = Schema::new(&result.model).unwrap();
             for (i, doc) in valid.iter().enumerate() {
                 let mut errors = vec![];
-                let mut v = Validator::new(&result.model, |_: &_, err| {
+                let mut v = Validator::new(&compiled, |_: &_, err| {
                     errors.push(err);
-                })
-                .unwrap();
+                });
                 let rejected = validate_slice(&mut v, doc.as_bytes()).is_err();
                 drop(v);
                 if rejected {
@@ -186,7 +186,7 @@ fn run_test(test_case: TestCase) -> Result<(), Failed> {
             }
 
             for (i, doc) in invalid.iter().enumerate() {
-                let mut v = Validator::new(&result.model, |_: &_, _| {}).unwrap();
+                let mut v = Validator::new(&compiled, |_: &_, _| {});
                 if validate_slice(&mut v, doc.as_bytes()).is_ok() {
                     let schema = resources.get("correct.rng").unwrap();
                     return Err(format!(

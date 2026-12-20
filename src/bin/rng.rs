@@ -1,7 +1,7 @@
 use codemap::CodeMap;
 use relaxng::model::{Compiler, Syntax};
 use relaxng::validator::{
-    CoverageReport, Explainer, ReadError, Sink, Validator, ValidatorError, validate_reader,
+    CoverageReport, Explainer, ReadError, Schema, Sink, Validator, ValidatorError, validate_reader,
 };
 
 use std::fs::File;
@@ -140,10 +140,18 @@ fn run_validation<S: Sink>(v: &mut Validator<S>, xml: &Path) {
     }
 }
 
+fn compile_for_validation(model: &relaxng::model::Model) -> Schema {
+    Schema::new(model).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        exit(1);
+    })
+}
+
 fn validate(syntax: Syntax, schema: PathBuf, xmls: Vec<PathBuf>) {
     let result = compile_schema(syntax, &schema);
+    let compiled = compile_for_validation(&result.model);
     for xml in &xmls {
-        let mut v = Validator::new(&result.model, error_sink(xml)).expect("compile validator");
+        let mut v = Validator::new(&compiled, error_sink(xml));
         eprintln!("Validating {xml:?}");
         run_validation(&mut v, xml);
     }
@@ -158,10 +166,10 @@ fn coverage(syntax: Syntax, schema: PathBuf, xmls: Vec<PathBuf>, format: &str) {
             exit(1);
         }
     };
+    let compiled = compile_for_validation(&result.model);
     let mut merged_report: Option<CoverageReport> = None;
     for xml in &xmls {
-        let mut v = Validator::new_with_coverage(&result.model, error_sink(xml))
-            .expect("compile validator");
+        let mut v = Validator::new_with_coverage(&compiled, error_sink(xml));
         eprintln!("Validating {xml:?}");
         run_validation(&mut v, xml);
         if let Some(report) = v.coverage_report() {

@@ -18,6 +18,21 @@ pub enum SchemaError {
     TooManyPatterns,
 }
 
+impl std::fmt::Display for SchemaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SchemaError::TooManyPatterns => {
+                write!(
+                    f,
+                    "Schema exceeds maximum number of patterns ({MAX_PATTERNS})"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SchemaError {}
+
 #[derive(PartialEq, Eq, Hash, Copy, Clone, Debug)]
 pub(crate) struct PatId(pub(crate) u16);
 
@@ -186,18 +201,70 @@ impl Pat {
 
 pub(crate) type NameCache = HashMap<(PatId, NameKey), PatId>;
 
-// TODO: think about keeping the compile-time and run-time state separate, so that the pattern
-//       list etc in the schema can be immutable, meaning that we don't need to track compiled_len
-//       in order to reset this state if we want to reuse an existing Schema instance to perform
-//       a new validation, or maybe even share it between multiple concurrent validations.
-#[derive(Default)]
+/// A schema compiled for validation.  It never changes once compiled, so any number of
+/// [`Validator`](super::Validator)s can borrow it at once.  Each validator keeps its own
+/// working state, so one `Schema` can serve validators on several threads: borrow it from
+/// threads started with [`std::thread::scope`], or put it in an [`Arc`](std::sync::Arc) and
+/// give each thread its own `.clone()` of the `Arc` to borrow from.
+pub struct Schema {
+    patterns: Box<[Pat]>,
+    memo: HashMap<Pat, PatId>,
+    span_map: HashMap<u16, Vec<codemap::Span>>,
+    start: PatId,
+    // Payloads referenced by `Pat` variants.  Entries are interned, so equal payloads share an
+    // id.
+    names: Box<[NameClass]>,
+    datatypes: Box<[datatype::Datatypes]>,
+    datatype_values: Box<[datatype::DatatypeValues]>,
+    /// `names` compiled for matching, at the same indexes.
+    matchers: Box<[NameMatcher]>,
+    /// The names that `matchers` mention.
+    schema_names: SchemaNames,
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Schema>();
+};
+
+impl Schema {
+    pub fn new(model: &model::Model) -> Result<Self, SchemaError> {
+        let mut builder = SchemaBuilder::new();
+        let start = compile_pattern(&mut builder, model, model.start_rule().pattern());
+        if builder.overflowed {
+            return Err(SchemaError::TooManyPatterns);
+        }
+        Ok(builder.finalize(start))
+    }
+
+    pub(crate) fn start(&self) -> PatId {
+        self.start
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.patterns.len()
+    }
+
+    pub(crate) fn pattern(&self, id: usize) -> &Pat {
+        &self.patterns[id]
+    }
+
+    /// The canonical id of a compiled pattern, which differs from its own for a resolved `Ref`
+    /// slot.
+    pub(crate) fn canonical(&self, p: &Pat) -> Option<PatId> {
+        self.memo.get(p).copied()
+    }
+
+    pub(crate) fn spans(&self, id: usize) -> Option<&Vec<codemap::Span>> {
+        self.span_map.get(&(id as u16))
+    }
+}
+
+/// The patterns of one validator: the compiled schema's, followed by those derived from them
+/// during validation, and what has been cached about them.
 pub(crate) struct Inner {
     pub(crate) memo: HashMap<Pat, PatId>,
     pub(crate) patterns: Vec<Pat>,
-    pub(crate) span_map: HashMap<u16, Vec<codemap::Span>>,
-    /// The number of patterns the compiled schema itself has; those created by derivation
-    /// during validation come after them.
-    pub(crate) compiled_len: usize,
 
     // Our implementation of https://relaxng.org/jclark/derivative.html#Memoization
 
@@ -216,35 +283,58 @@ pub(crate) struct Inner {
     pub(crate) whitespace_text_cache: Vec<Option<PatId>>,
 }
 
-#[derive(Default)]
-pub(crate) struct Schema {
-    pub(crate) inner: RefCell<Inner>,
-    // Payloads referenced by `Pat` variants, created while the schema is compiled and never
-    // changed afterwards.  Entries are interned, so equal payloads share an id.
-    names: Box<[NameClass]>,
-    datatypes: Box<[datatype::Datatypes]>,
-    datatype_values: Box<[datatype::DatatypeValues]>,
-
-    pub(crate) coverage: Option<Box<[Cell<u64>]>>,
-    pub(crate) compile_time_count: u16,
-    /// `names` compiled for matching, at the same indexes.
-    matchers: Box<[NameMatcher]>,
-    /// The names that `matchers` mention.
-    pub(crate) schema_names: SchemaNames,
+impl Inner {
+    fn new(compiled: &Schema) -> Inner {
+        Inner {
+            memo: compiled.memo.clone(),
+            patterns: compiled.patterns.to_vec(),
+            start_tag_open_cache: Default::default(),
+            start_tag_close_cache: Default::default(),
+            mixed_text_cache: Default::default(),
+            start_att_cache: Default::default(),
+            whitespace_text_cache: Default::default(),
+        }
+    }
 }
 
-impl Schema {
+/// A validator's working state over a [`Schema`].
+pub(crate) struct PatternStore<'s> {
+    pub(crate) compiled: &'s Schema,
+    pub(crate) inner: RefCell<Inner>,
+    /// One bit per compiled pattern, set when validation matches it.
+    pub(crate) coverage: Option<Box<[Cell<u64>]>>,
+}
+
+impl<'s> PatternStore<'s> {
+    pub(crate) fn new(compiled: &'s Schema) -> PatternStore<'s> {
+        PatternStore {
+            compiled,
+            inner: RefCell::new(Inner::new(compiled)),
+            coverage: None,
+        }
+    }
+
+    pub(crate) fn enable_coverage(&mut self) {
+        let words = self.compiled.len().div_ceil(64);
+        self.coverage = Some((0..words).map(|_| Cell::new(0)).collect());
+    }
+}
+
+impl PatternStore<'_> {
     pub(crate) fn name_class(&self, id: NameClassId) -> &NameClass {
-        &self.names[id.0 as usize]
+        &self.compiled.names[id.0 as usize]
     }
     pub(crate) fn name_matcher(&self, id: NameClassId) -> &NameMatcher {
-        &self.matchers[id.0 as usize]
+        &self.compiled.matchers[id.0 as usize]
     }
     pub(crate) fn datatype(&self, id: DatatypeId) -> &datatype::Datatypes {
-        &self.datatypes[id.0 as usize]
+        &self.compiled.datatypes[id.0 as usize]
     }
     pub(crate) fn datatype_value(&self, id: DatatypeValueId) -> &datatype::DatatypeValues {
-        &self.datatype_values[id.0 as usize]
+        &self.compiled.datatype_values[id.0 as usize]
+    }
+    pub(crate) fn schema_names(&self) -> &SchemaNames {
+        &self.compiled.schema_names
     }
 
     pub(crate) fn push(&self, p: Pat) -> Result<PatId, Overflow> {
@@ -269,30 +359,13 @@ impl Schema {
     /// Discards every pattern created by derivation, and everything cached about them, to make
     /// room for more.  Any `PatId` created during validation is invalid afterwards.
     pub(crate) fn discard_derived_patterns(&self) {
-        let mut inner = self.inner.borrow_mut();
-        let Inner {
-            mut memo,
-            mut patterns,
-            span_map,
-            compiled_len,
-            ..
-        } = std::mem::take(&mut *inner);
-        patterns.truncate(compiled_len);
-        memo.retain(|_, id| (id.0 as usize) < compiled_len);
-        // Every cache is rebuilt empty, including any added later.
-        *inner = Inner {
-            memo,
-            patterns,
-            span_map,
-            compiled_len,
-            ..Default::default()
-        };
+        *self.inner.borrow_mut() = Inner::new(self.compiled);
     }
 
     #[inline(always)]
     pub(crate) fn mark_covered(&self, id: PatId) {
         if let Some(bits) = &self.coverage {
-            let limit = self.compile_time_count as usize;
+            let limit = self.compiled.len();
             let idx = id.0 as usize;
             if idx < limit {
                 set_bit(bits, idx);
@@ -801,7 +874,7 @@ impl SchemaBuilder {
         }
     }
 
-    fn finalize(mut self) -> Schema {
+    fn finalize(mut self, start: PatId) -> Schema {
         // Resolve deferred placeholders from mutual recursion.  Iterate until
         // no more progress is made to handle chains (A→B→C).
         let mut made_progress = true;
@@ -832,13 +905,6 @@ impl SchemaBuilder {
             .into_values()
             .map(|id| (patterns[id.0 as usize], id))
             .collect();
-        let inner = Inner {
-            memo,
-            compiled_len: patterns.len(),
-            patterns,
-            span_map: self.span_map,
-            ..Default::default()
-        };
         let names = self.names.into_table();
         let mut schema_names = SchemaNames::default();
         let matchers = names
@@ -846,13 +912,15 @@ impl SchemaBuilder {
             .map(|nc| NameMatcher::compile(nc, &mut schema_names))
             .collect();
         Schema {
-            inner: RefCell::new(inner),
+            patterns: patterns.into_boxed_slice(),
+            memo,
+            span_map: self.span_map,
+            start,
             names,
-            matchers,
-            schema_names,
             datatypes: self.datatypes.into_table(),
             datatype_values: self.datatype_values.into_table(),
-            ..Default::default()
+            matchers,
+            schema_names,
         }
     }
 }
@@ -1038,14 +1106,4 @@ fn compile_pattern(s: &mut SchemaBuilder, defs: &model::Model, p: &model::Patter
 fn set_bit(bits: &[Cell<u64>], idx: usize) {
     let word = &bits[idx / 64];
     word.set(word.get() | 1u64 << (idx % 64));
-}
-
-/// Compile a model pattern into a Schema and its start PatId.
-pub(crate) fn build_schema(model: &model::Model) -> Result<(Schema, PatId), SchemaError> {
-    let mut builder = SchemaBuilder::new();
-    let start = compile_pattern(&mut builder, model, model.start_rule().pattern());
-    if builder.overflowed {
-        return Err(SchemaError::TooManyPatterns);
-    }
-    Ok((builder.finalize(), start))
 }

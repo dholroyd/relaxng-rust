@@ -1,6 +1,6 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use relaxng::model::{Compiler, Files, Model, Syntax};
-use relaxng::validator::{Validator, validate_slice};
+use relaxng::validator::{Schema, Validator, validate_slice};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -32,7 +32,8 @@ fn compile_schema() -> Model {
 }
 
 fn validate(schema: &Model, doc: &str) {
-    let mut v = Validator::new(schema, |_: &_, err| panic!("Validation error: {err:?}")).unwrap();
+    let compiled = Schema::new(schema).unwrap();
+    let mut v = Validator::new(&compiled, |_: &_, err| panic!("Validation error: {err:?}"));
     validate_slice(&mut v, doc.as_bytes()).unwrap();
 }
 

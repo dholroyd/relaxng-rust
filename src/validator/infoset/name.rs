@@ -1,4 +1,4 @@
-use fnv::FnvHashMap;
+use foldhash::HashMap;
 
 /// An element or attribute local name, as raw bytes from the document.
 ///
@@ -34,7 +34,7 @@ impl<'a> Name<'a> {
 /// that a document's name is valid without checking it.
 #[derive(Default)]
 pub(crate) struct NameTable {
-    ids: FnvHashMap<Box<[u8]>, u32>,
+    ids: HashMap<Box<[u8]>, u32>,
 }
 
 impl NameTable {

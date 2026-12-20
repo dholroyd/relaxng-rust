@@ -1,6 +1,5 @@
 use crate::model::datatype::Datatypes;
-use fnv::FnvHashMap;
-use std::collections::HashMap;
+use foldhash::{HashMap, HashMapExt};
 
 use crate::validator::infoset::NamespaceScope;
 use crate::validator::nameclass::NameKey;
@@ -19,7 +18,7 @@ struct TextDerivCx<'t, 'n, 's> {
     whitespace: bool,
     ns: &'n NamespaceScope<'s>,
     /// This call's memo: input PatId -> (result PatId, whether the result depends on the text).
-    memo: FnvHashMap<PatId, (PatId, bool)>,
+    memo: HashMap<PatId, (PatId, bool)>,
     /// Whether the derivative being computed depends on the text.  Only datatypes look at it,
     /// so they set this.
     depends: bool,
@@ -38,7 +37,7 @@ impl Schema {
             text,
             whitespace: is_all_xml_whitespace(text.as_bytes()),
             ns,
-            memo: FnvHashMap::default(),
+            memo: HashMap::default(),
             depends: false,
         };
         self.text_deriv_memo(pid, &mut cx)

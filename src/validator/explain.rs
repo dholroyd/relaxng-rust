@@ -6,7 +6,7 @@ use super::infoset::NamespaceScope;
 use super::schema::{DatatypeId, DatatypeValueId, Pat, PatId};
 use crate::model::datatype::reason::{Phrase, Reason, join_or, quote, render};
 use crate::xml_whitespace::split_xml_whitespace;
-use std::collections::HashSet;
+use foldhash::{HashSet, HashSetExt};
 
 /// The patterns that text derived from some position could have matched: those that look at
 /// the text's value.

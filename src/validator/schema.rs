@@ -2,9 +2,8 @@ use crate::model::{NameClass, PatRef};
 
 use crate::model::{self, datatype};
 use crate::validator::nameclass::{NameKey, NameMatcher, SchemaNames};
-use fnv::FnvHashMap;
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::io;
 
@@ -185,7 +184,7 @@ impl Pat {
 // Schema internals
 // ---------------------------------------------------------------------------
 
-pub(crate) type NameCache = FnvHashMap<(PatId, NameKey), PatId>;
+pub(crate) type NameCache = HashMap<(PatId, NameKey), PatId>;
 
 // TODO: think about keeping the compile-time and run-time state separate, so that the pattern
 //       list etc in the schema can be immutable, meaning that we don't need to track compiled_len

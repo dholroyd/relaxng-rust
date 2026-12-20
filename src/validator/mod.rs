@@ -11,8 +11,8 @@ mod schema;
 
 use crate::model;
 use crate::xml_whitespace::is_all_xml_whitespace;
+use foldhash::{HashSet, HashSetExt};
 use std::cell::Cell;
-use std::collections::HashSet;
 use std::ops::Range;
 use xml_syntax_reader::Span;
 

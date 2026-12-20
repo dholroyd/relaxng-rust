@@ -12,7 +12,7 @@ include = ["/src", "/tests", "/benches", "/README.md", "/TOOL.md", "/LICENSE-*"]
 [features]
 default = ["validator", "exemplifier", "tool"]
 # Validate XML documents against a compiled schema
-validator = ["dep:xml-syntax-reader", "dep:fnv"]
+validator = ["dep:xml-syntax-reader", "dep:foldhash"]
 # Generate random example documents from a schema
 exemplifier = ["dep:arbitrary", "dep:rand"]
 # The `rng` command line program
@@ -33,7 +33,7 @@ uriparse = "0.6.3"
 
 # validator
 xml-syntax-reader = { version = "0.5", optional = true }
-fnv = { version = "1.0.7", optional = true }
+foldhash = { version = "0.2.0", optional = true }
 
 # exemplifier
 arbitrary = { version = "1", optional = true }

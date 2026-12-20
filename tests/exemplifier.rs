@@ -1,6 +1,6 @@
 use relaxng::exemplifier::Generator;
 use relaxng::model::{Compiler, FsFiles, Model, Syntax};
-use relaxng::validator::{Validator, validate_slice};
+use relaxng::validator::{Schema, Validator, validate_slice};
 
 fn compile(rnc: &str) -> Model {
     let dir = tempfile::tempdir().expect("tmpdir");
@@ -12,10 +12,10 @@ fn compile(rnc: &str) -> Model {
 
 fn assert_valid(model: &Model, doc: &str) {
     let mut errors = vec![];
-    let mut v = Validator::new(model, |_: &_, err| {
+    let compiled = Schema::new(model).expect("compile validator");
+    let mut v = Validator::new(&compiled, |_: &_, err| {
         errors.push(err);
-    })
-    .expect("compile validator");
+    });
     let result = validate_slice(&mut v, doc.as_bytes());
     drop(v);
     if result.is_err() {

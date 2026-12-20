@@ -3,7 +3,7 @@ use foldhash::{HashMap, HashMapExt};
 
 use crate::validator::infoset::NamespaceScope;
 use crate::validator::nameclass::NameKey;
-use crate::validator::schema::{Overflow, Pat, PatId, Schema};
+use crate::validator::schema::{Overflow, Pat, PatId, PatternStore};
 use crate::xml_whitespace::{is_all_xml_whitespace, split_xml_whitespace};
 
 /// Checks `text` against `dt`, resolving any QName prefix against the declarations in `ns`.
@@ -11,7 +11,7 @@ fn datatype_is_valid(dt: &Datatypes, text: &str, ns: &NamespaceScope<'_>) -> boo
     dt.is_valid_with_ns(text, |p| ns.lookup_prefix(p).map(str::to_owned))
 }
 
-/// The state of one [`Schema::text_deriv`] call.
+/// The state of one [`PatternStore::text_deriv`] call.
 struct TextDerivCx<'t, 'n, 's> {
     text: &'t str,
     /// Whether `text` is whitespace-only (or empty).
@@ -24,7 +24,7 @@ struct TextDerivCx<'t, 'n, 's> {
     depends: bool,
 }
 
-impl Schema {
+impl PatternStore<'_> {
     /// The derivative of `pid` with respect to the text node `text`, alongside other children of
     /// an element: for an element's whole content, use [`Self::text_node_deriv`].
     pub(crate) fn text_deriv(
@@ -486,7 +486,7 @@ impl Schema {
     // convenient if the 'f' argument is last in the list
     pub(crate) fn apply_after<F>(&mut self, pat: Pat, f: F) -> Result<PatId, Overflow>
     where
-        F: Fn(PatId, &mut Schema) -> Result<PatId, Overflow> + Clone,
+        F: Fn(PatId, &mut PatternStore<'_>) -> Result<PatId, Overflow> + Clone,
     {
         match pat {
             Pat::After(p1, p2, _) => {

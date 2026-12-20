@@ -9,16 +9,13 @@ mod infoset;
 mod nameclass;
 mod schema;
 
-use crate::model;
 use crate::xml_whitespace::is_all_xml_whitespace;
 use foldhash::{HashSet, HashSetExt};
-use std::cell::Cell;
 use std::ops::Range;
 use xml_syntax_reader::Span;
 
 pub use coverage::{CoverageReport, TrackablePattern};
-// Re-exported so downstream crates can match `ValidatorError::Schema(..)` exhaustively.
-pub use schema::SchemaError;
+pub use schema::{Schema, SchemaError};
 
 use infoset::{Failure, Handler, NamespaceScope, StartElement};
 use nameclass::*;
@@ -151,7 +148,6 @@ pub enum ValidatorError {
     /// Validating the document needed more patterns, derived from the schema's own, than the
     /// pattern table can hold.  The document's validity is unknown.
     TooManyDerivedPatterns,
-    Schema(SchemaError),
 }
 
 impl ValidatorError {
@@ -329,9 +325,6 @@ impl std::fmt::Display for ValidatorError {
                     schema::MAX_PATTERNS
                 )
             }
-            ValidatorError::Schema(SchemaError::TooManyPatterns) => {
-                write!(f, "Schema exceeds maximum number of patterns (65535)")
-            }
         }
     }
 }
@@ -439,7 +432,7 @@ impl<F> Sink for F where F: FnMut(&Explainer<'_>, ValidatorError) {}
 /// Renders details of a [`ValidatorError`] that are costly to produce, using the schema the
 /// error was found against.
 pub struct Explainer<'a> {
-    schema: &'a Schema,
+    store: &'a PatternStore<'a>,
     /// Namespaces in scope at the error, for diagnostics that need them.  Always present for
     /// errors that validation recovers from; never for fatal ones (see `Engine::fail`).
     ns: Option<&'a NamespaceScope<'a>>,
@@ -473,31 +466,28 @@ pub struct Explainer<'a> {
 ///
 /// A new validator is ready for its first document, and [`Self::finish`] makes it ready for the
 /// next. [`validate_slice`] and [`validate_reader`] are conveniences built on this interface.
-pub struct Validator<S> {
-    engine: Engine<S>,
+pub struct Validator<'s, S> {
+    engine: Engine<'s, S>,
     parser: infoset::PushParser,
     /// Whether parsing of the current document has stopped, after an error the validator
     /// cannot recover from.
     stopped: bool,
 }
 
-impl<S: Sink> Validator<S> {
-    pub fn new(model: &model::Model, sink: S) -> Result<Validator<S>, ValidatorError> {
-        Ok(Validator {
-            engine: Engine::new(model, sink)?,
+impl<'s, S: Sink> Validator<'s, S> {
+    pub fn new(schema: &'s Schema, sink: S) -> Validator<'s, S> {
+        Validator {
+            engine: Engine::new(schema, sink),
             parser: infoset::PushParser::new(),
             stopped: false,
-        })
+        }
     }
 
     /// Create a validator with coverage tracking enabled.
-    pub fn new_with_coverage(
-        model: &model::Model,
-        sink: S,
-    ) -> Result<Validator<S>, ValidatorError> {
-        let mut v = Self::new(model, sink)?;
-        v.engine.enable_coverage();
-        Ok(v)
+    pub fn new_with_coverage(schema: &'s Schema, sink: S) -> Validator<'s, S> {
+        let mut v = Self::new(schema, sink);
+        v.engine.store.enable_coverage();
+        v
     }
 
     /// Validates as much of `buf` as possible, passing any errors found to the sink, and returns
@@ -564,21 +554,24 @@ impl<S: Sink> Validator<S> {
 }
 
 /// Validates an XML document already in memory.
-pub fn validate_slice<S: Sink>(validator: &mut Validator<S>, source: &[u8]) -> Result<(), Invalid> {
+pub fn validate_slice<S: Sink>(
+    validator: &mut Validator<'_, S>,
+    source: &[u8],
+) -> Result<(), Invalid> {
     validator.reset();
     validator.finish(source)
 }
 
 /// Validates XML from a streaming reader, without loading the entire document into memory.
 pub fn validate_reader<S: Sink, R: std::io::Read>(
-    validator: &mut Validator<S>,
+    validator: &mut Validator<'_, S>,
     mut reader: R,
 ) -> Result<(), ReadError> {
     validate_reader_with_capacity(validator, &mut reader, 64 * 1024)
 }
 
 fn validate_reader_with_capacity<S: Sink, R: std::io::Read>(
-    validator: &mut Validator<S>,
+    validator: &mut Validator<'_, S>,
     reader: &mut R,
     capacity: usize,
 ) -> Result<(), ReadError> {
@@ -591,7 +584,7 @@ fn validate_reader_with_capacity<S: Sink, R: std::io::Read>(
 }
 
 fn feed_from_reader<S: Sink, R: std::io::Read>(
-    validator: &mut Validator<S>,
+    validator: &mut Validator<'_, S>,
     reader: &mut R,
     capacity: usize,
 ) -> Result<(), ReadError> {
@@ -628,8 +621,8 @@ fn extend_span(run: &mut Option<Span>, piece: Span) {
 }
 
 /// Validates the events of one document at a time against the schema.
-struct Engine<S> {
-    schema: Schema,
+struct Engine<'s, S> {
+    store: PatternStore<'s>,
     /// The schema's start pattern, where each document's validation begins.
     start: PatId,
     current_step: PatId,
@@ -659,11 +652,11 @@ struct Engine<S> {
     invalid: bool,
 }
 
-impl<S: Sink> Engine<S> {
-    fn new(model: &model::Model, sink: S) -> Result<Engine<S>, ValidatorError> {
-        let (schema, start) = build_schema(model).map_err(ValidatorError::Schema)?;
-        Ok(Engine {
-            schema,
+impl<'s, S: Sink> Engine<'s, S> {
+    fn new(compiled: &'s Schema, sink: S) -> Engine<'s, S> {
+        let start = compiled.start();
+        Engine {
+            store: PatternStore::new(compiled),
             start,
             current_step: start,
             last_was_start_element: false,
@@ -677,22 +670,15 @@ impl<S: Sink> Engine<S> {
             skip_depth: 0,
             sink,
             invalid: false,
-        })
-    }
-
-    fn enable_coverage(&mut self) {
-        let compile_time_count = self.schema.inner.borrow().patterns.len() as u16;
-        let word_count = (compile_time_count as usize).div_ceil(64);
-        self.schema.compile_time_count = compile_time_count;
-        self.schema.coverage = Some((0..word_count).map(|_| Cell::new(0)).collect());
+        }
     }
 
     /// Resets the per-document state that must match a fresh parse.
     fn reset(&mut self) {
         // A full table would fail every later document that needs a new pattern, so start
         // afresh.  Nothing holds a derived `PatId` between documents.
-        if self.schema.is_full() {
-            self.schema.discard_derived_patterns();
+        if self.store.is_full() {
+            self.store.discard_derived_patterns();
         }
         self.current_step = self.start;
         self.last_was_start_element = false;
@@ -713,7 +699,7 @@ impl<S: Sink> Engine<S> {
         self.invalid = true;
         (self.sink)(
             &Explainer {
-                schema: &self.schema,
+                store: &self.store,
                 ns: Some(ns),
             },
             err,
@@ -728,7 +714,7 @@ impl<S: Sink> Engine<S> {
         self.invalid = true;
         (self.sink)(
             &Explainer {
-                schema: &self.schema,
+                store: &self.store,
                 ns: None,
             },
             err,
@@ -737,7 +723,7 @@ impl<S: Sink> Engine<S> {
 
     /// Extract the coverage report. Returns `None` if coverage tracking was not enabled.
     fn coverage_report(&self) -> Option<CoverageReport> {
-        self.schema.build_coverage_report()
+        self.store.build_coverage_report()
     }
 
     /// Checks the buffered typed text, just before the end tag of the element it is the whole
@@ -754,13 +740,13 @@ impl<S: Sink> Engine<S> {
             return Ok(());
         }
         let next_id = self
-            .schema
+            .store
             .text_node_deriv(self.current_step, &self.text_buffer, ns)?;
         let buf_span = self.text_buffer_span.take();
-        let invalid = matches!(self.schema.patt(next_id), Pat::NotAllowed)
+        let invalid = matches!(self.store.patt(next_id), Pat::NotAllowed)
             || (is_all_xml_whitespace(self.text_buffer.as_bytes()) && {
-                let closed = self.schema.end_tag_deriv(next_id)?;
-                matches!(self.schema.patt(closed), Pat::NotAllowed)
+                let closed = self.store.end_tag_deriv(next_id)?;
+                matches!(self.store.patt(closed), Pat::NotAllowed)
             });
         if invalid {
             let span = buf_span.unwrap_or(Span::new(0, 0));
@@ -772,8 +758,8 @@ impl<S: Sink> Engine<S> {
             };
             self.report(err, ns);
             // If even that finds no sound position, carry on as though the text were absent.
-            let forced = self.schema.force_text_deriv(self.current_step)?;
-            if !matches!(self.schema.patt(forced), Pat::NotAllowed) {
+            let forced = self.store.force_text_deriv(self.current_step)?;
+            if !matches!(self.store.patt(forced), Pat::NotAllowed) {
                 self.current_step = forced;
             }
             return Ok(());
@@ -803,8 +789,8 @@ impl<S: Sink> Engine<S> {
     /// returning whether that was allowed.  If not, the current pattern is left as it was, as
     /// though the text were absent.
     fn match_untyped_text(&mut self) -> Result<bool, Overflow> {
-        let next_id = self.schema.mixed_text_deriv(self.current_step)?;
-        if matches!(self.schema.patt(next_id), Pat::NotAllowed) {
+        let next_id = self.store.mixed_text_deriv(self.current_step)?;
+        if matches!(self.store.patt(next_id), Pat::NotAllowed) {
             return Ok(false);
         }
         self.current_step = next_id;
@@ -854,11 +840,11 @@ impl<S: Sink> Engine<S> {
     ) -> Result<Result<PatId, CloseStartError>, Overflow> {
         let elem_name_span = element.name_span;
         let pat_id = self.current_step;
-        let next_pat = match self.schema.schema_names.key(&element.name) {
-            Some(key) => self.schema.start_tag_open_deriv(pat_id, key)?,
+        let next_pat = match self.store.schema_names().key(&element.name) {
+            Some(key) => self.store.start_tag_open_deriv(pat_id, key)?,
             None => PAT_NOT_ALLOWED,
         };
-        if matches!(self.schema.patt(next_pat), Pat::NotAllowed) {
+        if matches!(self.store.patt(next_pat), Pat::NotAllowed) {
             let err = if !element.name.local_name.is_valid() {
                 ValidatorError::InvalidName {
                     span: elem_name_span.start..elem_name_span.end,
@@ -886,21 +872,21 @@ impl<S: Sink> Engine<S> {
             let attr_name_span = attr.name_span;
             // The position once the attribute's name has matched, if it has
             let mut named = None;
-            let derived = match self.schema.schema_names.key(&attr.name) {
+            let derived = match self.store.schema_names().key(&attr.name) {
                 Some(key) => {
-                    let mid = self.schema.start_att_deriv(pat, key)?;
-                    if !matches!(self.schema.patt(mid), Pat::NotAllowed) {
+                    let mid = self.store.start_att_deriv(pat, key)?;
+                    if !matches!(self.store.patt(mid), Pat::NotAllowed) {
                         named = Some(mid);
                     }
-                    self.schema.att_value_deriv(mid, attr.value, ns)?
+                    self.store.att_value_deriv(mid, attr.value, ns)?
                 }
                 None => PAT_NOT_ALLOWED,
             };
-            if matches!(self.schema.patt(derived), Pat::NotAllowed) {
+            if matches!(self.store.patt(derived), Pat::NotAllowed) {
                 if first_attr_error.is_none() {
                     first_attr_error = Some(
                         if let Some(mid) = named
-                            && self.schema.patt(mid).is_text_typed()
+                            && self.store.patt(mid).is_text_typed()
                         {
                             // The name was allowed, and its value is checked by datatype
                             ValidatorError::InvalidValue {
@@ -929,8 +915,8 @@ impl<S: Sink> Engine<S> {
             }
         }
 
-        let closed = self.schema.start_tag_close_deriv(pat)?;
-        if !matches!(self.schema.patt(closed), Pat::NotAllowed) {
+        let closed = self.store.start_tag_close_deriv(pat)?;
+        if !matches!(self.store.patt(closed), Pat::NotAllowed) {
             return Ok(match first_attr_error {
                 None => Ok(closed),
                 // The bad attribute aside, the start tag is complete, so the children can be
@@ -954,9 +940,9 @@ impl<S: Sink> Engine<S> {
             kind: "element-end",
             expected: Expected(pat_id),
         });
-        let recovered = self.schema.force_start_tag_close_deriv(pat)?;
+        let recovered = self.store.force_start_tag_close_deriv(pat)?;
         let recovery =
-            (!matches!(self.schema.patt(recovered), Pat::NotAllowed)).then_some(recovered);
+            (!matches!(self.store.patt(recovered), Pat::NotAllowed)).then_some(recovered);
         Ok(Err(CloseStartError { error, recovery }))
     }
 
@@ -969,7 +955,7 @@ impl<S: Sink> Engine<S> {
             Ok(next_pat) => {
                 self.current_step = next_pat;
                 self.last_was_start_element = true;
-                self.text_typed = self.schema.patt(next_pat).is_text_typed();
+                self.text_typed = self.store.patt(next_pat).is_text_typed();
                 Ok(())
             }
             Err(CloseStartError {
@@ -978,7 +964,7 @@ impl<S: Sink> Engine<S> {
             }) => {
                 self.current_step = recovered;
                 self.last_was_start_element = true;
-                self.text_typed = self.schema.patt(recovered).is_text_typed();
+                self.text_typed = self.store.patt(recovered).is_text_typed();
                 set_expected(&mut error, recovered);
                 self.report(error, ns);
                 Ok(())
@@ -1001,7 +987,7 @@ impl<S: Sink> Engine<S> {
     /// missing, so the empty value is reported as not valid; otherwise something else required
     /// is missing, and the end tag is reported as too early.
     fn unclosed_content_error(&self, content: PatId, span: Span) -> ValidatorError {
-        if self.schema.patt(content).is_text_typed() {
+        if self.store.patt(content).is_text_typed() {
             ValidatorError::InvalidValue {
                 span: span.start..span.end,
                 kind: ValueKind::Text,
@@ -1025,22 +1011,22 @@ impl<S: Sink> Engine<S> {
         let result = if self.last_was_start_element {
             // The element had no child elements or text nodes, so complete it through the
             // same empty-content rule as a self-closing tag.
-            self.schema
+            self.store
                 .close_empty_element(self.current_step, false, ns)?
         } else {
-            self.schema.end_tag_deriv(self.current_step)?
+            self.store.end_tag_deriv(self.current_step)?
         };
-        if matches!(self.schema.patt(result), Pat::NotAllowed) {
+        if matches!(self.store.patt(result), Pat::NotAllowed) {
             // Some required content is missing. Report it against the element's content
             // position, then force the element closed so following siblings are checked at
             // the right depth. If even that fails, leave the position alone.
             let before = self.current_step;
             let forced = if self.last_was_start_element {
-                self.schema.close_empty_element(before, true, ns)?
+                self.store.close_empty_element(before, true, ns)?
             } else {
-                self.schema.force_end_tag_deriv(before)?
+                self.store.force_end_tag_deriv(before)?
             };
-            if !matches!(self.schema.patt(forced), Pat::NotAllowed) {
+            if !matches!(self.store.patt(forced), Pat::NotAllowed) {
                 self.current_step = forced;
                 self.last_was_start_element = false;
             }
@@ -1073,8 +1059,8 @@ impl<S: Sink> Engine<S> {
                     // required child) as well, since this element's own error has already been
                     // reported and there is nothing more to gain from cascading that into every
                     // sibling. If even that can't produce a sound position, leave it alone.
-                    let closed = self.schema.close_empty_element(recovered, true, ns)?;
-                    if !matches!(self.schema.patt(closed), Pat::NotAllowed) {
+                    let closed = self.store.close_empty_element(recovered, true, ns)?;
+                    if !matches!(self.store.patt(closed), Pat::NotAllowed) {
                         self.current_step = closed;
                         self.last_was_start_element = false;
                     }
@@ -1084,12 +1070,12 @@ impl<S: Sink> Engine<S> {
                 return Ok(());
             }
         };
-        let result = self.schema.close_empty_element(next_id, false, ns)?;
-        if matches!(self.schema.patt(result), Pat::NotAllowed) {
+        let result = self.store.close_empty_element(next_id, false, ns)?;
+        if matches!(self.store.patt(result), Pat::NotAllowed) {
             // As in `handle_end_tag`: report the missing content, then force the element
             // closed.
-            let forced = self.schema.close_empty_element(next_id, true, ns)?;
-            if !matches!(self.schema.patt(forced), Pat::NotAllowed) {
+            let forced = self.store.close_empty_element(next_id, true, ns)?;
+            if !matches!(self.store.patt(forced), Pat::NotAllowed) {
                 self.current_step = forced;
                 self.last_was_start_element = false;
             }
@@ -1111,7 +1097,7 @@ impl Explainer<'_> {
     }
     fn head(&self, result: &mut HashSet<Pat>, p: PatId) {
         // https://www.kohsuke.org/relaxng/implbook/Validation1.html#IDATGOO
-        let pat = self.schema.patt(p);
+        let pat = self.store.patt(p);
         match pat {
             Pat::Choice(p1, p2, _) => {
                 self.head(result, p1);
@@ -1122,7 +1108,7 @@ impl Explainer<'_> {
                 self.head(result, p2);
             }
             Pat::Group(p1, p2, _) => {
-                if self.schema.patt(p1).is_nullable() {
+                if self.store.patt(p1).is_nullable() {
                     self.head(result, p1);
                     self.head(result, p2);
                 } else {
@@ -1181,7 +1167,7 @@ impl Explainer<'_> {
                 // TODO: also provide namespace information; grouping by namespace to make the
                 //       information more succinct
                 let mut desc = String::new();
-                describe_nameclass(self.schema.name_class(*nameclass), &mut desc);
+                describe_nameclass(self.store.name_class(*nameclass), &mut desc);
                 result.push_str(&desc);
             }
         }
@@ -1550,14 +1536,6 @@ impl Explainer<'_> {
                     spans: vec![],
                 });
             }
-            ValidatorError::Schema(SchemaError::TooManyPatterns) => {
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: "Schema exceeds maximum number of patterns (65535)".to_string(),
-                    code: None,
-                    spans: vec![],
-                });
-            }
         }
         (map, diagnostics)
     }
@@ -1646,7 +1624,7 @@ fn set_expected(err: &mut ValidatorError, pid: PatId) {
 }
 
 /// A fatal error stops parsing, and is passed to the sink by [`Validator::stop_on`].
-impl<S: Sink> Handler for Engine<S> {
+impl<S: Sink> Handler for Engine<'_, S> {
     type Error = ValidatorError;
 
     fn start_element(
@@ -1728,9 +1706,8 @@ impl<S: Sink> Handler for Engine<S> {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::Model;
     use crate::model::{Compiler, Files, RelaxError, Syntax};
-    use crate::validator::{Explainer, Validator, ValidatorError};
+    use crate::validator::{Explainer, Schema, Validator, ValidatorError};
     use assert_matches::assert_matches;
     use std::cell::RefCell;
     use std::io;
@@ -1739,35 +1716,32 @@ mod tests {
     type BoxedSink = Box<dyn FnMut(&Explainer<'_>, crate::validator::ValidatorError)>;
 
     /// A validator whose sink collects every error, for tests that inspect them afterwards.
-    struct Case {
-        v: Validator<BoxedSink>,
+    struct Case<'s> {
+        v: Validator<'s, BoxedSink>,
         errors: Rc<RefCell<Vec<crate::validator::ValidatorError>>>,
     }
 
-    impl Case {
-        fn new(model: &Model) -> Case {
-            Self::build(model, false)
+    impl<'s> Case<'s> {
+        fn new(schema: &'s Schema) -> Case<'s> {
+            Self::build(schema, false)
         }
 
-        fn with_coverage(model: &Model) -> Case {
-            Self::build(model, true)
+        fn with_coverage(schema: &'s Schema) -> Case<'s> {
+            Self::build(schema, true)
         }
 
-        fn build(model: &Model, coverage: bool) -> Case {
+        fn build(schema: &'s Schema, coverage: bool) -> Case<'s> {
             let errors = Rc::new(RefCell::new(vec![]));
             let sink = errors.clone();
             let sink: BoxedSink = Box::new(move |_: &Explainer<'_>, err| {
                 sink.borrow_mut().push(err);
             });
             let v = if coverage {
-                Validator::new_with_coverage(model, sink)
+                Validator::new_with_coverage(schema, sink)
             } else {
-                Validator::new(model, sink)
+                Validator::new(schema, sink)
             };
-            Case {
-                v: v.unwrap(),
-                errors,
-            }
+            Case { v, errors }
         }
 
         fn validate_all(
@@ -1781,14 +1755,14 @@ mod tests {
         }
     }
 
-    impl std::ops::Deref for Case {
-        type Target = Validator<BoxedSink>;
+    impl<'s> std::ops::Deref for Case<'s> {
+        type Target = Validator<'s, BoxedSink>;
         fn deref(&self) -> &Self::Target {
             &self.v
         }
     }
 
-    impl std::ops::DerefMut for Case {
+    impl std::ops::DerefMut for Case<'_> {
         fn deref_mut(&mut self) -> &mut Self::Target {
             &mut self.v
         }
@@ -1806,7 +1780,7 @@ mod tests {
             .expect_err("document should be invalid")
             .remove(0);
         let (_, d) = Explainer {
-            schema: &v.engine.schema,
+            store: &v.engine.store,
             ns: None,
         }
         .diagnostic("doc".to_string(), source, &err);
@@ -1822,7 +1796,7 @@ mod tests {
     use std::path::Path;
 
     struct Fixture {
-        schema: Model,
+        schema: Schema,
     }
     impl Fixture {
         fn correct(schema: &str) -> Fixture {
@@ -1850,7 +1824,7 @@ mod tests {
                 }
             };
             Fixture {
-                schema: schema.model,
+                schema: Schema::new(&schema.model).unwrap(),
             }
         }
 
@@ -1860,7 +1834,7 @@ mod tests {
                 for err in &errors {
                     emit(
                         &Explainer {
-                            schema: &v.engine.schema,
+                            store: &v.engine.store,
                             ns: None,
                         },
                         xml.as_bytes(),
@@ -1877,7 +1851,7 @@ mod tests {
                 for err in &errors {
                     emit(
                         &Explainer {
-                            schema: &v.engine.schema,
+                            store: &v.engine.store,
                             ns: None,
                         },
                         xml.as_bytes(),
@@ -1922,9 +1896,10 @@ mod tests {
             }
         };
 
-        let mut v = Case::new(&schema.model);
+        let compiled = Schema::new(&schema.model).unwrap();
+        let mut v = Case::new(&compiled);
         println!("====");
-        v.engine.schema.d(v.engine.current_step).unwrap();
+        v.engine.store.d(v.engine.current_step).unwrap();
         println!("====");
         v.validate_all(doc.as_bytes()).map_err(|e| format!("{e:?}"))
     }
@@ -1954,7 +1929,7 @@ mod tests {
             .into_iter()
             .map(|err| {
                 let (_, diagnostics) = Explainer {
-                    schema: &v.engine.schema,
+                    store: &v.engine.store,
                     ns: None,
                 }
                 .diagnostic("doc".to_string(), doc.as_bytes(), &err);
@@ -2155,7 +2130,7 @@ mod tests {
         use super::schema::{Pat, PatFlags};
         let f = Fixture::correct(SELF_REFERENCING_NULLABLE);
         let c = Case::new(&f.schema);
-        let inner = c.engine.schema.inner.borrow();
+        let inner = c.engine.store.inner.borrow();
         let flags = |id: super::schema::PatId| inner.patterns[id.0 as usize].flags();
         for (i, p) in inner.patterns.iter().enumerate() {
             let expected = match *p {
@@ -2289,8 +2264,7 @@ mod tests {
             };
             let covered = String::from_utf8_lossy(&source[span.start as usize..span.end as usize]);
             sink_out.borrow_mut().push((covered.into_owned(), text));
-        })
-        .unwrap();
+        });
         let _ = crate::validator::validate_slice(&mut v, doc.as_bytes());
         out.take()
     }
@@ -2879,8 +2853,7 @@ mod tests {
     #[test]
     fn valid_document_reports_nothing_to_sink() {
         let f = Fixture::correct("start = element root { empty }");
-        let mut v =
-            Validator::new(&f.schema, |_: &_, err| panic!("unexpected error {err:?}")).unwrap();
+        let mut v = Validator::new(&f.schema, |_: &_, err| panic!("unexpected error {err:?}"));
         assert!(crate::validator::validate_reader(&mut v, &b"<root/>"[..]).is_ok());
     }
 
@@ -3315,7 +3288,7 @@ mod tests {
             doc += "</root>";
             let mut v = Case::new(&f.schema);
             v.validate_all(doc.as_bytes()).unwrap();
-            let inner = v.engine.schema.inner.borrow();
+            let inner = v.engine.store.inner.borrow();
             (
                 inner.start_tag_open_cache.len(),
                 inner.start_att_cache.len(),
@@ -3833,7 +3806,7 @@ mod tests {
     // (its "text typed" content, the spec's simple content type).
     #[test]
     fn text_typed_flag() {
-        use crate::validator::schema::{PAT_EMPTY, Pat, build_schema};
+        use crate::validator::schema::{PAT_EMPTY, Pat, PatternStore};
         let cases = [
             ("xsd:int", true),
             ("\"a\" | \"b\"", true),
@@ -3853,19 +3826,20 @@ mod tests {
         ];
         for (content, typed) in cases {
             let f = Fixture::correct(&format!("start = element x {{ {content} }}"));
-            let (schema, start) = build_schema(&f.schema).unwrap();
-            let Pat::Element(_, c) = schema.patt(start) else {
+            let store = PatternStore::new(&f.schema);
+            let start = f.schema.start();
+            let Pat::Element(_, c) = store.patt(start) else {
                 panic!("start should be an element, for {content}");
             };
-            assert_eq!(schema.patt(c).is_text_typed(), typed, "content {content}");
+            assert_eq!(store.patt(c).is_text_typed(), typed, "content {content}");
             // Inside the element, the state is `After(content, …)`, which takes the content's flag
-            let after = schema.after(c, PAT_EMPTY).unwrap();
+            let after = store.after(c, PAT_EMPTY).unwrap();
             assert_eq!(
-                schema.patt(after).is_text_typed(),
+                store.patt(after).is_text_typed(),
                 typed,
                 "After of {content}"
             );
-            assert!(!schema.patt(after).is_nullable());
+            assert!(!store.patt(after).is_nullable());
         }
     }
 

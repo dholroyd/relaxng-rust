@@ -9,7 +9,7 @@
 
 use gungraun::{library_benchmark, library_benchmark_group, main};
 use relaxng::model::{Compiler, Files, Model, RelaxError, Syntax};
-use relaxng::validator::{Validator, validate_slice};
+use relaxng::validator::{Schema, Validator, validate_slice};
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::path::Path;
@@ -55,7 +55,8 @@ fn compile() -> Model {
 #[bench::sections_5(setup_validate(5))]
 #[bench::sections_50(setup_validate(50))]
 fn validate((schema, doc): (Model, String)) {
-    let mut v = Validator::new(&schema, |_: &_, err| panic!("Validation error: {err:?}")).unwrap();
+    let compiled = Schema::new(&schema).unwrap();
+    let mut v = Validator::new(&compiled, |_: &_, err| panic!("Validation error: {err:?}"));
     validate_slice(&mut v, black_box(doc.as_bytes())).unwrap();
 }
 

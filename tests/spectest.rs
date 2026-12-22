@@ -169,16 +169,14 @@ fn run_test(test_case: TestCase) -> Result<(), Failed> {
             let compiled = Schema::new(&result.model).unwrap();
             for (i, doc) in valid.iter().enumerate() {
                 let mut errors = vec![];
-                let mut v = Validator::new(&compiled, |err: relaxng::validator::Error<'_>| {
+                let mut v = Validator::new(&compiled);
+                let result = validate_slice(&mut v, doc.as_bytes(), |err| {
                     errors.push(err.to_string());
                 });
-                let rejected = validate_slice(&mut v, doc.as_bytes()).is_err();
-                drop(v);
-                if rejected {
-                    let err = errors;
+                if result.is_err() {
                     let schema = resources.get("correct.rng").unwrap();
                     return Err(format!(
-                        "Valid document #{} rejected: {err:?}\nschema: {schema}\ndoc: {doc}",
+                        "Valid document #{} rejected: {errors:?}\nschema: {schema}\ndoc: {doc}",
                         i + 1
                     )
                     .into());
@@ -186,8 +184,8 @@ fn run_test(test_case: TestCase) -> Result<(), Failed> {
             }
 
             for (i, doc) in invalid.iter().enumerate() {
-                let mut v = Validator::new(&compiled, |_: relaxng::validator::Error<'_>| {});
-                if validate_slice(&mut v, doc.as_bytes()).is_ok() {
+                let mut v = Validator::new(&compiled);
+                if validate_slice(&mut v, doc.as_bytes(), |_| {}).is_ok() {
                     let schema = resources.get("correct.rng").unwrap();
                     return Err(format!(
                         "Invalid document #{} was accepted:\nschema: {schema}\ndoc: {doc}",

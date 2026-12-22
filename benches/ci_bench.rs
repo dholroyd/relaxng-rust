@@ -56,10 +56,11 @@ fn compile() -> Model {
 #[bench::sections_50(setup_validate(50))]
 fn validate((model, doc): (Model, String)) {
     let schema = Schema::new(&model).unwrap();
-    let mut v = Validator::new(&schema, |err: relaxng::validator::Error<'_>| {
+    let mut v = Validator::new(&schema);
+    validate_slice(&mut v, black_box(doc.as_bytes()), |err| {
         panic!("Validation error: {err:?}")
-    });
-    validate_slice(&mut v, black_box(doc.as_bytes())).unwrap();
+    })
+    .unwrap();
 }
 
 library_benchmark_group!(name = ci, benchmarks = [compile, validate]);

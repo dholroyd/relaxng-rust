@@ -33,10 +33,11 @@ fn compile_model() -> Model {
 
 fn validate(model: &Model, doc: &str) {
     let schema = Schema::new(model).unwrap();
-    let mut v = Validator::new(&schema, |err: relaxng::validator::Error<'_>| {
+    let mut v = Validator::new(&schema);
+    validate_slice(&mut v, doc.as_bytes(), |err| {
         panic!("Validation error: {err:?}")
-    });
-    validate_slice(&mut v, doc.as_bytes()).unwrap();
+    })
+    .unwrap();
 }
 
 fn bench_compile(c: &mut Criterion) {

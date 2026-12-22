@@ -121,14 +121,10 @@ impl<'e> CloseStartError<'e> {
     }
 }
 
-/// Receives each error found while validating.
-///
-/// To stop validating once an error has been found, check [`Validator::rejection`] between
-/// buffers.
-pub trait Sink: FnMut(Error<'_>) {}
-impl<F> Sink for F where F: FnMut(Error<'_>) {}
+/// Receives each error found.  Not generic, since calls to it are rare.
+type Sink<'a> = dyn FnMut(Error<'_>) + 'a;
 
-/// Validates XML documents against a schema, passing each error found to a [`Sink`].
+/// Validates XML documents against a schema, passing each error found to a closure.
 ///
 /// The caller supplies each document one buffer at a time. Like
 /// [`xml_syntax_reader::Reader::parse`], the validator reads directly from the caller's buffer
@@ -141,10 +137,10 @@ impl<F> Sink for F where F: FnMut(Error<'_>) {}
 /// loop {
 ///     let n = input.read(&mut buf[len..])?;
 ///     if n == 0 {
-///         break validator.finish(&buf[..len]);
+///         break validator.finish(&buf[..len], &mut sink);
 ///     }
 ///     len += n;
-///     let consumed = validator.feed(&buf[..len])?;
+///     let consumed = validator.feed(&buf[..len], &mut sink)?;
 ///     if let Some(rejection) = validator.rejection() {
 ///         validator.reset();
 ///         break Err(rejection);
@@ -156,54 +152,66 @@ impl<F> Sink for F where F: FnMut(Error<'_>) {}
 ///
 /// A new validator is ready for its first document, and [`Self::finish`] makes it ready for the
 /// next. [`validate_slice`] and [`validate_reader`] are conveniences built on this interface.
-pub struct Validator<'s, S> {
-    engine: Engine<'s, S>,
+pub struct Validator<'s> {
+    engine: Engine<'s>,
     parser: infoset::PushParser,
     /// Whether parsing of the current document has stopped, after an error the validator
     /// cannot recover from.
     stopped: bool,
 }
 
-impl<'s, S: Sink> Validator<'s, S> {
-    pub fn new(schema: &'s Schema, sink: S) -> Validator<'s, S> {
+impl<'s> Validator<'s> {
+    pub fn new(schema: &'s Schema) -> Validator<'s> {
         Validator {
-            engine: Engine::new(schema, sink),
+            engine: Engine::new(schema),
             parser: infoset::PushParser::new(),
             stopped: false,
         }
     }
 
     /// Create a validator with coverage tracking enabled.
-    pub fn new_with_coverage(schema: &'s Schema, sink: S) -> Validator<'s, S> {
-        let mut v = Self::new(schema, sink);
+    pub fn new_with_coverage(schema: &'s Schema) -> Validator<'s> {
+        let mut v = Self::new(schema);
         v.engine.store.enable_coverage();
         v
     }
 
-    /// Validates as much of `buf` as possible, passing any errors found to the sink, and returns
+    /// Validates as much of `buf` as possible, passing any errors found to `sink`, and returns
     /// the number of bytes consumed.
     ///
     /// Returns `Err` if validation of the document has stopped after an error it cannot recover
     /// from, so that further input would be ignored. Errors that validation recovers from do not
-    /// stop it; see [`Self::rejection`] to stop at those.
-    pub fn feed(&mut self, buf: &[u8]) -> Result<usize, Rejection> {
+    /// stop it; to stop at those, check [`Self::rejection`] after each call.
+    pub fn feed(
+        &mut self,
+        buf: &[u8],
+        mut sink: impl FnMut(Error<'_>),
+    ) -> Result<usize, Rejection> {
         if !self.stopped {
-            match self.parser.feed(buf, &mut self.engine) {
+            let mut events = Events {
+                engine: &mut self.engine,
+                sink: &mut sink,
+            };
+            match self.parser.feed(buf, &mut events) {
                 Ok(consumed) => return Ok(consumed),
-                Err(failure) => self.stop_on(failure),
+                Err(failure) => self.stop_on(failure, &mut sink),
             }
         }
         Err(self.rejection().expect("stopped by an error"))
     }
 
-    /// Validates the last of the document, reporting anything left unfinished such as unclosed
-    /// elements, and returns the outcome of validating the whole document. The validator is then
-    /// ready for a new document.
-    pub fn finish(&mut self, buf: &[u8]) -> Result<(), Rejection> {
-        if !self.stopped
-            && let Err(failure) = self.parser.finish(buf, &mut self.engine)
-        {
-            self.stop_on(failure);
+    /// Validates the last of the document, passing any errors found to `sink`, including anything
+    /// left unfinished such as unclosed elements, and returns the outcome of validating the whole
+    /// document. The validator is then ready for a new document.
+    pub fn finish(&mut self, buf: &[u8], mut sink: impl FnMut(Error<'_>)) -> Result<(), Rejection> {
+        if !self.stopped {
+            let mut events = Events {
+                engine: &mut self.engine,
+                sink: &mut sink,
+            };
+            if let Err(failure) = self.parser.finish(buf, &mut events) {
+                self.stop_on(failure, &mut sink);
+            }
         }
         let outcome = self.rejection().map_or(Ok(()), Err);
         self.reset();
@@ -229,51 +237,55 @@ impl<'s, S: Sink> Validator<'s, S> {
     }
 
     /// Stops validation after an error it cannot recover from, passing the error to the sink.
-    fn stop_on(&mut self, failure: Failure<LimitReached>) {
+    fn stop_on(&mut self, failure: Failure<LimitReached>, sink: &mut Sink<'_>) {
         self.stopped = true;
         match &failure {
-            Failure::Infoset(e) => self.engine.fail(Error::new(e.span, e.kind())),
+            Failure::Infoset(e) => self.engine.fail(Error::new(e.span, e.kind()), sink),
             Failure::Handler(e) => self
                 .engine
-                .fail(Error::new(e.span, ErrorKind::Limit(e.limit))),
+                .fail(Error::new(e.span, ErrorKind::Limit(e.limit)), sink),
         }
     }
 }
 
 /// Validates an XML document already in memory.
-pub fn validate_slice<S: Sink>(
-    validator: &mut Validator<'_, S>,
+pub fn validate_slice(
+    validator: &mut Validator<'_>,
     source: &[u8],
+    sink: impl FnMut(Error<'_>),
 ) -> Result<(), Rejection> {
     validator.reset();
-    validator.finish(source)
+    validator.finish(source, sink)
 }
 
 /// Validates XML from a streaming reader, without loading the entire document into memory.
-pub fn validate_reader<S: Sink, R: std::io::Read>(
-    validator: &mut Validator<'_, S>,
-    mut reader: R,
+pub fn validate_reader(
+    validator: &mut Validator<'_>,
+    mut reader: impl std::io::Read,
+    mut sink: impl FnMut(Error<'_>),
 ) -> Result<(), ReadError> {
-    validate_reader_with_capacity(validator, &mut reader, 64 * 1024)
+    validate_reader_with_capacity(validator, &mut reader, 64 * 1024, &mut sink)
 }
 
-fn validate_reader_with_capacity<S: Sink, R: std::io::Read>(
-    validator: &mut Validator<'_, S>,
-    reader: &mut R,
+fn validate_reader_with_capacity(
+    validator: &mut Validator<'_>,
+    reader: &mut impl std::io::Read,
     capacity: usize,
+    sink: &mut Sink<'_>,
 ) -> Result<(), ReadError> {
     validator.reset();
-    let result = feed_from_reader(validator, reader, capacity);
+    let result = feed_from_reader(validator, reader, capacity, sink);
     if result.is_err() {
         validator.reset();
     }
     result
 }
 
-fn feed_from_reader<S: Sink, R: std::io::Read>(
-    validator: &mut Validator<'_, S>,
-    reader: &mut R,
+fn feed_from_reader(
+    validator: &mut Validator<'_>,
+    reader: &mut impl std::io::Read,
     capacity: usize,
+    sink: &mut Sink<'_>,
 ) -> Result<(), ReadError> {
     let mut buf = vec![0u8; capacity];
     let mut len = 0;
@@ -284,21 +296,24 @@ fn feed_from_reader<S: Sink, R: std::io::Read>(
             Err(e) => return Err(ReadError::Io(e)),
         };
         if n == 0 {
-            return Ok(validator.finish(&buf[..len])?);
+            return Ok(validator.finish(&buf[..len], sink)?);
         }
         len += n;
-        let consumed = validator.feed(&buf[..len])?;
+        let consumed = validator.feed(&buf[..len], &mut *sink)?;
         buf.copy_within(consumed..len, 0);
         len -= consumed;
         // A full buffer with nothing consumed means a single construct is larger than the
         // buffer, and reading into an empty slice would be mistaken for the end of input
         if len == buf.len() {
             let start = validator.parser.offset();
-            validator.stop_on(Failure::Handler(LimitReached {
-                span: Span::new(start, start),
-                limit: Limit::BufferTooSmall { capacity: len },
-            }));
-            return Ok(validator.finish(&[])?);
+            validator.stop_on(
+                Failure::Handler(LimitReached {
+                    span: Span::new(start, start),
+                    limit: Limit::BufferTooSmall { capacity: len },
+                }),
+                sink,
+            );
+            return Ok(validator.finish(&[], sink)?);
         }
     }
 }
@@ -317,7 +332,7 @@ fn extend_span(run: &mut Option<ReaderSpan>, piece: ReaderSpan) {
 }
 
 /// Validates the events of one document at a time against the schema.
-struct Engine<'s, S> {
+struct Engine<'s> {
     store: PatternStore<'s>,
     /// The schema's start pattern, where each document's validation begins.
     start: PatId,
@@ -343,12 +358,11 @@ struct Engine<'s, S> {
     /// `flush_typed_text` failure. `None` when the buffer is empty.
     text_buffer_span: Option<ReaderSpan>,
     skip_depth: u32,
-    sink: S,
     rejection: Option<Rejection>,
 }
 
-impl<'s, S: Sink> Engine<'s, S> {
-    fn new(compiled: &'s Schema, sink: S) -> Engine<'s, S> {
+impl<'s> Engine<'s> {
+    fn new(compiled: &'s Schema) -> Engine<'s> {
         let start = compiled.start();
         Engine {
             store: PatternStore::new(compiled),
@@ -362,7 +376,6 @@ impl<'s, S: Sink> Engine<'s, S> {
             text_buffer: String::new(),
             text_buffer_span: None,
             skip_depth: 0,
-            sink,
             rejection: None,
         }
     }
@@ -388,7 +401,7 @@ impl<'s, S: Sink> Engine<'s, S> {
 
     /// Passes an error that validation recovers from to the sink, with the namespace
     /// declarations in scope where it was found, for explanations that need them.
-    fn report(&mut self, err: Recoverable<'_>, ns: &NamespaceScope<'_>) {
+    fn report(&mut self, err: Recoverable<'_>, ns: &NamespaceScope<'_>, sink: &mut Sink<'_>) {
         let store = &self.store;
         let kind = match err.problem {
             Problem::NotAllowed { event, expected } => {
@@ -412,13 +425,13 @@ impl<'s, S: Sink> Engine<'s, S> {
             Problem::InvalidName(construct) => ErrorKind::Xml(XmlError::InvalidName { construct }),
         };
         reject(&mut self.rejection, kind.rejection());
-        (self.sink)(Error::new(err.span, kind));
+        sink(Error::new(err.span, kind));
     }
 
     /// Passes an error that stops validation to the sink.
-    fn fail(&mut self, err: Error<'_>) {
+    fn fail(&mut self, err: Error<'_>, sink: &mut Sink<'_>) {
         reject(&mut self.rejection, err.kind().rejection());
-        (self.sink)(err);
+        sink(err);
     }
 
     /// Extract the coverage report. Returns `None` if coverage tracking was not enabled.
@@ -435,7 +448,11 @@ impl<'s, S: Sink> Engine<'s, S> {
     /// Text that is only whitespace may also match as though it were absent, leaving a value
     /// still required, so that the end tag would fail.  That is reported here too, as the
     /// whitespace not being a valid value, since this is only called just before the end tag.
-    fn flush_typed_text(&mut self, ns: &NamespaceScope<'_>) -> Result<(), Overflow> {
+    fn flush_typed_text(
+        &mut self,
+        ns: &NamespaceScope<'_>,
+        sink: &mut Sink<'_>,
+    ) -> Result<(), Overflow> {
         if self.text_buffer.is_empty() {
             return Ok(());
         }
@@ -458,7 +475,7 @@ impl<'s, S: Sink> Engine<'s, S> {
                     expected: self.current_step,
                 },
             };
-            self.report(err, ns);
+            self.report(err, ns, sink);
             // If even that finds no sound position, carry on as though the text were absent.
             let forced = self.store.force_text_deriv(self.current_step)?;
             if !matches!(self.store.patt(forced), Pat::NotAllowed) {
@@ -474,7 +491,11 @@ impl<'s, S: Sink> Engine<'s, S> {
     /// Checks buffered typed text that turns out to be followed by a child element, so can only
     /// match `text` patterns after all (the restrictions of spec section 7.2 forbid data
     /// alongside elements).
-    fn flush_text_before_child(&mut self, ns: &NamespaceScope<'_>) -> Result<(), Overflow> {
+    fn flush_text_before_child(
+        &mut self,
+        ns: &NamespaceScope<'_>,
+        sink: &mut Sink<'_>,
+    ) -> Result<(), Overflow> {
         if self.text_buffer.is_empty() {
             return Ok(());
         }
@@ -482,7 +503,7 @@ impl<'s, S: Sink> Engine<'s, S> {
         let whitespace = is_all_xml_whitespace(self.text_buffer.as_bytes());
         self.text_buffer.clear();
         if !whitespace && !self.match_untyped_text()? {
-            self.report_text_not_allowed(buf_span.unwrap_or(ReaderSpan::new(0, 0)), ns);
+            self.report_text_not_allowed(buf_span.unwrap_or(ReaderSpan::new(0, 0)), ns, sink);
         }
         Ok(())
     }
@@ -499,7 +520,12 @@ impl<'s, S: Sink> Engine<'s, S> {
         Ok(true)
     }
 
-    fn report_text_not_allowed(&mut self, span: ReaderSpan, ns: &NamespaceScope<'_>) {
+    fn report_text_not_allowed(
+        &mut self,
+        span: ReaderSpan,
+        ns: &NamespaceScope<'_>,
+        sink: &mut Sink<'_>,
+    ) {
         self.report(
             Recoverable {
                 span: to_span(span),
@@ -509,6 +535,7 @@ impl<'s, S: Sink> Engine<'s, S> {
                 },
             },
             ns,
+            sink,
         );
     }
 
@@ -659,6 +686,7 @@ impl<'s, S: Sink> Engine<'s, S> {
         &mut self,
         ns: &NamespaceScope<'_>,
         element: &StartElement<'_>,
+        sink: &mut Sink<'_>,
     ) -> Result<(), Overflow> {
         match self.close_element_start(ns, element)? {
             Ok(next_pat) => {
@@ -675,7 +703,7 @@ impl<'s, S: Sink> Engine<'s, S> {
                 self.last_was_start_element = true;
                 self.text_typed = self.store.patt(recovered).is_text_typed();
                 error.set_expected(recovered);
-                self.report(error, ns);
+                self.report(error, ns, sink);
                 Ok(())
             }
             Err(CloseStartError {
@@ -685,7 +713,7 @@ impl<'s, S: Sink> Engine<'s, S> {
                 // Nothing to check this element's contents against, so skip them; the
                 // position is left where the element was expected.
                 self.skip_depth = 1;
-                self.report(error, ns);
+                self.report(error, ns, sink);
                 Ok(())
             }
         }
@@ -718,6 +746,7 @@ impl<'s, S: Sink> Engine<'s, S> {
         &mut self,
         ns: &NamespaceScope<'_>,
         span: ReaderSpan,
+        sink: &mut Sink<'_>,
     ) -> Result<(), Overflow> {
         let result = if self.last_was_start_element {
             // The element had no child elements or text nodes, so complete it through the
@@ -742,7 +771,7 @@ impl<'s, S: Sink> Engine<'s, S> {
                 self.last_was_start_element = false;
             }
             let err = self.unclosed_content_error(before, span);
-            self.report(err, ns);
+            self.report(err, ns, sink);
             return Ok(());
         }
         self.current_step = result;
@@ -755,6 +784,7 @@ impl<'s, S: Sink> Engine<'s, S> {
         &mut self,
         ns: &NamespaceScope<'_>,
         element: &StartElement<'_>,
+        sink: &mut Sink<'_>,
     ) -> Result<(), Overflow> {
         let span = element.close_span;
         let next_id = match self.close_element_start(ns, element)? {
@@ -777,7 +807,7 @@ impl<'s, S: Sink> Engine<'s, S> {
                     }
                     error.set_expected(recovered);
                 }
-                self.report(error, ns);
+                self.report(error, ns, sink);
                 return Ok(());
             }
         };
@@ -791,7 +821,7 @@ impl<'s, S: Sink> Engine<'s, S> {
                 self.last_was_start_element = false;
             }
             let err = self.unclosed_content_error(next_id, span);
-            self.report(err, ns);
+            self.report(err, ns, sink);
             return Ok(());
         }
         self.current_step = result;
@@ -800,8 +830,14 @@ impl<'s, S: Sink> Engine<'s, S> {
     }
 }
 
+/// Passes the events of a document to the engine, and the errors it finds to the sink.
+struct Events<'e, 's> {
+    engine: &'e mut Engine<'s>,
+    sink: &'e mut Sink<'e>,
+}
+
 /// A fatal error stops parsing, and is passed to the sink by [`Validator::stop_on`].
-impl<S: Sink> Handler for Engine<'_, S> {
+impl Handler for Events<'_, '_> {
     type Error = LimitReached;
 
     fn start_element(
@@ -809,9 +845,10 @@ impl<S: Sink> Handler for Engine<'_, S> {
         ns: &NamespaceScope<'_>,
         element: &StartElement<'_>,
     ) -> Result<(), LimitReached> {
-        if self.skip_depth > 0 {
+        let Events { engine, sink } = self;
+        if engine.skip_depth > 0 {
             if !element.empty {
-                self.skip_depth += 1;
+                engine.skip_depth += 1;
             }
             return Ok(());
         }
@@ -822,12 +859,18 @@ impl<S: Sink> Handler for Engine<'_, S> {
         // treating the sibling text children as typed in this path, so diagnostics will not need
         // to resolve prefixes on QName values
         let too_many = too_many_patterns(to_span(element.name_span));
-        self.flush_text_before_child(ns).map_err(&too_many)?;
-        self.text_typed = false;
+        engine
+            .flush_text_before_child(ns, sink)
+            .map_err(&too_many)?;
+        engine.text_typed = false;
         if element.empty {
-            self.handle_empty_element(ns, element).map_err(too_many)
+            engine
+                .handle_empty_element(ns, element, sink)
+                .map_err(too_many)
         } else {
-            self.handle_start_tag_close(ns, element).map_err(too_many)
+            engine
+                .handle_start_tag_close(ns, element, sink)
+                .map_err(too_many)
         }
     }
 
@@ -836,17 +879,20 @@ impl<S: Sink> Handler for Engine<'_, S> {
         ns: &NamespaceScope<'_>,
         span: ReaderSpan,
     ) -> Result<(), LimitReached> {
-        if self.skip_depth > 0 {
-            self.skip_depth -= 1;
+        let Events { engine, sink } = self;
+        if engine.skip_depth > 0 {
+            engine.skip_depth -= 1;
             return Ok(());
         }
         // `ns` is still the scope of the element that the text is in
-        let text_span = self.text_buffer_span.unwrap_or(span);
-        self.flush_typed_text(ns)
+        let text_span = engine.text_buffer_span.unwrap_or(span);
+        engine
+            .flush_typed_text(ns, sink)
             .map_err(too_many_patterns(to_span(text_span)))?;
         // Back in the parent, which has now had a child element
-        self.text_typed = false;
-        self.handle_end_tag(ns, span)
+        engine.text_typed = false;
+        engine
+            .handle_end_tag(ns, span, sink)
             .map_err(too_many_patterns(to_span(span)))
     }
 
@@ -859,36 +905,37 @@ impl<S: Sink> Handler for Engine<'_, S> {
         s: &str,
         span: ReaderSpan,
     ) -> Result<(), LimitReached> {
+        let engine = &mut *self.engine;
         // Any text content (even whitespace) means this element is not empty,
         // so clear the flag that would trigger an empty-text derivative on close.
-        self.last_was_start_element = false;
-        if self.skip_depth > 0 {
+        engine.last_was_start_element = false;
+        if engine.skip_depth > 0 {
             return Ok(());
         }
-        if self.text_typed {
-            return self.append_str(s, span);
+        if engine.text_typed {
+            return engine.append_str(s, span);
         }
-        extend_span(&mut self.untyped_text_span, span);
-        if self.untyped_text_matched || is_all_xml_whitespace(s.as_bytes()) {
+        extend_span(&mut engine.untyped_text_span, span);
+        if engine.untyped_text_matched || is_all_xml_whitespace(s.as_bytes()) {
             return Ok(());
         }
-        self.untyped_text_matched = true;
-        self.untyped_text_failed =
-            !self
-                .match_untyped_text()
-                .map_err(too_many_patterns(to_span(
-                    self.untyped_text_span.unwrap_or(span),
-                )))?;
+        engine.untyped_text_matched = true;
+        let run = to_span(engine.untyped_text_span.unwrap_or(span));
+        let matched = engine
+            .match_untyped_text()
+            .map_err(too_many_patterns(run))?;
+        engine.untyped_text_failed = !matched;
         Ok(())
     }
 
     /// Typed text stays buffered past the end of its run, until the next element event shows
     /// how to check it.
     fn end_text(&mut self, ns: &NamespaceScope<'_>) -> Result<(), LimitReached> {
-        self.untyped_text_matched = false;
-        let span = self.untyped_text_span.take();
-        if std::mem::take(&mut self.untyped_text_failed) {
-            self.report_text_not_allowed(span.unwrap_or(ReaderSpan::new(0, 0)), ns);
+        let Events { engine, sink } = self;
+        engine.untyped_text_matched = false;
+        let span = engine.untyped_text_span.take();
+        if std::mem::take(&mut engine.untyped_text_failed) {
+            engine.report_text_not_allowed(span.unwrap_or(ReaderSpan::new(0, 0)), ns, sink);
         }
         Ok(())
     }
@@ -898,15 +945,12 @@ impl<S: Sink> Handler for Engine<'_, S> {
 mod tests {
     use crate::model::{Compiler, Files, RelaxError, Syntax};
     use crate::validator::{
-        Error, ErrorKind, Expected, Rejection, Schema, Validator, Violation, validate_slice,
+        Error, ErrorKind, Expected, ReadError, Rejection, Schema, Validator, Violation,
+        validate_reader, validate_reader_with_capacity, validate_slice,
     };
     use assert_matches::assert_matches;
-    use std::cell::RefCell;
     use std::io;
     use std::ops::Range;
-    use std::rc::Rc;
-
-    type BoxedSink = Box<dyn FnMut(Error<'_>)>;
 
     /// What tests check of an error, which can't itself be kept once the sink returns.
     #[derive(Clone, Debug, PartialEq)]
@@ -945,57 +989,61 @@ mod tests {
         }
     }
 
-    /// A validator whose sink collects every error, for tests that inspect them afterwards.
+    /// A validator, with every error it reports, for tests that inspect them afterwards.
     struct Case<'s> {
-        v: Validator<'s, BoxedSink>,
-        errors: Rc<RefCell<Vec<Reported>>>,
+        v: Validator<'s>,
+        errors: Vec<Reported>,
     }
 
     impl<'s> Case<'s> {
         fn new(schema: &'s Schema) -> Case<'s> {
-            Self::build(schema, false)
+            Case {
+                v: Validator::new(schema),
+                errors: vec![],
+            }
         }
 
         fn with_coverage(schema: &'s Schema) -> Case<'s> {
-            Self::build(schema, true)
+            Case {
+                v: Validator::new_with_coverage(schema),
+                errors: vec![],
+            }
         }
 
-        fn build(schema: &'s Schema, coverage: bool) -> Case<'s> {
-            let errors = Rc::new(RefCell::new(vec![]));
-            let sink = errors.clone();
-            let sink: BoxedSink = Box::new(move |err: Error<'_>| {
-                sink.borrow_mut().push(Reported::new(err));
-            });
-            let v = if coverage {
-                Validator::new_with_coverage(schema, sink)
-            } else {
-                Validator::new(schema, sink)
-            };
-            Case { v, errors }
+        fn feed(&mut self, buf: &[u8]) -> Result<usize, Rejection> {
+            self.v.feed(buf, |err| self.errors.push(Reported::new(err)))
+        }
+
+        fn finish(&mut self, buf: &[u8]) -> Result<(), Rejection> {
+            self.v
+                .finish(buf, |err| self.errors.push(Reported::new(err)))
+        }
+
+        fn validate_slice(&mut self, source: &[u8]) -> Result<(), Rejection> {
+            validate_slice(&mut self.v, source, |err| {
+                self.errors.push(Reported::new(err));
+            })
+        }
+
+        fn validate_reader(
+            &mut self,
+            mut reader: impl io::Read,
+            capacity: usize,
+        ) -> Result<(), ReadError> {
+            validate_reader_with_capacity(&mut self.v, &mut reader, capacity, &mut |err| {
+                self.errors.push(Reported::new(err));
+            })
         }
 
         fn validate_all(&mut self, source: &[u8]) -> Result<(), Vec<Reported>> {
-            validate_slice(&mut self.v, source).map_err(|_| {
-                let mut errors = self.errors.take();
+            self.validate_slice(source).map_err(|_| {
+                let mut errors = std::mem::take(&mut self.errors);
                 for e in &mut errors {
                     let covered = &source[e.span.start as usize..e.span.end as usize];
                     e.source = String::from_utf8_lossy(covered).into_owned();
                 }
                 errors
             })
-        }
-    }
-
-    impl<'s> std::ops::Deref for Case<'s> {
-        type Target = Validator<'s, BoxedSink>;
-        fn deref(&self) -> &Self::Target {
-            &self.v
-        }
-    }
-
-    impl std::ops::DerefMut for Case<'_> {
-        fn deref_mut(&mut self) -> &mut Self::Target {
-            &mut self.v
         }
     }
 
@@ -1046,7 +1094,7 @@ mod tests {
             if let Err(errors) = v.validate_all(xml.as_bytes()) {
                 panic!("{errors:?}");
             }
-            v.coverage_report().expect("coverage should be enabled")
+            v.v.coverage_report().expect("coverage should be enabled")
         }
 
         fn invalid(&self, xml: &str) {
@@ -1085,7 +1133,7 @@ mod tests {
         let compiled = Schema::new(&result.model).unwrap();
         let mut v = Case::new(&compiled);
         println!("====");
-        v.engine.store.d(v.engine.current_step).unwrap();
+        v.v.engine.store.d(v.v.engine.current_step).unwrap();
         println!("====");
         v.validate_all(doc.as_bytes()).map_err(|e| format!("{e:?}"))
     }
@@ -1203,11 +1251,11 @@ mod tests {
         assert_eq!(v.feed(doc), Ok(doc.len()));
         // Checked before `finish`, which resets it for the next document
         assert_eq!(
-            v.engine.skip_depth, 0,
+            v.v.engine.skip_depth, 0,
             "element tracking not unwound after the document ended"
         );
         assert_eq!(v.finish(b""), Err(Rejection::Invalid));
-        let errors = v.errors.take();
+        let errors = std::mem::take(&mut v.errors);
         assert_eq!(
             errors.len(),
             1,
@@ -1279,7 +1327,7 @@ mod tests {
         use super::schema::{Pat, PatFlags};
         let f = Fixture::correct(SELF_REFERENCING_NULLABLE);
         let c = Case::new(&f.schema);
-        let inner = c.engine.store.inner.borrow();
+        let inner = c.v.engine.store.inner.borrow();
         let flags = |id: super::schema::PatId| inner.patterns[id.0 as usize].flags();
         for (i, p) in inner.patterns.iter().enumerate() {
             let expected = match *p {
@@ -1426,9 +1474,9 @@ mod tests {
         );
 
         let mut v = Case::new(&f.schema);
-        let errors = match crate::validator::validate_reader(&mut v.v, &doc[..]) {
+        let errors = match v.validate_reader(&doc[..], 64 * 1024) {
             Ok(()) => vec![],
-            Err(super::ReadError::Rejected(Rejection::NotWellFormed)) => v.errors.take(),
+            Err(ReadError::Rejected(Rejection::NotWellFormed)) => std::mem::take(&mut v.errors),
             Err(e) => panic!("{e}"),
         };
         assert_eq!(errors.len(), 1, "got {errors:?}");
@@ -1451,7 +1499,7 @@ mod tests {
             }
         }
         let result = v.finish(&buf);
-        (result, format!("{:?}", v.errors.take()))
+        (result, format!("{:?}", std::mem::take(&mut v.errors)))
     }
 
     #[test]
@@ -1478,8 +1526,8 @@ mod tests {
         let f = Fixture::correct(schema);
         for doc in docs {
             let mut v = Case::new(&f.schema);
-            let whole = crate::validator::validate_slice(&mut v.v, doc);
-            let expected = (whole, format!("{:?}", v.errors.take()));
+            let whole = v.validate_slice(doc);
+            let expected = (whole, format!("{:?}", std::mem::take(&mut v.errors)));
             for size in 1..=doc.len().max(1) {
                 assert_eq!(
                     push_in_chunks(&mut v, doc, size),
@@ -1497,20 +1545,20 @@ mod tests {
         let mut v = Case::new(&f.schema);
         // The buffer ends partway through a tag, which is left for the next call
         assert_eq!(v.feed(b"<root><x/><y"), Ok(10));
-        assert!(v.rejection().is_none());
+        assert!(v.v.rejection().is_none());
         // The validator recovers from the unexpected element, so carries on, but the document
         // is now known to be invalid
         assert_eq!(v.feed(b"<y/><x"), Ok(4));
-        assert_eq!(v.rejection(), Some(Rejection::Invalid));
+        assert_eq!(v.v.rejection(), Some(Rejection::Invalid));
         // The caller stops here, having learned what it needs, without finishing the document
-        v.reset();
-        assert_eq!(v.errors.borrow().len(), 1);
+        v.v.reset();
+        assert_eq!(v.errors.len(), 1);
 
         // The validator can then be reused for another document
-        v.errors.take();
-        assert!(v.rejection().is_none());
+        std::mem::take(&mut v.errors);
+        assert!(v.v.rejection().is_none());
         assert_eq!(v.feed(b"<root><x/></root>"), Ok(17));
-        assert!(v.rejection().is_none());
+        assert!(v.v.rejection().is_none());
         assert_eq!(v.finish(b""), Ok(()));
     }
 
@@ -1521,7 +1569,7 @@ mod tests {
         assert_eq!(v.feed(b"<root></wrong>"), Err(Rejection::NotWellFormed));
         assert_eq!(v.feed(b"<more"), Err(Rejection::NotWellFormed));
         assert_eq!(v.finish(b"<more"), Err(Rejection::NotWellFormed));
-        let errors = v.errors.take();
+        let errors = std::mem::take(&mut v.errors);
         assert_eq!(errors.len(), 1, "got {errors:?}");
         assert!(errors[0].kind.starts_with("Xml(MismatchedEndTag"));
     }
@@ -1536,11 +1584,8 @@ mod tests {
         }
         let f = Fixture::correct("start = element root { empty }");
         let mut v = Case::new(&f.schema);
-        assert_matches!(
-            crate::validator::validate_reader(&mut v.v, Failing),
-            Err(super::ReadError::Io(_))
-        );
-        assert!(v.errors.borrow().is_empty());
+        assert_matches!(v.validate_reader(Failing, 64 * 1024), Err(ReadError::Io(_)));
+        assert!(v.errors.is_empty());
     }
 
     #[test]
@@ -1550,11 +1595,8 @@ mod tests {
         let f = Fixture::correct("start = element * { element * { empty }* }");
         let read = |doc: String| {
             let mut v = Case::new(&f.schema);
-            let result =
-                crate::validator::validate_reader_with_capacity(&mut v.v, &mut doc.as_bytes(), 64);
-            let kinds: Vec<_> = v
-                .errors
-                .take()
+            let result = v.validate_reader(doc.as_bytes(), 64);
+            let kinds: Vec<_> = std::mem::take(&mut v.errors)
                 .into_iter()
                 .map(|e| (e.kind, e.span))
                 .collect();
@@ -1564,15 +1606,12 @@ mod tests {
         let limit = || "Limit(BufferTooSmall { capacity: 64 })".to_string();
 
         let (result, errors) = read(format!("<{long}/>"));
-        assert_matches!(
-            result,
-            Err(super::ReadError::Rejected(Rejection::Undetermined))
-        );
+        assert_matches!(result, Err(ReadError::Rejected(Rejection::Undetermined)));
         assert_eq!(errors, [(limit(), 0..0)]);
 
         // An error before that still shows the document to be invalid
         let (result, errors) = read(format!("<a><b><c/></b><{long}/></a>"));
-        assert_matches!(result, Err(super::ReadError::Rejected(Rejection::Invalid)));
+        assert_matches!(result, Err(ReadError::Rejected(Rejection::Invalid)));
         assert_eq!(
             errors,
             [
@@ -1603,11 +1642,7 @@ mod tests {
             ),
         ] {
             let mut v = Case::new(&f.schema);
-            assert_eq!(
-                validate_slice(&mut v.v, doc.as_bytes()),
-                Err(expected),
-                "{doc}"
-            );
+            assert_eq!(v.validate_slice(doc.as_bytes()), Err(expected), "{doc}");
         }
     }
 
@@ -1781,10 +1816,9 @@ mod tests {
             r#"<r v="{}"/>"#,
             "x".repeat(super::infoset::MAX_ATTRIBUTE_VALUE + 1)
         );
-        let result =
-            crate::validator::validate_reader_with_capacity(&mut case.v, &mut doc.as_bytes(), 4096);
+        let result = case.validate_reader(doc.as_bytes(), 4096);
         assert_matches!(result, Err(_));
-        let errors = case.errors.take();
+        let errors = std::mem::take(&mut case.errors);
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].kind, "Limit(AttributeValueTooLong)");
     }
@@ -1792,10 +1826,11 @@ mod tests {
     #[test]
     fn valid_document_reports_nothing_to_sink() {
         let f = Fixture::correct("start = element root { empty }");
-        let mut v = Validator::new(&f.schema, |err: Error<'_>| {
+        let mut v = Validator::new(&f.schema);
+        let result = validate_reader(&mut v, &b"<root/>"[..], |err| {
             panic!("unexpected error {err:?}")
         });
-        assert!(crate::validator::validate_reader(&mut v, &b"<root/>"[..]).is_ok());
+        assert!(result.is_ok());
     }
 
     #[test]
@@ -2137,7 +2172,7 @@ mod tests {
         let f = Fixture::correct("start = element a { empty }");
         let mut v = Case::new(&f.schema);
         v.validate_all(b"<a/>").unwrap();
-        assert!(v.coverage_report().is_none());
+        assert!(v.v.coverage_report().is_none());
     }
 
     #[test]
@@ -2195,7 +2230,7 @@ mod tests {
             doc += "</root>";
             let mut v = Case::new(&f.schema);
             v.validate_all(doc.as_bytes()).unwrap();
-            let inner = v.engine.store.inner.borrow();
+            let inner = v.v.engine.store.inner.borrow();
             (
                 inner.start_tag_open_cache.len(),
                 inner.start_att_cache.len(),

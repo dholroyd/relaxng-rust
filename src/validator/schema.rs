@@ -1,6 +1,7 @@
 use crate::model::{NameClass, PatRef};
 
 use crate::model::{self, datatype};
+use crate::source::SourceSpan;
 use crate::validator::nameclass::{NameKey, NameMatcher, SchemaNames};
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::cell::{Cell, RefCell};
@@ -209,7 +210,7 @@ pub(crate) type NameCache = HashMap<(PatId, NameKey), PatId>;
 pub struct Schema {
     patterns: Box<[Pat]>,
     memo: HashMap<Pat, PatId>,
-    span_map: HashMap<u16, Vec<codemap::Span>>,
+    span_map: HashMap<u16, Vec<SourceSpan>>,
     start: PatId,
     // Payloads referenced by `Pat` variants.  Entries are interned, so equal payloads share an
     // id.
@@ -255,7 +256,7 @@ impl Schema {
         self.memo.get(p).copied()
     }
 
-    pub(crate) fn spans(&self, id: usize) -> Option<&Vec<codemap::Span>> {
+    pub(crate) fn spans(&self, id: usize) -> Option<&Vec<SourceSpan>> {
         self.span_map.get(&(id as u16))
     }
 }
@@ -695,7 +696,7 @@ struct SchemaBuilder {
     datatypes: Interner<datatype::Datatypes>,
     datatype_values: Interner<datatype::DatatypeValues>,
     refs: HashMap<PatRef, RefState>,
-    span_map: HashMap<u16, Vec<codemap::Span>>,
+    span_map: HashMap<u16, Vec<SourceSpan>>,
     /// Deferred `(placeholder, target)` pairs where the target was still an
     /// unresolved slot at the time `resolve_slot` was called (mutual recursion).
     deferred: Vec<(PatId, PatId)>,
@@ -746,7 +747,7 @@ impl SchemaBuilder {
         self.patterns[id.0 as usize].as_ref()
     }
 
-    fn record_source_span(&mut self, id: PatId, span: codemap::Span) {
+    fn record_source_span(&mut self, id: PatId, span: SourceSpan) {
         self.span_map.entry(id.0).or_default().push(span);
     }
 

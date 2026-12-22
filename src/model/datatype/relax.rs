@@ -2,6 +2,7 @@
 
 //use crate::model::{DatatypeName, Param, Span};
 use crate::model::compiler::Context;
+use crate::source::SourceSpan;
 use crate::syntax::types::NamespacedName;
 use crate::syntax::types::{DatatypeName, NcName, Param, QName};
 use crate::xml_whitespace::is_xml_whitespace;
@@ -58,8 +59,22 @@ impl super::Datatype for BuiltinDatatype {
 
 #[derive(Debug)]
 pub enum Error {
-    ParamNotAllowed { span: codemap::Span, name: String },
-    DatataypeNameUnknown { span: codemap::Span, name: String },
+    ParamNotAllowed { span: SourceSpan, name: String },
+    DatataypeNameUnknown { span: SourceSpan, name: String },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::ParamNotAllowed { .. } => {
+                f.write_str("relaxng built-in datatype supports no parameters")
+            }
+            Error::DatataypeNameUnknown { name, .. } => write!(
+                f,
+                "The relaxng build-in datatype bibrary does not support the type {name:?}"
+            ),
+        }
+    }
 }
 
 #[derive(Default)]

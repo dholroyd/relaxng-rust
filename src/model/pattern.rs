@@ -1,13 +1,11 @@
-use std::ops::Range;
-
-pub type Span = Range<usize>;
+use crate::source::SourceSpan;
 
 #[derive(Debug)]
 pub enum DefineRule {
     // the name has been defined with '=' operator, and might have also been defined with '&=' or '|='
-    AssignCombine(codemap::Span, Option<CombineRule>, Pattern),
+    AssignCombine(SourceSpan, Option<CombineRule>, Pattern),
     // the name has been defined with either '&=' or '|=', but has not yet been seen with '='
-    CombineOnly(codemap::Span, CombineRule, Pattern),
+    CombineOnly(SourceSpan, CombineRule, Pattern),
 }
 impl DefineRule {
     pub fn pattern(&self) -> &Pattern {
@@ -16,7 +14,7 @@ impl DefineRule {
         }
     }
 
-    pub fn span(&self) -> &codemap::Span {
+    pub fn span(&self) -> &SourceSpan {
         match self {
             DefineRule::AssignCombine(s, _, _) | DefineRule::CombineOnly(s, _, _) => s,
         }
@@ -30,36 +28,36 @@ pub enum CombineRule {
 
 #[derive(Debug)]
 pub enum Pattern {
-    Choice(Vec<Pattern>, codemap::Span),
-    Interleave(Vec<Pattern>, codemap::Span),
+    Choice(Vec<Pattern>, SourceSpan),
+    Interleave(Vec<Pattern>, SourceSpan),
     /// An ordered sequence of patterns
-    Group(Vec<Pattern>, codemap::Span),
-    Mixed(Box<Pattern>, codemap::Span),
-    Empty(codemap::Span),
-    Text(codemap::Span),
-    NotAllowed(codemap::Span),
-    Optional(Box<Pattern>, codemap::Span),
-    ZeroOrMore(Box<Pattern>, codemap::Span),
-    OneOrMore(Box<Pattern>, codemap::Span),
-    Attribute(NameClass, Box<Pattern>, codemap::Span, Option<Annotation>),
-    Element(NameClass, Box<Pattern>, codemap::Span, Option<Annotation>),
-    Ref(codemap::Span, String, PatRef),
+    Group(Vec<Pattern>, SourceSpan),
+    Mixed(Box<Pattern>, SourceSpan),
+    Empty(SourceSpan),
+    Text(SourceSpan),
+    NotAllowed(SourceSpan),
+    Optional(Box<Pattern>, SourceSpan),
+    ZeroOrMore(Box<Pattern>, SourceSpan),
+    OneOrMore(Box<Pattern>, SourceSpan),
+    Attribute(NameClass, Box<Pattern>, SourceSpan, Option<Annotation>),
+    Element(NameClass, Box<Pattern>, SourceSpan, Option<Annotation>),
+    Ref(SourceSpan, String, PatRef),
     DatatypeValue {
         datatype: crate::model::datatype::DatatypeValues,
-        span: codemap::Span,
+        span: SourceSpan,
     },
     DatatypeName {
         datatype: crate::model::datatype::Datatypes,
         except: Option<Box<Pattern>>,
-        span: codemap::Span,
+        span: SourceSpan,
     },
-    List(Box<Pattern>, codemap::Span),
+    List(Box<Pattern>, SourceSpan),
 }
 
 impl Pattern {
     /// The source location of this pattern.  For a pattern that merges several definitions
     /// combined with `|=` or `&=`, this is the location of one of those definitions.
-    pub fn span(&self) -> codemap::Span {
+    pub fn span(&self) -> SourceSpan {
         match self {
             Pattern::Choice(_, s)
             | Pattern::Interleave(_, s)
@@ -182,7 +180,7 @@ impl NameClass {
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub struct Param {
-    pub span: Span,
+    pub span: crate::syntax::types::Span,
     pub name: String,
     pub value: String,
 }
@@ -198,7 +196,7 @@ pub struct Annotation {
 #[derive(Debug)]
 pub struct AnnotationDocumentation {
     pub content: String,
-    pub span: Option<codemap::Span>,
+    pub span: Option<SourceSpan>,
 }
 
 #[derive(Debug)]
@@ -206,7 +204,7 @@ pub struct AnnotationAttribute {
     pub namespace_uri: String,
     pub local_name: String,
     pub value: String,
-    pub span: Option<codemap::Span>,
+    pub span: Option<SourceSpan>,
 }
 
 #[derive(Debug)]
@@ -215,7 +213,7 @@ pub struct AnnotationElement {
     pub local_name: String,
     pub attributes: Vec<AnnotationAttribute>,
     pub children: Vec<AnnotationContent>,
-    pub span: Option<codemap::Span>,
+    pub span: Option<SourceSpan>,
 }
 
 #[derive(Debug)]

@@ -1,5 +1,5 @@
 use crate::model::{Model, NameClass, Pattern};
-use codemap::Span;
+use crate::source::SourceSpan;
 use std::collections::HashSet;
 
 /// Content type per RelaxNG spec section 7.2
@@ -257,13 +257,13 @@ impl std::fmt::Display for RestrictionKind {
 pub struct Violation {
     pub kind: RestrictionKind,
     /// The pattern that breaks the restriction
-    pub span: Span,
+    pub span: SourceSpan,
     /// For overlap restrictions, the earlier pattern that the one at `span` overlaps with
-    pub other_span: Option<Span>,
+    pub other_span: Option<SourceSpan>,
 }
 
 impl Violation {
-    fn at(kind: RestrictionKind, span: Span) -> Violation {
+    fn at(kind: RestrictionKind, span: SourceSpan) -> Violation {
         Violation {
             kind,
             span,
@@ -276,7 +276,7 @@ impl Violation {
 #[derive(Clone, Copy)]
 struct Found<'a> {
     name: &'a NameClass,
-    span: Span,
+    span: SourceSpan,
 }
 
 /// What a pattern contributes to the 7.3 and 7.4 checks of an enclosing group or interleave:
@@ -286,7 +286,7 @@ struct Found<'a> {
 struct Summary<'a> {
     attributes: Vec<Found<'a>>,
     elements: Vec<Found<'a>>,
-    text: Option<Span>,
+    text: Option<SourceSpan>,
 }
 
 impl<'a> Summary<'a> {
@@ -653,7 +653,7 @@ impl<'a> Checker<'a> {
     fn walk_group_or_interleave(
         &mut self,
         flags: Flags,
-        span: Span,
+        span: SourceSpan,
         children: &'a [Pattern],
         is_interleave: bool,
     ) -> Result<(ContentType, Summary<'a>), Violation> {
@@ -899,7 +899,7 @@ fn check_attribute_name_class(nc: &NameClass) -> Result<(), RestrictionKind> {
 /// - nsName/except must not contain nsName or anyName descendants
 ///
 /// `span` is the location of the element or attribute pattern that has this name class.
-pub fn check_name_class_restrictions(nc: &NameClass, span: Span) -> Result<(), Violation> {
+pub fn check_name_class_restrictions(nc: &NameClass, span: SourceSpan) -> Result<(), Violation> {
     name_class_restriction(nc).map_err(|kind| Violation::at(kind, span))
 }
 

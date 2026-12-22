@@ -1,8 +1,10 @@
+use crate::reason;
 use codemap::CodeMap;
 use codemap_diagnostic::{ColorConfig, Emitter, SpanStyle};
 use relaxng::model::datatype::{Errors, relax, xsd};
 use relaxng::model::{AnnotationNameError, RelaxError};
-use relaxng::source::{SourceFile, SourceSpan, Sources};
+use relaxng::source::{SourceFile, SourceSpan, Sources, Span};
+use relaxng::validator::{Error, ErrorKind, Expected, Limit, Unsupported, Violation, XmlError};
 
 pub use codemap_diagnostic::Level;
 
@@ -102,8 +104,135 @@ impl<'a> Renderer<'a> {
     }
 }
 
-pub fn emit(code_map: &CodeMap, diagnostics: &[codemap_diagnostic::Diagnostic]) {
+/// Prints an error found in the document `source`, called `name`.
+pub fn emit_document_error(name: String, source: &[u8], err: &Error<'_>) {
+    let mut code_map = CodeMap::new();
+    let file = code_map.add_file(name, offset_preserving_lossy(source));
+    emit(&code_map, &document_error(&file, err));
+}
+
+fn emit(code_map: &CodeMap, diagnostics: &[codemap_diagnostic::Diagnostic]) {
     Emitter::stderr(ColorConfig::Auto, Some(code_map)).emit(diagnostics);
+}
+
+/// Converts `source` to a string for display, replacing each byte that is not part of valid UTF-8
+/// with `?`. Unlike [`String::from_utf8_lossy`], whose replacement character is longer than the
+/// byte it replaces, this keeps every byte offset the same, so that error spans still fall on
+/// the text they were found in.
+fn offset_preserving_lossy(source: &[u8]) -> String {
+    let mut text = String::with_capacity(source.len());
+    for chunk in source.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(std::iter::repeat_n('?', chunk.invalid().len()));
+    }
+    text
+}
+
+/// The error itself, followed by any help.
+fn document_error(file: &codemap::File, err: &Error<'_>) -> Vec<codemap_diagnostic::Diagnostic> {
+    let label = |span: Span, text: Option<&str>, style| {
+        // The file may have changed since it was validated
+        let len = file.source().len() as u64;
+        let end = span.end.min(len);
+        codemap_diagnostic::SpanLabel {
+            span: file.span.subspan(span.start.min(end), end),
+            label: text.map(str::to_string),
+            style,
+        }
+    };
+    let mut text = None;
+    let mut secondary = None;
+    let mut help = None;
+    match err.kind() {
+        ErrorKind::Schema(Violation::NotAllowed(e)) => {
+            text = Some("Not allowed".to_string());
+            help = Some(match describe_expected(&e.expected()) {
+                Some(expected) => format!("Expected {expected}"),
+                None => "Remove this".to_string(),
+            });
+        }
+        ErrorKind::Schema(Violation::InvalidValue(e)) => {
+            // The reasons can be long, so are given below, rather than beside it
+            text = Some("Not valid".to_string());
+            let reasons = e.reasons();
+            if !reasons.is_empty() {
+                help = Some(format!("The value {}", reason::describe(&reasons)));
+            }
+        }
+        ErrorKind::Xml(e) => match e {
+            XmlError::UndefinedNamespacePrefix { prefix } => {
+                text = Some(format!(
+                    "Add an xmlns:{prefix}=\"..\" attribute to define this prefix"
+                ));
+            }
+            XmlError::UndefinedEntity { .. } => {
+                text = Some("undefined".to_string());
+                help = Some(ENTITY_HELP.to_string());
+            }
+            XmlError::IllegalChar { .. } | XmlError::IllegalCharRef { .. } => {
+                text = Some("not a legal XML character".to_string());
+            }
+            XmlError::InvalidName { .. } => text = Some("not a valid XML Name".to_string()),
+            XmlError::DuplicateAttribute => text = Some("duplicate".to_string()),
+            XmlError::MismatchedEndTag { start: Some(start) } => {
+                secondary = Some((start, "start tag"));
+            }
+            XmlError::UnclosedElement => text = Some("start tag".to_string()),
+            XmlError::DuplicateDoctype { first } => {
+                secondary = Some((first, "first DOCTYPE here"));
+            }
+            XmlError::InvalidUtf8 { .. } => text = Some("invalid UTF-8".to_string()),
+            _ => {}
+        },
+        ErrorKind::Unsupported(Unsupported::Entity { .. }) => {
+            text = Some("unsupported".to_string());
+            help = Some(ENTITY_HELP.to_string());
+        }
+        ErrorKind::Limit(Limit::AttributeValueTooLong) => {
+            text = Some("value too long".to_string());
+        }
+        _ => {}
+    }
+    let mut spans = vec![label(err.span(), text.as_deref(), SpanStyle::Primary)];
+    spans.extend(secondary.map(|(span, text)| label(span, Some(text), SpanStyle::Secondary)));
+    let mut diagnostics = vec![codemap_diagnostic::Diagnostic {
+        level: Level::Error,
+        message: err.to_string(),
+        code: None,
+        spans,
+    }];
+    diagnostics.extend(help.map(|message| codemap_diagnostic::Diagnostic {
+        level: Level::Help,
+        message,
+        code: None,
+        spans: vec![],
+    }));
+    diagnostics
+}
+
+const ENTITY_HELP: &str = "Only the predefined entities (&lt; &gt; &amp; &apos; &quot;) are \
+                           supported (entities declared in a DTD are unsupported)";
+
+/// The names of the elements in `expected`, if there are any
+fn describe_expected(expected: &[Expected<'_>]) -> Option<String> {
+    const MAX_NAMES: usize = 4;
+    let names: Vec<String> = expected
+        .iter()
+        .filter_map(|e| match e {
+            Expected::Element(name) => Some(name.to_string()),
+            _ => None,
+        })
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    // TODO: group by namespace to make the information more succinct
+    // TODO: plus attributes and everything else
+    let shown = names[..names.len().min(MAX_NAMES)].join(" ");
+    Some(match names.len().saturating_sub(MAX_NAMES) {
+        0 => format!("Element {shown}"),
+        rest => format!("Element {shown} .. or one of {rest} more"),
+    })
 }
 
 pub fn schema_error(err: &RelaxError) -> Diagnostic {

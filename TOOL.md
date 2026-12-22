@@ -21,7 +21,15 @@ USAGE:
 ```
 
 Validates one or more XML documents against a RELAX NG schema. Exits with
-code 0 on success, 1 if the schema fails to compile, or 2 if validation fails.
+one of these codes:
+
+- **0** — every document is valid
+- **1** — the schema fails to compile, or a file can't be read
+- **2** — a document is not valid, or not well-formed
+- **3** — a document couldn't be fully checked, because it uses something `rng`
+  doesn't support (such as entities declared in a DTD) or exceeds one of its limits
+
+It stops at the first document that is not accepted.
 
 ```sh
 rng validate schema.rnc document.xml

@@ -155,7 +155,7 @@ pub enum RelaxError {
     SchemaTooLarge(PathBuf),
     IncludeError(SourceSpan, Box<RelaxError>),
     // TODO: remove nom type from public API
-    Parse(SourceSpan, nom::error::ErrorKind),
+    Parse(SourceSpan, compact::SyntaxError),
     /// In the compact syntax, an operator applied to a `-` (except) expression without
     /// parentheses; the span is that of the operator
     ExceptNeedsParentheses(SourceSpan),
@@ -257,10 +257,7 @@ impl fmt::Display for RelaxError {
                 "Problem loading {path:?}: the schema's files are larger than 4 GiB in total"
             ),
             RelaxError::IncludeError(_, err) => err.fmt(f),
-            RelaxError::Parse(_, nom::error::ErrorKind::TooLarge) => {
-                f.write_str("Expression is too deeply nested")
-            }
-            RelaxError::Parse(_, kind) => write!(f, "Parse error: {kind:?}"),
+            RelaxError::Parse(_, err) => err.fmt(f),
             RelaxError::ExceptNeedsParentheses(_) => {
                 f.write_str("Parentheses required around \"-\" expression")
             }

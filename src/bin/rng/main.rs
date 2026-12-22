@@ -1,10 +1,11 @@
 mod diagnostic;
+mod reason;
 
 use diagnostic::{Diagnostic, Level, Renderer};
 use relaxng::model::{Compiler, Syntax};
 use relaxng::source::{SourceSpan, Sources};
 use relaxng::validator::{
-    CoverageReport, Explainer, ReadError, Schema, Sink, Validator, ValidatorError, validate_reader,
+    CoverageReport, Error, ReadError, Rejection, Schema, Sink, Validator, validate_reader,
 };
 
 use std::fs::File;
@@ -109,14 +110,13 @@ fn compile_schema(syntax: Syntax, schema: &Path) -> relaxng::model::CompileResul
 }
 
 /// Reports each validation error on stderr, with the context of the document at `xml`.
-fn error_sink(xml: &Path) -> impl FnMut(&Explainer<'_>, ValidatorError) + '_ {
+fn error_sink(xml: &Path) -> impl FnMut(Error<'_>) + '_ {
     // The source is only needed for diagnostic context, so read it on the first error rather
     // than holding valid documents in memory.
     let mut source: Option<Option<Vec<u8>>> = None;
-    move |explainer, err| match source.get_or_insert_with(|| std::fs::read(xml).ok()) {
+    move |err: Error<'_>| match source.get_or_insert_with(|| std::fs::read(xml).ok()) {
         Some(source) => {
-            let (map, d) = explainer.diagnostic(xml.to_string_lossy().to_string(), source, &err);
-            diagnostic::emit(&map, &d);
+            diagnostic::emit_document_error(xml.to_string_lossy().to_string(), source, &err);
         }
         None => eprintln!("Validation error in {xml:?}: {err}"),
     }
@@ -130,9 +130,10 @@ fn run_validation<S: Sink>(v: &mut Validator<S>, xml: &Path) {
     match validate_reader(v, BufReader::new(f)) {
         Ok(()) => {}
         // The errors have already been reported by the sink
-        Err(ReadError::Invalid) => exit(2),
-        Err(e) => {
-            eprintln!("Error reading {xml:?}: {e}");
+        Err(ReadError::Rejected(Rejection::Undetermined)) => exit(3),
+        Err(ReadError::Rejected(_)) => exit(2),
+        Err(ReadError::Io(e)) => {
+            eprintln!("Error reading {xml:?}: I/O error: {e}");
             exit(1);
         }
     }

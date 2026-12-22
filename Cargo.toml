@@ -12,11 +12,11 @@ include = ["/src", "/tests", "/benches", "/README.md", "/TOOL.md", "/LICENSE-*"]
 [features]
 default = ["validator", "exemplifier", "tool"]
 # Validate XML documents against a compiled schema
-validator = ["dep:xml-syntax-reader", "dep:foldhash", "dep:codemap", "dep:codemap-diagnostic"]
+validator = ["dep:xml-syntax-reader", "dep:foldhash"]
 # Generate random example documents from a schema
 exemplifier = ["dep:arbitrary", "dep:rand"]
 # The `rng` command line program
-tool = ["validator", "exemplifier", "dep:clap"]
+tool = ["validator", "exemplifier", "dep:clap", "dep:codemap", "dep:codemap-diagnostic"]
 
 [dependencies]
 nom = "8.0"

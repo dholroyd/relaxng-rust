@@ -1,10 +1,9 @@
 //! Explaining why text content or an attribute value is not valid, for
-//! [`ValidatorError::InvalidValue`](super::ValidatorError::InvalidValue).
+//! [`Violation::InvalidValue`](super::Violation::InvalidValue).
 
-use super::Explainer;
 use super::infoset::NamespaceScope;
-use super::schema::{DatatypeId, DatatypeValueId, Pat, PatId};
-use crate::model::datatype::reason::{Phrase, Reason, join_or, quote, render};
+use super::schema::{DatatypeId, DatatypeValueId, Pat, PatId, PatternStore};
+use crate::model::datatype::reason::Reason;
 use crate::xml_whitespace::split_xml_whitespace;
 use foldhash::{HashSet, HashSetExt};
 
@@ -18,32 +17,38 @@ struct Candidates {
     lists: Vec<PatId>,
 }
 
-impl Explainer<'_> {
-    /// Why `value` matches none of the datatypes the schema allows at `expected`, as phrases
-    /// such as `must be greater than or equal to 0`: one for each kind of reason, covering
-    /// every alternative it failed for that kind of reason.  Empty if no reason can be found.
-    pub(super) fn value_reasons(&self, expected: PatId, value: &str) -> Vec<Phrase> {
-        render(&self.value_reasons_from(&[expected], value))
-    }
+/// Why `value` matches none of the datatypes the schema allows at `expected`.
+pub(super) fn value_reasons<'a>(
+    store: &'a PatternStore<'a>,
+    ns: &'a NamespaceScope<'a>,
+    expected: PatId,
+    value: &'a str,
+) -> Vec<Reason<'a>> {
+    Explainer { store, ns }.value_reasons(&[expected], value)
+}
 
-    /// As [`Self::value_reasons`], for text that could have matched at any of `positions`,
-    /// before they are combined
-    fn value_reasons_from(&self, positions: &[PatId], value: &str) -> Vec<Reason> {
+struct Explainer<'a> {
+    store: &'a PatternStore<'a>,
+    ns: &'a NamespaceScope<'a>,
+}
+
+impl<'a> Explainer<'a> {
+    /// Why `value` matches nothing at any of `positions`
+    fn value_reasons(&self, positions: &[PatId], value: &'a str) -> Vec<Reason<'a>> {
         let mut c = Candidates::default();
         let mut seen = HashSet::new();
         for &pid in positions {
             self.candidates(pid, &mut seen, &mut c);
         }
         let mut reasons = vec![];
-        let default_ns = self.ns.and_then(|ns| ns.default_namespace()).unwrap_or("");
         for &v in &c.values {
             let v = self.store.datatype_value(v);
-            let mut reason = Reason::new("must be equal to", quote(&v.describe()));
-            // A QName can read the same as the schema's, but resolve to another name
-            if let Some(actual) = v.describe_actual(value, default_ns, |p| self.lookup_prefix(p)) {
-                reason = reason.noting(format!("(it is {})", quote(&actual)));
-            }
-            reasons.push(reason);
+            reasons.push(Reason::NotEqual {
+                expected: v.describe(),
+                // A QName can read the same as the schema's, but resolve to another name
+                actual: v
+                    .describe_actual(value, self.default_namespace(), |p| self.lookup_prefix(p)),
+            });
         }
         for &dt in &c.datatypes {
             reasons.extend(self.datatype_reason(dt, value));
@@ -87,35 +92,33 @@ impl Explainer<'_> {
     }
 
     /// Why `value` is not valid for the datatype, or `None` if it is
-    fn datatype_reason(&self, dt: DatatypeId, value: &str) -> Option<Reason> {
+    fn datatype_reason(&self, dt: DatatypeId, value: &'a str) -> Option<Reason<'a>> {
         self.store
             .datatype(dt)
             .explain_invalid(value, |p| self.lookup_prefix(p))
     }
 
     fn value_matches(&self, v: DatatypeValueId, value: &str) -> bool {
-        let default_ns = self.ns.and_then(|ns| ns.default_namespace()).unwrap_or("");
         self.store
             .datatype_value(v)
-            .is_valid_with_ns(value, default_ns, |p| self.lookup_prefix(p))
+            .is_valid_with_ns(value, self.default_namespace(), |p| self.lookup_prefix(p))
+    }
+
+    fn default_namespace(&self) -> &'a str {
+        self.ns.default_namespace().unwrap_or("")
     }
 
     fn lookup_prefix(&self, prefix: &str) -> Option<String> {
-        self.ns
-            .and_then(|ns| ns.lookup_prefix(prefix))
-            .map(str::to_owned)
+        self.ns.lookup_prefix(prefix).map(str::to_owned)
     }
 
     /// Why `value`, which is a valid value of the datatype, is excluded by `except`
-    fn except_reason(&self, except: PatId, value: &str) -> Reason {
+    fn except_reason(&self, except: PatId, value: &str) -> Reason<'a> {
         let mut c = Candidates::default();
         self.candidates(except, &mut HashSet::new(), &mut c);
-        match c.values.iter().find(|&&v| self.value_matches(v, value)) {
-            Some(&v) => Reason::new(
-                "must not be equal to",
-                quote(&self.store.datatype_value(v).describe()),
-            ),
-            None => Reason::phrase("is a value the schema excludes".to_string()),
+        let excluded = c.values.iter().find(|&&v| self.value_matches(v, value));
+        Reason::Excluded {
+            value: excluded.map(|&v| self.store.datatype_value(v).describe()),
         }
     }
 
@@ -123,17 +126,12 @@ impl Explainer<'_> {
     /// is derived by the value's items in turn, as validation does, and the reason comes from
     /// those that matched the most items before failing: the others went wrong earlier, so are
     /// less likely to be what the document meant.
-    fn list_reason(&self, lists: &[PatId], value: &str) -> Reason {
-        let fallback =
-            || Reason::phrase("must have a different number or combination of list items".into());
-        let Some(ns) = self.ns else {
-            return fallback();
-        };
+    fn list_reason(&self, lists: &[PatId], value: &'a str) -> Reason<'a> {
         let items: Vec<&str> = split_xml_whitespace(value).collect();
         let mut furthest = 0;
         let mut positions = vec![];
         for &list in lists {
-            let Some((matched, at)) = self.list_failure(list, &items, ns) else {
+            let Some((matched, at)) = self.list_failure(list, &items) else {
                 continue;
             };
             if matched > furthest {
@@ -145,41 +143,30 @@ impl Explainer<'_> {
             }
         }
         if positions.is_empty() {
-            return fallback();
+            return Reason::List;
         }
         let Some(item) = items.get(furthest) else {
-            return Reason::phrase(if items.is_empty() {
-                "must have at least one list item".into()
-            } else {
-                "must have more list items".into()
-            });
+            return Reason::ListTooShort {
+                empty: items.is_empty(),
+            };
         };
-        let reasons = self.value_reasons_from(&positions, item);
-        if !reasons.is_empty() {
-            Reason::prefixed(
-                format!("list item {}", quote(item)),
-                join_or(&render(&reasons)),
-            )
-        } else if let Some(prev) = furthest.checked_sub(1).map(|i| items[i]) {
-            // Nothing may follow the items before this one
-            Reason::phrase(format!("must end after list item {}", quote(prev)))
+        let reasons = self.value_reasons(&positions, item);
+        if reasons.is_empty() {
+            Reason::ListTooLong {
+                last: furthest.checked_sub(1).map(|i| items[i]),
+            }
         } else {
-            Reason::phrase("must have no list items".into())
+            Reason::ListItem { item, reasons }
         }
     }
 
     /// Derives the list content `list` by `items` in turn.  Returns how many items matched,
     /// and the pattern they reached, if an item then fails or the list is incomplete once all
     /// have matched; `None` if the items match the list.
-    fn list_failure(
-        &self,
-        list: PatId,
-        items: &[&str],
-        ns: &NamespaceScope<'_>,
-    ) -> Option<(usize, PatId)> {
+    fn list_failure(&self, list: PatId, items: &[&str]) -> Option<(usize, PatId)> {
         let mut at = list;
         for (i, item) in items.iter().enumerate() {
-            let d = self.store.text_deriv(at, item, ns).ok()?;
+            let d = self.store.text_deriv(at, item, self.ns).ok()?;
             if let Pat::NotAllowed = self.store.patt(d) {
                 return Some((i, at));
             }

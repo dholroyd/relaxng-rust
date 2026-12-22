@@ -7,7 +7,7 @@
 //!
 //! Only UTF-8 documents are supported (US-ASCII being a subset of it). A document in another
 //! encoding, whether detected from its first bytes or named in its XML declaration, is rejected
-//! with [`Error::UnsupportedEncoding`] rather than misread. A UTF-8 byte order mark is skipped.
+//! with [`Unsupported::Encoding`] rather than misread. A UTF-8 byte order mark is skipped.
 //!
 //! Nothing here knows about RELAX NG.
 
@@ -15,112 +15,89 @@ mod name;
 
 pub(crate) use name::{Name, NameTable};
 
+use super::error::{Construct, ErrorKind, Limit, SyntaxError, Unsupported, XmlError};
+use crate::source;
 use crate::xml_whitespace::is_all_xml_whitespace;
-use std::ops::Range;
-use xml_syntax_reader::{Encoding, ErrorKind, ParseError, QName, Span, Visitor};
+use xml_syntax_reader::{Encoding, ParseError, QName, Span, Visitor};
 
 const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
-const MAX_ATTRIBUTES: usize = 256;
+pub(crate) const MAX_ATTRIBUTES: usize = 256;
 pub(crate) const MAX_ATTRIBUTE_VALUE: usize = 1024 * 1024;
 /// The deepest element nesting accepted.  Each open element adds to the
 /// validator's pattern table, so this prevents deep documents exhausting it.
 pub(crate) const MAX_ELEMENT_DEPTH: usize = 1024;
 
-/// A document that is not well-formed, or could not be read.
+/// The document is not well-formed, or could not be read.
 #[derive(Debug)]
-pub(crate) enum Error {
-    /// Error reported by the tokenizer.
-    Xml(xml_syntax_reader::Error),
-    UndefinedNamespacePrefix {
-        prefix: String,
-        span: Range<u64>,
-    },
+pub(crate) struct Error {
+    pub(crate) span: source::Span,
+    kind: InfosetError,
+}
+
+/// The contents of an [`ErrorKind`], owning any text that comes from the parser's buffers.
+#[derive(Debug)]
+enum InfosetError {
+    Xml(XmlError<'static>),
+    Limit(Limit),
+    UndefinedNamespacePrefix(String),
     UndefinedEntity {
         name: String,
-        span: Range<u64>,
+        /// Whether there is a DOCTYPE declaration, which may define the entity
+        doctype: bool,
     },
-    InvalidOrUnclosedEntity {
-        span: Range<u64>,
-    },
-    IllegalChar {
-        span: Range<u64>,
-        code_point: u32,
-        kind: &'static str,
-    },
-    IllegalCharRef {
-        span: Range<u64>,
-        code_point: u32,
-    },
-    /// An element or attribute name is not a valid XML Name.
-    InvalidName {
-        span: Range<u64>,
-        kind: &'static str,
-    },
-    DuplicateAttribute {
-        span: Range<u64>,
-    },
-    /// An end tag whose name differs from that of the open element, or that closes no element.
-    MismatchedEndTag {
-        span: Range<u64>,
-        /// The name of the open element's start tag, if any element is open.
-        start: Option<Range<u64>>,
-    },
-    /// The input ended inside an element. `span` is that of the innermost open element's
-    /// start-tag name.
-    UnclosedElement {
-        span: Range<u64>,
-    },
-    /// The document has no root element.
-    MissingRootElement,
-    /// Something other than a comment, processing instruction or whitespace before or after the
-    /// root element.
-    OutsideRootElement {
-        span: Range<u64>,
-        kind: &'static str,
-    },
-    /// The XML declaration names a version other than 1.x. `span` is that of the declaration.
-    UnsupportedXmlVersion {
-        version: String,
-        span: Range<u64>,
-    },
-    /// An XML declaration that is not at the very start of the document.
-    MisplacedXmlDeclaration {
-        span: Range<u64>,
-    },
-    /// A second DOCTYPE declaration. `span` runs from its `<!` to the end of its root element
-    /// name, and `first` likewise for the first DOCTYPE declaration.
-    DuplicateDoctype {
-        span: Range<u64>,
-        first: Range<u64>,
-    },
-    /// A DOCTYPE declaration within or after the root element. `span` runs from its `<!` to the
-    /// end of its root element name.
-    MisplacedDoctype {
-        span: Range<u64>,
-    },
-    /// More than [`MAX_ATTRIBUTES`] attributes (including namespace declarations) on one element.
-    TooManyAttributes {
-        span: Range<u64>,
-    },
-    AttributeValueTooLong {
-        span: Range<u64>,
-    },
-    /// An element nested more than [`MAX_ELEMENT_DEPTH`] deep. `span` is that of its name.
-    ElementTooDeep {
-        span: Range<u64>,
-    },
-    /// Bytes that should be UTF-8 (e.g. a namespace prefix) were not valid UTF-8.
-    InvalidUtf8 {
-        span: Range<u64>,
-        kind: &'static str,
-    },
-    /// The document is in an encoding other than UTF-8. `span` is that of the byte order mark or
-    /// first character from which a UTF-16 or UTF-32 encoding was detected, or of the `<?xml`
-    /// starting the XML declaration that names the encoding.
-    UnsupportedEncoding {
-        encoding: String,
-        span: Range<u64>,
-    },
+    UnsupportedXmlVersion(String),
+    UnsupportedEncoding(String),
+}
+
+impl Error {
+    fn new(span: Span, kind: InfosetError) -> Error {
+        Error {
+            span: to_span(span),
+            kind,
+        }
+    }
+
+    fn xml(span: Span, e: XmlError<'static>) -> Error {
+        Error::new(span, InfosetError::Xml(e))
+    }
+
+    fn limit(span: Span, limit: Limit) -> Error {
+        Error::new(span, InfosetError::Limit(limit))
+    }
+
+    pub(crate) fn kind(&self) -> ErrorKind<'_> {
+        match &self.kind {
+            InfosetError::Xml(e) => ErrorKind::Xml(*e),
+            InfosetError::Limit(limit) => ErrorKind::Limit(*limit),
+            InfosetError::UndefinedNamespacePrefix(prefix) => {
+                ErrorKind::Xml(XmlError::UndefinedNamespacePrefix { prefix })
+            }
+            InfosetError::UndefinedEntity {
+                name,
+                doctype: false,
+            } => ErrorKind::Xml(XmlError::UndefinedEntity { name }),
+            InfosetError::UndefinedEntity {
+                name,
+                doctype: true,
+            } => ErrorKind::Unsupported(Unsupported::Entity { name }),
+            InfosetError::UnsupportedXmlVersion(version) => {
+                ErrorKind::Unsupported(Unsupported::XmlVersion { version })
+            }
+            InfosetError::UnsupportedEncoding(encoding) => {
+                ErrorKind::Unsupported(Unsupported::Encoding { encoding })
+            }
+        }
+    }
+}
+
+impl<E> From<Error> for Failure<E> {
+    fn from(e: Error) -> Self {
+        Failure::Infoset(e)
+    }
+}
+
+pub(crate) fn to_span(span: Span) -> source::Span {
+    source::Span::new(span.start, span.end)
 }
 
 /// Why parsing stopped.
@@ -275,6 +252,11 @@ impl PushParser {
         self.encoding_checked = false;
     }
 
+    /// The offset in the document of the first byte not yet consumed.
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset
+    }
+
     /// Parses as much of `buf` as possible, returning the number of bytes consumed.
     pub(crate) fn feed<H: Handler>(
         &mut self,
@@ -308,6 +290,9 @@ impl PushParser {
             self.encoding_checked = true;
             self.state.doc_start = skipped as u64;
         }
+        if is_final {
+            self.state.input_end = self.offset + buf.len() as u64;
+        }
         let mut driver = Driver::new(&mut self.state, handler);
         let consumed = self
             .reader
@@ -340,21 +325,21 @@ fn check_initial_encoding<E>(buf: &[u8]) -> Result<usize, Failure<E>> {
             return Ok(bom_length);
         }
     };
-    Err(Failure::Infoset(Error::UnsupportedEncoding {
-        encoding: encoding.to_string(),
-        span: 0..unit_len,
-    }))
+    Err(Error::new(
+        Span::new(0, unit_len),
+        InfosetError::UnsupportedEncoding(encoding.to_string()),
+    )
+    .into())
 }
 
 fn check_declared_encoding<E>(buf: &[u8], offset: u64) -> Result<(), Failure<E>> {
     match xml_syntax_reader::probe_encoding(buf).encoding {
         Encoding::Declared(name) if !is_supported_encoding(name.as_bytes()) => {
-            Err(Failure::Infoset(Error::UnsupportedEncoding {
-                encoding: String::from_utf8_lossy(name.as_bytes()).into_owned(),
-                // `probe_encoding` does not say where the declaration ends, only that it
-                // starts with `<?xml`
-                span: offset..offset + b"<?xml".len() as u64,
-            }))
+            // `probe_encoding` does not say where the declaration ends, only that it starts with
+            // `<?xml`
+            let span = Span::new(offset, offset + b"<?xml".len() as u64);
+            let name = String::from_utf8_lossy(name.as_bytes()).into_owned();
+            Err(Error::new(span, InfosetError::UnsupportedEncoding(name)).into())
         }
         _ => Ok(()),
     }
@@ -372,18 +357,28 @@ fn map_parse_error<E>(e: ParseError<Failure<E>>) -> Failure<E> {
     }
 }
 
-/// Map xml-syntax-reader parse errors to infoset errors.
-/// `ExpectedName` is promoted to `InvalidName` since it means the tokenizer
-/// encountered an invalid name-start character.
 fn map_xml_error(e: xml_syntax_reader::Error) -> Error {
-    if matches!(e.kind, ErrorKind::ExpectedName(_)) {
-        let offset = e.offset;
-        Error::InvalidName {
-            span: offset..offset,
-            kind: "element or attribute",
+    use xml_syntax_reader::ErrorKind::*;
+    let len = match e.kind {
+        // Only ASCII, so that the span can't end inside a multi-byte character
+        ExpectedEquals(b) | ExpectedQuote(b) | ExpectedClose(b) | ExpectedKeyword(b)
+            if b.is_ascii() =>
+        {
+            1
         }
-    } else {
-        Error::Xml(e)
+        DoubleDashInComment => 2,
+        CdataEndInContent => 3,
+        _ => 0,
+    };
+    let span = Span::new(e.offset, e.offset + len);
+    // The tokenizer found a character that can't start a name
+    if let ExpectedName(_) = e.kind {
+        let construct = Construct::ElementOrAttribute;
+        return Error::xml(span, XmlError::InvalidName { construct });
+    }
+    match SyntaxError::new(e.kind) {
+        Ok(e) => Error::xml(span, XmlError::Syntax(e)),
+        Err(limit) => Error::limit(span, limit),
     }
 }
 
@@ -589,9 +584,7 @@ impl ElementStack {
     fn push(&mut self, name: QName<'_>) -> Result<(), Error> {
         if self.scopes.len() >= MAX_ELEMENT_DEPTH {
             let span = name.span();
-            return Err(Error::ElementTooDeep {
-                span: span.start..span.end,
-            });
+            return Err(Error::limit(span, Limit::ElementTooDeep));
         }
         let prefix = name.prefix().map(|p| push_name(&mut self.names, p));
         let local = push_name(&mut self.names, name.local_name());
@@ -616,10 +609,12 @@ impl ElementStack {
             return Ok(());
         }
         let span = name.span();
-        Err(Error::MismatchedEndTag {
-            span: span.start..span.end,
-            start: open.map(|s| s.name_span.start..s.name_span.end),
-        })
+        Err(Error::xml(
+            span,
+            XmlError::MismatchedEndTag {
+                start: open.map(|s| to_span(s.name_span)),
+            },
+        ))
     }
 
     fn pop(&mut self) {
@@ -648,9 +643,13 @@ impl ElementStack {
             String::new()
         } else {
             std::str::from_utf8(prefix_bytes)
-                .map_err(|_| Error::InvalidUtf8 {
-                    span: prefix_span.start..prefix_span.end,
-                    kind: "namespace prefix",
+                .map_err(|_| {
+                    Error::xml(
+                        prefix_span,
+                        XmlError::InvalidUtf8 {
+                            within: Construct::NamespacePrefix,
+                        },
+                    )
                 })?
                 .to_owned()
         };
@@ -680,14 +679,16 @@ impl ElementStack {
 #[cold]
 fn undefined_or_invalid_prefix(p: &[u8], name_span: Span) -> Error {
     match std::str::from_utf8(p) {
-        Ok(s) => Error::UndefinedNamespacePrefix {
-            prefix: s.to_owned(),
-            span: name_span.start..name_span.end,
-        },
-        Err(_) => Error::InvalidUtf8 {
-            span: name_span.start..name_span.end,
-            kind: "namespace prefix",
-        },
+        Ok(s) => Error::new(
+            name_span,
+            InfosetError::UndefinedNamespacePrefix(s.to_owned()),
+        ),
+        Err(_) => Error::xml(
+            name_span,
+            XmlError::InvalidUtf8 {
+                within: Construct::NamespacePrefix,
+            },
+        ),
     }
 }
 
@@ -715,11 +716,7 @@ fn is_xml_char(c: u32) -> bool {
 // Checks that bytes found at span are UTF-8, and only legal XML characters.
 // Combining the UTF-8 and xml-char checks into one loop is faster than std::str::from_utf8() +
 // a separate xml-char check.
-fn check_utf8_chars<'a, E>(
-    bytes: &'a [u8],
-    span: Span,
-    kind: &'static str,
-) -> Result<&'a str, Failure<E>> {
+fn check_utf8_chars<E>(bytes: &[u8], span: Span, within: Construct) -> Result<&str, Failure<E>> {
     const OK: u8 = 0;
     const ILLEGAL: u8 = 1;
     const MULTI: u8 = 2;
@@ -738,19 +735,13 @@ fn check_utf8_chars<'a, E>(
         }
         t
     };
-    let invalid_utf8 = || {
-        Failure::Infoset(Error::InvalidUtf8 {
-            span: span.start..span.end,
-            kind,
-        })
-    };
+    let invalid_utf8 = || Failure::Infoset(Error::xml(span, XmlError::InvalidUtf8 { within }));
     let illegal = |i: usize, code_point: u32, len: u64| {
         let start = span.start + i as u64;
-        Failure::Infoset(Error::IllegalChar {
-            span: start..start + len,
-            code_point,
-            kind,
-        })
+        Failure::Infoset(Error::xml(
+            Span::new(start, start + len),
+            XmlError::IllegalChar { code_point, within },
+        ))
     };
     let cont = |i: usize| bytes.get(i).is_some_and(|&b| b & 0xC0 == 0x80);
     let n = bytes.len();
@@ -809,6 +800,8 @@ struct State {
     doc_start: u64,
     /// The span of the DOCTYPE declaration, if one has been seen.
     doctype: Option<Span>,
+    /// Where the document ends, once its last buffer is being parsed.
+    input_end: u64,
 }
 
 impl State {
@@ -826,6 +819,7 @@ impl State {
             root_closed: false,
             doc_start: 0,
             doctype: None,
+            input_end: 0,
         }
     }
 
@@ -838,6 +832,7 @@ impl State {
         self.root_closed = false;
         self.doc_start = 0;
         self.doctype = None;
+        self.input_end = 0;
     }
 
     fn push_attribute_value<E>(&mut self, data: &[u8], span: Span) -> Result<(), Failure<E>> {
@@ -849,9 +844,7 @@ impl State {
 }
 
 fn attribute_value_too_long<E>(name_span: Span) -> Failure<E> {
-    Failure::Infoset(Error::AttributeValueTooLong {
-        span: name_span.start..name_span.end,
-    })
+    Error::limit(name_span, Limit::AttributeValueTooLong).into()
 }
 
 fn predefined_entity(name: &[u8]) -> Option<&'static str> {
@@ -900,9 +893,9 @@ impl<'s, 'h, H: Handler> Driver<'s, 'h, H> {
         &mut self,
         bytes: &[u8],
         span: Span,
-        kind: &'static str,
+        within: Construct,
     ) -> Result<(), Failure<H::Error>> {
-        let s = check_utf8_chars(bytes, span, kind)?;
+        let s = check_utf8_chars(bytes, span, within)?;
         self.text(s, span)
     }
 
@@ -931,9 +924,7 @@ impl<'s, 'h, H: Handler> Driver<'s, 'h, H> {
                 state.arena.get_name(a.local) == local
                     && state.stack.namespace_uri(a.namespace) == ns
             }) {
-                return Err(Failure::Infoset(Error::DuplicateAttribute {
-                    span: attr.name_span.start..attr.name_span.end,
-                }));
+                return Err(Error::xml(attr.name_span, XmlError::DuplicateAttribute).into());
             }
         }
 
@@ -987,35 +978,31 @@ impl<'s, 'h, H: Handler> Driver<'s, 'h, H> {
 
 /// Anything but comments, processing instructions and whitespace is an error outside the root
 /// element.
-fn outside_root<E>(kind: &'static str, span: Span) -> Failure<E> {
-    Failure::Infoset(Error::OutsideRootElement {
-        span: span.start..span.end,
-        kind,
-    })
+fn outside_root<E>(construct: Construct, span: Span) -> Failure<E> {
+    Error::xml(span, XmlError::OutsideRootElement { construct }).into()
 }
 
 /// The text of the predefined entity `name`, referenced at `span`. Entities declared in a DTD
 /// are not supported.
-fn entity_text<E>(name: &[u8], span: Span) -> Result<&'static str, Failure<E>> {
+fn entity_text<E>(
+    name: &[u8],
+    span: Span,
+    doctype: Option<Span>,
+) -> Result<&'static str, Failure<E>> {
     predefined_entity(name).ok_or_else(|| {
-        Failure::Infoset(Error::UndefinedEntity {
+        let kind = InfosetError::UndefinedEntity {
             name: String::from_utf8_lossy(name).into_owned(),
-            span: span.start..span.end,
-        })
+            doctype: doctype.is_some(),
+        };
+        Error::new(span, kind).into()
     })
 }
 
 fn char_ref<E>(value: &[u8], span: Span) -> Result<char, Failure<E>> {
-    let code_point = decode_char_ref(value).map_err(|()| {
-        Failure::Infoset(Error::InvalidOrUnclosedEntity {
-            span: span.start..span.end,
-        })
-    })?;
+    let code_point = decode_char_ref(value)
+        .map_err(|()| Failure::Infoset(Error::xml(span, XmlError::InvalidCharRef)))?;
     if !is_xml_char(code_point) {
-        return Err(Failure::Infoset(Error::IllegalCharRef {
-            span: span.start..span.end,
-            code_point,
-        }));
+        return Err(Error::xml(span, XmlError::IllegalCharRef { code_point }).into());
     }
     Ok(char::from_u32(code_point).expect("every XML Char is a Unicode scalar value"))
 }
@@ -1033,15 +1020,11 @@ impl<H: Handler> Visitor for Driver<'_, '_, H> {
         // The tokenizer only rejects a declaration that follows markup, not one that follows
         // whitespace
         if span.start != self.state.doc_start {
-            return Err(Failure::Infoset(Error::MisplacedXmlDeclaration {
-                span: span.start..span.end,
-            }));
+            return Err(Error::xml(span, XmlError::MisplacedXmlDeclaration).into());
         }
         if !is_supported_xml_version(version) {
-            return Err(Failure::Infoset(Error::UnsupportedXmlVersion {
-                version: String::from_utf8_lossy(version).into_owned(),
-                span: span.start..span.end,
-            }));
+            let version = String::from_utf8_lossy(version).into_owned();
+            return Err(Error::new(span, InfosetError::UnsupportedXmlVersion(version)).into());
         }
         Ok(())
     }
@@ -1055,15 +1038,11 @@ impl<H: Handler> Visitor for Driver<'_, '_, H> {
         // From the `<!` preceding the keyword, to the end of the name
         let span = Span::new(keyword_span.start - b"<!".len() as u64, name_span.end);
         if !self.outside_root() || self.state.root_closed {
-            return Err(Failure::Infoset(Error::MisplacedDoctype {
-                span: span.start..span.end,
-            }));
+            return Err(Error::xml(span, XmlError::MisplacedDoctype).into());
         }
         if let Some(first) = self.state.doctype {
-            return Err(Failure::Infoset(Error::DuplicateDoctype {
-                span: span.start..span.end,
-                first: first.start..first.end,
-            }));
+            let first = to_span(first);
+            return Err(Error::xml(span, XmlError::DuplicateDoctype { first }).into());
         }
         self.state.doctype = Some(span);
         Ok(())
@@ -1071,7 +1050,7 @@ impl<H: Handler> Visitor for Driver<'_, '_, H> {
 
     fn start_tag_open(&mut self, name: QName<'_>) -> Result<(), Self::Error> {
         if self.state.root_closed && self.outside_root() {
-            return Err(outside_root("element", name.span()));
+            return Err(outside_root(Construct::Element, name.span()));
         }
         self.end_text()?;
         self.state.stack.push(name).map_err(Failure::Infoset)
@@ -1089,12 +1068,12 @@ impl<H: Handler> Visitor for Driver<'_, '_, H> {
     fn attribute_value(&mut self, value: &[u8], span: Span) -> Result<(), Self::Error> {
         // Validate UTF-8 at the boundary so the arena's invariant holds:
         // every byte in an attribute-value range is valid UTF-8.
-        check_utf8_chars::<H::Error>(value, span, "attribute value")?;
+        check_utf8_chars::<H::Error>(value, span, Construct::AttributeValue)?;
         self.state.push_attribute_value(value, span)
     }
 
     fn attribute_entity_ref(&mut self, name: &[u8], span: Span) -> Result<(), Self::Error> {
-        let text = entity_text(name, span)?;
+        let text = entity_text(name, span, self.state.doctype)?;
         self.state.push_attribute_value(text.as_bytes(), span)
     }
 
@@ -1121,9 +1100,7 @@ impl<H: Handler> Visitor for Driver<'_, '_, H> {
 
         // Enforce attribute count limit
         if state.attrs.len() + state.stack.current_ns_count() >= MAX_ATTRIBUTES {
-            return Err(infoset(Error::TooManyAttributes {
-                span: name_span.start..name_span.end,
-            }));
+            return Err(infoset(Error::limit(name_span, Limit::TooManyAttributes)));
         }
 
         // Duplicate attributes are checked once the start tag is complete and their prefixes can
@@ -1138,9 +1115,7 @@ impl<H: Handler> Visitor for Driver<'_, '_, H> {
                     decl.prefix.is_empty()
                 };
                 if matches {
-                    return Err(infoset(Error::DuplicateAttribute {
-                        span: name_span.start..name_span.end,
-                    }));
+                    return Err(infoset(Error::xml(name_span, XmlError::DuplicateAttribute)));
                 }
             }
         }
@@ -1192,23 +1167,23 @@ impl<H: Handler> Visitor for Driver<'_, '_, H> {
             return if is_all_xml_whitespace(text) {
                 Ok(())
             } else {
-                Err(outside_root("text", span))
+                Err(outside_root(Construct::Text, span))
             };
         }
-        self.text_bytes(text, span, "text")
+        self.text_bytes(text, span, Construct::Text)
     }
 
     fn entity_ref(&mut self, name: &[u8], span: Span) -> Result<(), Self::Error> {
         if self.outside_root() {
-            return Err(outside_root("reference", span));
+            return Err(outside_root(Construct::Reference, span));
         }
-        let text = entity_text(name, span)?;
+        let text = entity_text(name, span, self.state.doctype)?;
         self.text(text, span)
     }
 
     fn char_ref(&mut self, value: &[u8], span: Span) -> Result<(), Self::Error> {
         if self.outside_root() {
-            return Err(outside_root("reference", span));
+            return Err(outside_root(Construct::Reference, span));
         }
         let c = char_ref(value, span)?;
         let mut buf = [0u8; 4];
@@ -1218,34 +1193,32 @@ impl<H: Handler> Visitor for Driver<'_, '_, H> {
 
     fn cdata_start(&mut self, span: Span) -> Result<(), Self::Error> {
         if self.outside_root() {
-            return Err(outside_root("CDATA section", span));
+            return Err(outside_root(Construct::CdataSection, span));
         }
         Ok(())
     }
 
     fn cdata_content(&mut self, text: &[u8], span: Span) -> Result<(), Self::Error> {
-        self.text_bytes(text, span, "CDATA content")
+        self.text_bytes(text, span, Construct::CdataSection)
     }
 
     fn comment_content(&mut self, text: &[u8], span: Span) -> Result<(), Self::Error> {
-        check_utf8_chars::<H::Error>(text, span, "comment")?;
+        check_utf8_chars::<H::Error>(text, span, Construct::Comment)?;
         Ok(())
     }
 
     fn pi_content(&mut self, data: &[u8], span: Span) -> Result<(), Self::Error> {
-        check_utf8_chars::<H::Error>(data, span, "processing instruction")?;
+        check_utf8_chars::<H::Error>(data, span, Construct::ProcessingInstruction)?;
         Ok(())
     }
 
     fn end_document(&mut self) -> Result<(), Self::Error> {
         if let Some(scope) = self.state.stack.scopes.last() {
-            let span = scope.name_span;
-            return Err(Failure::Infoset(Error::UnclosedElement {
-                span: span.start..span.end,
-            }));
+            return Err(Error::xml(scope.name_span, XmlError::UnclosedElement).into());
         }
         if !self.state.root_closed {
-            return Err(Failure::Infoset(Error::MissingRootElement));
+            let end = Span::new(self.state.input_end, self.state.input_end);
+            return Err(Error::xml(end, XmlError::MissingRootElement).into());
         }
         Ok(())
     }
@@ -1262,7 +1235,7 @@ mod tests {
         // Every sequence of up to two bytes, and every one that a third byte could make a
         // character of; then four-byte ones, with each kind of third byte
         let check = |buf: &[u8]| {
-            let ours = check_utf8_chars::<()>(buf, Span::new(0, buf.len() as u64), "t");
+            let ours = check_utf8_chars::<()>(buf, Span::new(0, buf.len() as u64), Construct::Text);
             let std = std::str::from_utf8(buf);
             let expected = match std {
                 Err(_) => "utf8",
@@ -1271,8 +1244,11 @@ mod tests {
             };
             let got = match ours {
                 Ok(_) => "ok",
-                Err(Failure::Infoset(Error::InvalidUtf8 { .. })) => "utf8",
-                Err(Failure::Infoset(Error::IllegalChar { .. })) => "char",
+                Err(Failure::Infoset(e)) => match e.kind() {
+                    ErrorKind::Xml(XmlError::InvalidUtf8 { .. }) => "utf8",
+                    ErrorKind::Xml(XmlError::IllegalChar { .. }) => "char",
+                    _ => "other",
+                },
                 Err(_) => "other",
             };
             // An illegal character before invalid UTF-8 may be reported first

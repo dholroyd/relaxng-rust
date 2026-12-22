@@ -1,145 +1,156 @@
 use crate::reason;
-use codemap::CodeMap;
-use codemap_diagnostic::{ColorConfig, Emitter, SpanStyle};
+use crate::source_text::SourceText;
+use annotate_snippets::{AnnotationKind, Group, Level, Snippet};
 use relaxng::model::datatype::{Errors, relax, xsd};
 use relaxng::model::{AnnotationNameError, RelaxError};
 use relaxng::source::{SourceFile, SourceSpan, Sources, Span};
 use relaxng::validator::{Error, ErrorKind, Expected, Limit, Unsupported, Violation, XmlError};
 
-pub use codemap_diagnostic::Level;
-
-pub struct Diagnostic {
-    level: Level,
+/// `S` is how it gives locations: [`SourceSpan`] in a schema, or [`Span`] in a document.
+pub struct Diagnostic<S> {
+    level: Level<'static>,
     message: String,
-    labels: Vec<Label>,
+    labels: Vec<Label<S>>,
+    help: Option<String>,
 }
 
-struct Label {
-    span: SourceSpan,
+struct Label<S> {
+    span: S,
     text: Option<String>,
-    style: SpanStyle,
+    kind: AnnotationKind,
 }
 
-impl Diagnostic {
-    pub fn new(level: Level, message: impl Into<String>) -> Diagnostic {
+impl<S: Copy> Diagnostic<S> {
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::new(Level::ERROR, message.into())
+    }
+
+    pub fn warning(message: impl Into<String>) -> Self {
+        Self::new(Level::WARNING, message.into())
+    }
+
+    fn new(level: Level<'static>, message: String) -> Self {
         Diagnostic {
             level,
-            message: message.into(),
+            message,
             labels: vec![],
+            help: None,
         }
     }
 
-    pub fn at(self, span: SourceSpan) -> Diagnostic {
-        self.label(span, None, SpanStyle::Primary)
+    pub fn at(self, span: S) -> Self {
+        self.label(span, None, AnnotationKind::Primary)
     }
 
-    pub fn primary(self, span: SourceSpan, text: impl Into<String>) -> Diagnostic {
-        self.label(span, Some(text.into()), SpanStyle::Primary)
+    pub fn primary(self, span: S, text: impl Into<String>) -> Self {
+        self.label(span, Some(text.into()), AnnotationKind::Primary)
     }
 
-    pub fn secondary(self, span: SourceSpan, text: impl Into<String>) -> Diagnostic {
-        self.label(span, Some(text.into()), SpanStyle::Secondary)
+    pub fn secondary(self, span: S, text: impl Into<String>) -> Self {
+        self.label(span, Some(text.into()), AnnotationKind::Context)
     }
 
-    fn label(mut self, span: SourceSpan, text: Option<String>, style: SpanStyle) -> Diagnostic {
-        self.labels.push(Label { span, text, style });
+    fn label(mut self, span: S, text: Option<String>, kind: AnnotationKind) -> Self {
+        self.labels.push(Label { span, text, kind });
         self
     }
+
+    /// Formats this for a terminal, with `locate` giving the text that each location is in.
+    fn render<'a>(&'a self, locate: impl Fn(S) -> (&'a SourceText<'a>, Span)) -> String {
+        let mut files: Vec<&SourceText<'_>> = vec![];
+        for label in &self.labels {
+            let (file, _) = locate(label.span);
+            if !files.iter().any(|f| std::ptr::eq(*f, file)) {
+                files.push(file);
+            }
+        }
+        let mut snippets = vec![];
+        let mut corrections = vec![];
+        for file in files {
+            let (spans, labels): (Vec<Span>, Vec<&Label<S>>) = self
+                .labels
+                .iter()
+                .filter_map(|label| {
+                    let (f, span) = locate(label.span);
+                    std::ptr::eq(f, file).then_some((span, label))
+                })
+                .unzip();
+            let window = file.window(spans.into_iter());
+            if window.cut_chars > 0 {
+                // The renderer gives the column within the window, of the first primary label
+                let (_, start) = std::iter::zip(&labels, &window.ranges)
+                    .map(|(l, range)| (!matches!(l.kind, AnnotationKind::Primary), range.start))
+                    .min()
+                    .expect("a file is only shown for its labels");
+                let column = window.text[..start].chars().count() + 1;
+                let position = |column| format!("{}:{}:{column}\n", file.name(), window.first_line);
+                corrections.push((position(column), position(window.cut_chars + column)));
+            }
+            let annotations = window
+                .ranges
+                .into_iter()
+                .zip(labels)
+                .map(|(range, label)| label.kind.span(range).label(label.text.as_deref()));
+            snippets.push(
+                Snippet::source(window.text)
+                    .path(file.name())
+                    .line_start(window.first_line)
+                    .annotations(annotations),
+            );
+        }
+        let group: Group<'_> = self
+            .level
+            .clone()
+            .primary_title(self.message.as_str())
+            .elements(snippets)
+            .elements(self.help.as_deref().map(|help| Level::HELP.message(help)));
+        let mut rendered = annotate_snippets::Renderer::styled().render(&[group]);
+        for (from, to) in corrections {
+            rendered = rendered.replacen(&from, &to, 1);
+        }
+        rendered
+    }
+}
+
+/// Prints to stderr, without the styling if it isn't wanted there.
+fn print(rendered: &str) {
+    anstream::eprintln!("{rendered}\n");
 }
 
 /// Prints diagnostics about a schema.
-pub struct Renderer<'a> {
+pub struct SchemaReporter<'a> {
     sources: &'a Sources,
-    code_map: CodeMap,
-    /// The location of each of the schema's files in `code_map`
-    files: Vec<(&'a SourceFile, codemap::Span)>,
+    files: Vec<(&'a SourceFile, SourceText<'a>)>,
 }
 
-impl<'a> Renderer<'a> {
-    pub fn new(sources: &'a Sources) -> Renderer<'a> {
-        let mut code_map = CodeMap::new();
+impl<'a> SchemaReporter<'a> {
+    pub fn new(sources: &'a Sources) -> SchemaReporter<'a> {
         let files = sources
             .files()
-            .map(|f| {
-                let added = code_map.add_file(f.name().to_string(), f.text().to_string());
-                (f, added.span)
-            })
+            .map(|f| (f, SourceText::new(f.name(), f.text())))
             .collect();
-        Renderer {
-            sources,
-            code_map,
-            files,
-        }
+        SchemaReporter { sources, files }
     }
 
-    fn convert(&self, span: SourceSpan) -> codemap::Span {
-        let (file, span) = self.sources.locate(span);
-        let (_, added) = self
-            .files
-            .iter()
-            .find(|(f, _)| std::ptr::eq(*f, file))
-            .expect("span from another schema");
-        added.subspan(span.start, span.end)
-    }
-
-    pub fn emit(&self, diagnostic: Diagnostic) {
-        let spans = diagnostic
-            .labels
-            .into_iter()
-            .map(|l| codemap_diagnostic::SpanLabel {
-                span: self.convert(l.span),
-                label: l.text,
-                style: l.style,
-            })
-            .collect();
-        emit(
-            &self.code_map,
-            &[codemap_diagnostic::Diagnostic {
-                level: diagnostic.level,
-                message: diagnostic.message,
-                code: None,
-                spans,
-            }],
-        );
+    pub fn emit(&self, diagnostic: &Diagnostic<SourceSpan>) {
+        print(&diagnostic.render(|span| {
+            let (file, span) = self.sources.locate(span);
+            let (_, text) = self
+                .files
+                .iter()
+                .find(|(f, _)| std::ptr::eq(*f, file))
+                .expect("span from another schema");
+            (text, span)
+        }));
     }
 }
 
-/// Prints an error found in the document `source`, called `name`.
-pub fn emit_document_error(name: String, source: &[u8], err: &Error<'_>) {
-    let mut code_map = CodeMap::new();
-    let file = code_map.add_file(name, offset_preserving_lossy(source));
-    emit(&code_map, &document_error(&file, err));
+/// Prints an error found in `document`.
+pub fn emit_document_error(document: &SourceText<'_>, err: &Error<'_>) {
+    print(&document_error(err).render(|span| (document, span)));
 }
 
-fn emit(code_map: &CodeMap, diagnostics: &[codemap_diagnostic::Diagnostic]) {
-    Emitter::stderr(ColorConfig::Auto, Some(code_map)).emit(diagnostics);
-}
-
-/// Converts `source` to a string for display, replacing each byte that is not part of valid UTF-8
-/// with `?`. Unlike [`String::from_utf8_lossy`], whose replacement character is longer than the
-/// byte it replaces, this keeps every byte offset the same, so that error spans still fall on
-/// the text they were found in.
-fn offset_preserving_lossy(source: &[u8]) -> String {
-    let mut text = String::with_capacity(source.len());
-    for chunk in source.utf8_chunks() {
-        text.push_str(chunk.valid());
-        text.extend(std::iter::repeat_n('?', chunk.invalid().len()));
-    }
-    text
-}
-
-/// The error itself, followed by any help.
-fn document_error(file: &codemap::File, err: &Error<'_>) -> Vec<codemap_diagnostic::Diagnostic> {
-    let label = |span: Span, text: Option<&str>, style| {
-        // The file may have changed since it was validated
-        let len = file.source().len() as u64;
-        let end = span.end.min(len);
-        codemap_diagnostic::SpanLabel {
-            span: file.span.subspan(span.start.min(end), end),
-            label: text.map(str::to_string),
-            style,
-        }
-    };
+fn document_error(err: &Error<'_>) -> Diagnostic<Span> {
     let mut text = None;
     let mut secondary = None;
     let mut help = None;
@@ -193,21 +204,12 @@ fn document_error(file: &codemap::File, err: &Error<'_>) -> Vec<codemap_diagnost
         }
         _ => {}
     }
-    let mut spans = vec![label(err.span(), text.as_deref(), SpanStyle::Primary)];
-    spans.extend(secondary.map(|(span, text)| label(span, Some(text), SpanStyle::Secondary)));
-    let mut diagnostics = vec![codemap_diagnostic::Diagnostic {
-        level: Level::Error,
-        message: err.to_string(),
-        code: None,
-        spans,
-    }];
-    diagnostics.extend(help.map(|message| codemap_diagnostic::Diagnostic {
-        level: Level::Help,
-        message,
-        code: None,
-        spans: vec![],
-    }));
-    diagnostics
+    let mut d = Diagnostic::error(err.to_string()).label(err.span(), text, AnnotationKind::Primary);
+    if let Some((span, text)) = secondary {
+        d = d.secondary(span, text);
+    }
+    d.help = help;
+    d
 }
 
 const ENTITY_HELP: &str = "Only the predefined entities (&lt; &gt; &amp; &apos; &quot;) are \
@@ -235,17 +237,17 @@ fn describe_expected(expected: &[Expected<'_>]) -> Option<String> {
     })
 }
 
-pub fn schema_error(err: &RelaxError) -> Diagnostic {
-    let d = Diagnostic::new(Level::Error, err.to_string());
+pub fn schema_error(err: &RelaxError) -> Diagnostic<SourceSpan> {
+    let d = Diagnostic::error(err.to_string());
     match err {
         RelaxError::IncludeError(span, err) => {
             let d = schema_error(err);
-            let style = if d.labels.is_empty() {
-                SpanStyle::Primary
+            let kind = if d.labels.is_empty() {
+                AnnotationKind::Primary
             } else {
-                SpanStyle::Secondary
+                AnnotationKind::Context
             };
-            d.label(*span, Some("as included here".to_string()), style)
+            d.label(*span, Some("as included here".to_string()), kind)
         }
         RelaxError::Io(..) | RelaxError::SchemaTooLarge(..) => d,
         RelaxError::Parse(span, _)
@@ -349,7 +351,7 @@ fn declaration_label(reason: &AnnotationNameError) -> &'static str {
     }
 }
 
-fn datatype_error(d: Diagnostic, err: &Errors) -> Diagnostic {
+fn datatype_error(d: Diagnostic<SourceSpan>, err: &Errors) -> Diagnostic<SourceSpan> {
     match err {
         Errors::UnsupportedDatatypeLibrary { span, .. }
         | Errors::Xsd(
@@ -370,11 +372,66 @@ fn datatype_error(d: Diagnostic, err: &Errors) -> Diagnostic {
             | xsd::FacetError::InvalidFloat(span, _)
             | xsd::FacetError::InvalidPattern(span, _)
             | xsd::FacetError::InvalidFacet(span, _)
-            | xsd::FacetError::InvalidValue(span, _) => Diagnostic::new(
-                Level::Error,
-                format!("Problematic facet for {type_name} type"),
-            )
-            .primary(*span, facet.to_string()),
+            | xsd::FacetError::InvalidValue(span, _) => {
+                Diagnostic::error(format!("Problematic facet for {type_name} type"))
+                    .primary(*span, facet.to_string())
+            }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rendered(source: &[u8], d: &Diagnostic<Span>) -> String {
+        let document = SourceText::from_bytes("doc.xml", source);
+        let styled = d.render(|span| (&document, span));
+        anstream::adapter::strip_str(&styled).to_string()
+    }
+
+    #[test]
+    fn labels_are_shown_at_their_own_lines() {
+        let d = Diagnostic::error("oops")
+            .primary(Span::new(17, 20), "here")
+            .secondary(Span::new(4, 5), "there");
+        assert_eq!(
+            rendered(b"one\ntwo\nthree\nfo\xffur\n", &d),
+            "\
+error: oops
+ --> doc.xml:4:4
+  |
+2 | two
+  | - there
+3 | three
+4 | fo?ur
+  |    ^^ here"
+        );
+    }
+
+    #[test]
+    fn long_lines_are_cut() {
+        let source = format!("<a>{}<b/>{}</a>", "x".repeat(5000), "y".repeat(5000));
+        let d = Diagnostic::error("oops").primary(Span::new(5003, 5007), "here");
+        assert_eq!(
+            rendered(source.as_bytes(), &d),
+            format!(
+                "\
+error: oops
+ --> doc.xml:1:5004
+  |
+1 | ...{}<b/>{}...
+  |    {} ^^^^ here",
+                "x".repeat(60),
+                "y".repeat(66),
+                " ".repeat(59),
+            )
+        );
+        let d = Diagnostic::error("oops")
+            .secondary(Span::new(4990, 4991), "")
+            .at(Span::new(5005, 5006))
+            .at(Span::new(5003, 5004));
+        let got = rendered(source.as_bytes(), &d);
+        assert!(got.contains("doc.xml:1:5004\n"), "{got}");
     }
 }

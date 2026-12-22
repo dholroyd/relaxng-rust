@@ -5,7 +5,7 @@ use diagnostic::{Diagnostic, Level, Renderer};
 use relaxng::model::{Compiler, Syntax};
 use relaxng::source::{SourceSpan, Sources};
 use relaxng::validator::{
-    CoverageReport, Error, ReadError, Rejection, Schema, Sink, Validator, validate_reader,
+    CoverageReport, Error, ReadError, Rejection, Schema, Validator, validate_reader,
 };
 
 use std::fs::File;
@@ -122,12 +122,12 @@ fn error_sink(xml: &Path) -> impl FnMut(Error<'_>) + '_ {
     }
 }
 
-fn run_validation<S: Sink>(v: &mut Validator<S>, xml: &Path) {
+fn run_validation(v: &mut Validator<'_>, xml: &Path) {
     let f = File::open(xml).unwrap_or_else(|e| {
         eprintln!("Error opening {xml:?}: {e}");
         exit(1);
     });
-    match validate_reader(v, BufReader::new(f)) {
+    match validate_reader(v, BufReader::new(f), error_sink(xml)) {
         Ok(()) => {}
         // The errors have already been reported by the sink
         Err(ReadError::Rejected(Rejection::Undetermined)) => exit(3),
@@ -149,8 +149,8 @@ fn compile_for_validation(model: &relaxng::model::Model) -> Schema {
 fn validate(syntax: Syntax, schema: PathBuf, xmls: Vec<PathBuf>) {
     let result = compile_schema(syntax, &schema);
     let compiled = compile_for_validation(&result.model);
+    let mut v = Validator::new(&compiled);
     for xml in &xmls {
-        let mut v = Validator::new(&compiled, error_sink(xml));
         eprintln!("Validating {xml:?}");
         run_validation(&mut v, xml);
     }
@@ -168,7 +168,7 @@ fn coverage(syntax: Syntax, schema: PathBuf, xmls: Vec<PathBuf>, format: &str) {
     let compiled = compile_for_validation(&result.model);
     let mut merged_report: Option<CoverageReport> = None;
     for xml in &xmls {
-        let mut v = Validator::new_with_coverage(&compiled, error_sink(xml));
+        let mut v = Validator::new_with_coverage(&compiled);
         eprintln!("Validating {xml:?}");
         run_validation(&mut v, xml);
         if let Some(report) = v.coverage_report() {

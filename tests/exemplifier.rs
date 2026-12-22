@@ -13,11 +13,10 @@ fn compile(rnc: &str) -> Model {
 fn assert_valid(model: &Model, doc: &str) {
     let mut errors = vec![];
     let schema = Schema::new(model).expect("compile validator");
-    let mut v = Validator::new(&schema, |err: relaxng::validator::Error<'_>| {
+    let mut v = Validator::new(&schema);
+    let result = validate_slice(&mut v, doc.as_bytes(), |err| {
         errors.push(err.to_string());
     });
-    let result = validate_slice(&mut v, doc.as_bytes());
-    drop(v);
     if result.is_err() {
         panic!("validation error: {errors:?}\ndoc:\n{doc}");
     }

@@ -123,7 +123,7 @@ impl Generator {
 mod tests {
     use super::*;
 
-    fn compile_schema(rnc: &str) -> Model {
+    fn compile_model(rnc: &str) -> Model {
         use crate::model::{Compiler, FsFiles, Syntax};
         let dir = tempfile::tempdir().expect("tmpdir");
         let path = dir.path().join("schema.rnc");
@@ -134,16 +134,16 @@ mod tests {
 
     #[test]
     fn test_simple_element() {
-        let start = compile_schema("start = element foo { empty }");
-        let generator = Generator::new(start, 10);
+        let model = compile_model("start = element foo { empty }");
+        let generator = Generator::new(model, 10);
         let doc = generator.generate_with_seed(42);
         assert!(doc.contains("<foo"), "doc: {}", doc);
     }
 
     #[test]
     fn test_reproducible() {
-        let start = compile_schema("start = element root { element child { text } }");
-        let generator = Generator::new(start, 20);
+        let model = compile_model("start = element root { element child { text } }");
+        let generator = Generator::new(model, 20);
         let doc1 = generator.generate_with_seed(99);
         let doc2 = generator.generate_with_seed(99);
         assert_eq!(doc1, doc2, "same seed must produce same output");
@@ -151,9 +151,9 @@ mod tests {
 
     #[test]
     fn test_different_seeds() {
-        let start =
-            compile_schema("start = element root { element a { empty } | element b { empty } }");
-        let generator = Generator::new(start, 10);
+        let model =
+            compile_model("start = element root { element a { empty } | element b { empty } }");
+        let generator = Generator::new(model, 10);
         let docs: std::collections::HashSet<String> = (0u64..32)
             .map(|s| generator.generate_with_seed(s))
             .collect();
@@ -166,34 +166,34 @@ mod tests {
 
     #[test]
     fn test_from_bytes_empty() {
-        let start = compile_schema("start = element x { empty }");
-        let generator = Generator::new(start, 10);
+        let model = compile_model("start = element x { empty }");
+        let generator = Generator::new(model, 10);
         let doc = generator.generate_from_bytes(&[]);
         assert!(doc.contains("<x"), "doc: {}", doc);
     }
 
     #[test]
     fn test_coverage_tour_nonempty() {
-        let start = compile_schema(
+        let model = compile_model(
             "start = element root { element a { empty } | element b { empty } | element c { empty } }",
         );
-        let generator = Generator::new(start, 10);
+        let generator = Generator::new(model, 10);
         let tour = generator.coverage_tour();
         assert!(!tour.is_empty());
     }
 
     #[test]
     fn test_attribute_generation() {
-        let start = compile_schema("start = element e { attribute id { text }, empty }");
-        let generator = Generator::new(start, 10);
+        let model = compile_model("start = element e { attribute id { text }, empty }");
+        let generator = Generator::new(model, 10);
         let doc = generator.generate_with_seed(1);
         assert!(doc.contains("id="), "expected attribute, got: {}", doc);
     }
 
     #[test]
     fn test_optional_generation() {
-        let start = compile_schema("start = element root { element opt { empty }? }");
-        let generator = Generator::new(start, 10);
+        let model = compile_model("start = element root { element opt { empty }? }");
+        let generator = Generator::new(model, 10);
         for seed in 0..8 {
             let _ = generator.generate_with_seed(seed);
         }
@@ -201,8 +201,8 @@ mod tests {
 
     #[test]
     fn test_zero_or_more() {
-        let start = compile_schema("start = element list { element item { text }* }");
-        let generator = Generator::new(start, 20);
+        let model = compile_model("start = element list { element item { text }* }");
+        let generator = Generator::new(model, 20);
         let doc = generator.generate_with_seed(7);
         assert!(doc.contains("<list"), "doc: {}", doc);
     }

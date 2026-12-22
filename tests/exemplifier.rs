@@ -12,8 +12,8 @@ fn compile(rnc: &str) -> Model {
 
 fn assert_valid(model: &Model, doc: &str) {
     let mut errors = vec![];
-    let compiled = Schema::new(model).expect("compile validator");
-    let mut v = Validator::new(&compiled, |_: &_, err| {
+    let schema = Schema::new(model).expect("compile validator");
+    let mut v = Validator::new(&schema, |_: &_, err| {
         errors.push(err);
     });
     let result = validate_slice(&mut v, doc.as_bytes());

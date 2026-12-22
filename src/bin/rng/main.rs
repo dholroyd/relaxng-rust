@@ -1,5 +1,8 @@
-use codemap::CodeMap;
+mod diagnostic;
+
+use diagnostic::{Diagnostic, Level, Renderer};
 use relaxng::model::{Compiler, Syntax};
+use relaxng::source::{SourceSpan, Sources};
 use relaxng::validator::{
     CoverageReport, Explainer, ReadError, Schema, Sink, Validator, ValidatorError, validate_reader,
 };
@@ -86,13 +89,8 @@ fn main() {
     }
 }
 
-fn emit(code_map: &CodeMap, diagnostics: &[codemap_diagnostic::Diagnostic]) {
-    codemap_diagnostic::Emitter::stderr(codemap_diagnostic::ColorConfig::Auto, Some(code_map))
-        .emit(diagnostics);
-}
-
 fn dump_diagnostic(compiler: &Compiler<relaxng::model::FsFiles>, err: &relaxng::model::RelaxError) {
-    emit(compiler.code_map(), &[compiler.diagnostic(err)]);
+    Renderer::new(compiler.sources()).emit(diagnostic::schema_error(err));
 }
 
 fn make_compiler(syntax: Syntax) -> Compiler<relaxng::model::FsFiles> {
@@ -118,7 +116,7 @@ fn error_sink(xml: &Path) -> impl FnMut(&Explainer<'_>, ValidatorError) + '_ {
     move |explainer, err| match source.get_or_insert_with(|| std::fs::read(xml).ok()) {
         Some(source) => {
             let (map, d) = explainer.diagnostic(xml.to_string_lossy().to_string(), source, &err);
-            emit(&map, &d);
+            diagnostic::emit(&map, &d);
         }
         None => eprintln!("Validation error in {xml:?}: {err}"),
     }
@@ -181,8 +179,8 @@ fn coverage(syntax: Syntax, schema: PathBuf, xmls: Vec<PathBuf>, format: &str) {
     }
     if let Some(report) = merged_report {
         match format {
-            "html" => print_coverage_html(&report, compiler.code_map()),
-            _ => print_coverage_text(&report, compiler.code_map()),
+            "html" => print_coverage_html(&report, compiler.sources()),
+            _ => print_coverage_text(&report, compiler.sources()),
         }
     }
 }
@@ -197,22 +195,19 @@ fn lint(syntax: Syntax, schema: PathBuf) {
         }
     };
 
+    let renderer = Renderer::new(compiler.sources());
     let mut warning_count = 0;
 
     // Check for unreachable definitions
     let unreachable = result.unreachable_definitions();
     for def in &unreachable {
-        let d = codemap_diagnostic::Diagnostic {
-            level: codemap_diagnostic::Level::Warning,
-            message: format!("unreachable definition '{}'", def.name),
-            code: None,
-            spans: vec![codemap_diagnostic::SpanLabel {
-                span: def.span,
-                style: codemap_diagnostic::SpanStyle::Primary,
-                label: Some("defined here".to_string()),
-            }],
-        };
-        emit(compiler.code_map(), &[d]);
+        renderer.emit(
+            Diagnostic::new(
+                Level::Warning,
+                format!("unreachable definition '{}'", def.name),
+            )
+            .primary(def.span, "defined here"),
+        );
         warning_count += 1;
     }
 
@@ -247,17 +242,7 @@ fn lint(syntax: Syntax, schema: PathBuf) {
                 (format!("no {datatype} value satisfies {facets}"), *span)
             }
         };
-        let d = codemap_diagnostic::Diagnostic {
-            level: codemap_diagnostic::Level::Warning,
-            message,
-            code: None,
-            spans: vec![codemap_diagnostic::SpanLabel {
-                span,
-                style: codemap_diagnostic::SpanStyle::Primary,
-                label: None,
-            }],
-        };
-        emit(compiler.code_map(), &[d]);
+        renderer.emit(Diagnostic::new(Level::Warning, message).at(span));
         warning_count += 1;
     }
 
@@ -275,25 +260,14 @@ fn lint(syntax: Syntax, schema: PathBuf) {
         match &w.kind {
             relaxng::model::ambiguity::AmbiguityKind::AmbiguousGrammar { ambiguous_pairs } => {
                 for (span_a, span_b) in ambiguous_pairs {
-                    let spans = vec![
-                        codemap_diagnostic::SpanLabel {
-                            span: *span_a,
-                            style: codemap_diagnostic::SpanStyle::Primary,
-                            label: Some("this element".to_string()),
-                        },
-                        codemap_diagnostic::SpanLabel {
-                            span: *span_b,
-                            style: codemap_diagnostic::SpanStyle::Primary,
-                            label: Some("ambiguous with this element".to_string()),
-                        },
-                    ];
-                    let d = codemap_diagnostic::Diagnostic {
-                        level: codemap_diagnostic::Level::Warning,
-                        message: "grammar is ambiguous: elements with overlapping names have ambiguous content models".to_string(),
-                        code: None,
-                        spans,
-                    };
-                    emit(compiler.code_map(), &[d]);
+                    renderer.emit(
+                        Diagnostic::new(
+                            Level::Warning,
+                            "grammar is ambiguous: elements with overlapping names have ambiguous content models",
+                        )
+                        .primary(*span_a, "this element")
+                        .primary(*span_b, "ambiguous with this element"),
+                    );
                     warning_count += 1;
                 }
             }
@@ -308,7 +282,7 @@ fn lint(syntax: Syntax, schema: PathBuf) {
     }
 }
 
-fn print_coverage_text(report: &CoverageReport, code_map: &CodeMap) {
+fn print_coverage_text(report: &CoverageReport, sources: &Sources) {
     let uncovered: Vec<_> = report.uncovered_patterns().collect();
     if uncovered.is_empty() {
         println!(
@@ -319,28 +293,15 @@ fn print_coverage_text(report: &CoverageReport, code_map: &CodeMap) {
     }
 
     // Emit uncovered patterns as diagnostics for those with spans
+    let renderer = Renderer::new(sources);
     let mut no_span_patterns = vec![];
     for p in &uncovered {
         if p.spans.is_empty() {
             no_span_patterns.push(p);
             continue;
         }
-        let labels: Vec<_> = p
-            .spans
-            .iter()
-            .map(|span| codemap_diagnostic::SpanLabel {
-                span: *span,
-                style: codemap_diagnostic::SpanStyle::Primary,
-                label: None,
-            })
-            .collect();
-        let d = codemap_diagnostic::Diagnostic {
-            level: codemap_diagnostic::Level::Warning,
-            message: format!("Uncovered {}: {}", p.kind, p.name),
-            code: None,
-            spans: labels,
-        };
-        emit(code_map, &[d]);
+        let d = Diagnostic::new(Level::Warning, format!("Uncovered {}: {}", p.kind, p.name));
+        renderer.emit(p.spans.iter().fold(d, |d, span| d.at(*span)));
     }
 
     for p in &no_span_patterns {
@@ -354,12 +315,13 @@ fn print_coverage_text(report: &CoverageReport, code_map: &CodeMap) {
     );
 }
 
-fn resolve_location(span: &codemap::Span, code_map: &CodeMap) -> String {
-    let loc = code_map.look_up_span(*span);
-    format!("{}:{}", loc.file.name(), loc.begin.line + 1,)
+fn resolve_location(span: SourceSpan, sources: &Sources) -> String {
+    let (file, span) = sources.locate(span);
+    let before = &file.text()[..span.range().start];
+    format!("{}:{}", file.name(), before.matches('\n').count() + 1)
 }
 
-fn print_coverage_html(report: &CoverageReport, code_map: &CodeMap) {
+fn print_coverage_html(report: &CoverageReport, sources: &Sources) {
     let covered = report.covered_count();
     let total = report.total_trackable();
     let pct = if total > 0 {
@@ -408,7 +370,7 @@ fn print_coverage_html(report: &CoverageReport, code_map: &CodeMap) {
         };
         let name = html_escape(&p.name);
         let location = if let Some(span) = p.spans.first() {
-            html_escape(&resolve_location(span, code_map))
+            html_escape(&resolve_location(*span, sources))
         } else {
             String::new()
         };

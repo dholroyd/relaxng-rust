@@ -1,8 +1,7 @@
 use crate::model::Pattern;
-use crate::model::datatype::xsd::{FacetError, XsdDatatypeError};
-use crate::model::datatype::{DatatypeCompiler, Errors};
+use crate::model::datatype::DatatypeCompiler;
 use crate::model::{self, datatype, restrictions};
-use codemap::CodeMap;
+use crate::source::{SourceFile, SourceSpan, Sources};
 
 use crate::syntax::types::{
     DatatypeName, Name, NamespaceUriLiteral, NamespacedName, NcName, QName, Schema,
@@ -54,7 +53,7 @@ impl fmt::Display for RefKey {
 
 pub struct DefinitionInfo {
     pub name: String,
-    pub span: codemap::Span,
+    pub span: SourceSpan,
     pub pat_ref: model::PatRef,
 }
 
@@ -114,29 +113,23 @@ impl Syntax {
         }
     }
 
-    fn parse(&self, file: &Arc<codemap::File>) -> Result<Schema, RelaxError> {
+    fn parse(&self, file: &Arc<SourceFile>) -> Result<Schema, RelaxError> {
         match self {
-            Syntax::Xml => crate::syntax::xml::parse(file.source()).map_err(|e| {
+            Syntax::Xml => crate::syntax::xml::parse(file.text()).map_err(|e| {
                 let span = match &e {
-                    crate::syntax::xml::Error::Expected(span, _) => {
-                        file.span.subspan(span.start as _, span.end as _)
-                    }
+                    crate::syntax::xml::Error::Expected(span, _) => file.subspan(span.clone()),
                     crate::syntax::xml::Error::Unexpected(span, _)
                     | crate::syntax::xml::Error::UnexpectedChar { span, .. } => {
-                        file.span.subspan(span.start as _, span.end as _)
+                        file.subspan(span.clone())
                     }
-                    crate::syntax::xml::Error::Xml(span, _) => {
-                        file.span.subspan(span.start as _, span.end as _)
-                    }
-                    crate::syntax::xml::Error::Todo(_) => file.span.subspan(0, 0),
+                    crate::syntax::xml::Error::Xml(span, _) => file.subspan(span.clone()),
+                    crate::syntax::xml::Error::Todo(_) => file.subspan(0..0),
                 };
                 RelaxError::XmlParse(span, e)
             }),
             Syntax::Compact => {
-                let subspan = |span: std::ops::Range<usize>| {
-                    file.span.subspan(span.start as _, span.end as _)
-                };
-                let schema = compact::parse(file.source()).map_err(|e| match e {
+                let subspan = |span: types::Span| file.subspan(span);
+                let schema = compact::parse(file.text()).map_err(|e| match e {
                     compact::CompactError::Input(e) => RelaxError::Input(subspan(e.span()), e),
                     compact::CompactError::Syntax { span, kind } => {
                         RelaxError::Parse(subspan(span), kind)
@@ -158,99 +151,196 @@ impl Syntax {
 #[derive(Debug)]
 pub enum RelaxError {
     Io(PathBuf, io::Error),
-    IncludeError(codemap::Span, Box<RelaxError>),
+    /// Loading this file would take the total size of the schema's files over 4 GiB
+    SchemaTooLarge(PathBuf),
+    IncludeError(SourceSpan, Box<RelaxError>),
     // TODO: remove nom type from public API
-    Parse(codemap::Span, nom::error::ErrorKind),
+    Parse(SourceSpan, nom::error::ErrorKind),
     /// In the compact syntax, an operator applied to a `-` (except) expression without
     /// parentheses; the span is that of the operator
-    ExceptNeedsParentheses(codemap::Span),
+    ExceptNeedsParentheses(SourceSpan),
     /// In the compact syntax, an annotation that would translate to a second top-level element: a
     /// follow annotation (`>>`) on the top-level pattern, or an annotation element on a top-level
     /// value
-    TopLevelFollowAnnotation(codemap::Span),
-    XmlParse(codemap::Span, crate::syntax::xml::Error),
+    TopLevelFollowAnnotation(SourceSpan),
+    XmlParse(SourceSpan, crate::syntax::xml::Error),
     DuplicateDefinition {
         name: String,
-        duplicate: codemap::Span,
-        original: codemap::Span,
+        duplicate: SourceSpan,
+        original: SourceSpan,
     },
     UndefinedNamespacePrefix {
-        span: codemap::Span,
+        span: SourceSpan,
         prefix: String,
     },
     UndefinedReference {
-        span: codemap::Span,
+        span: SourceSpan,
         identifier: String,
     },
     UndefinedDatatypePrefix {
-        span: codemap::Span,
+        span: SourceSpan,
         prefix: String,
     },
     NamespacePrefixAlreadyDefined {
-        span: codemap::Span,
+        span: SourceSpan,
         prefix: String,
     },
     DatatypePrefixAlreadyDefined {
-        span: codemap::Span,
+        span: SourceSpan,
         prefix: String,
     },
     /// a 'grammar' section failed to specify a 'start = ...' rule
     StartRuleNotDefined {
-        span: codemap::Span,
+        span: SourceSpan,
     },
     /// the grammar has both 'foo |= ...' and 'foo &= ...' constructs
     DefineRulesMixesChoiceAndInterleave {
-        this_span: codemap::Span,
-        that_span: codemap::Span,
+        this_span: SourceSpan,
+        that_span: SourceSpan,
     },
     /// a 'parent ...' pattern was used in a context where no parent grammar is available
-    NoParentAvailable(codemap::Span),
+    NoParentAvailable(SourceSpan),
     DatatypeError(datatype::Errors),
     RecursiveReference {
         ref_id: String,
-        ref_span: codemap::Span,
+        ref_span: SourceSpan,
         def_id: String,
-        def_span: codemap::Span,
+        def_span: SourceSpan,
     },
     /// An element pattern may not appear as the child of an attribute pattern
     ElementAsChildOfAttribute {
-        attribute_span: codemap::Span,
-        element_span: codemap::Span,
+        attribute_span: SourceSpan,
+        element_span: SourceSpan,
     },
     RestrictionViolation(restrictions::Violation),
     RecursiveInclude {
         name: String,
-        span: codemap::Span,
+        span: SourceSpan,
     },
     IncludedFileMustBeGrammar {
-        span: codemap::Span,
+        span: SourceSpan,
     },
     /// The name is specified as an override for an include, but the included grammar did not
     /// have a definition of that name to be overriden
     OverrideMissingFromInclude {
-        override_span: codemap::Span,
-        include_span: codemap::Span,
+        override_span: SourceSpan,
+        include_span: SourceSpan,
         name: String,
     },
     /// The compact-syntax source text was rejected before tokenisation
-    Input(codemap::Span, compact::InputError),
+    Input(SourceSpan, compact::InputError),
     InvalidAnnotationName {
-        span: codemap::Span,
+        span: SourceSpan,
         reason: AnnotationNameError,
-        declaration: Option<codemap::Span>,
+        declaration: Option<SourceSpan>,
     },
     DuplicateAnnotationAttribute {
-        duplicate: codemap::Span,
-        original: codemap::Span,
+        duplicate: SourceSpan,
+        original: SourceSpan,
         namespace_uri: String,
         local_name: String,
     },
     /// In the compact syntax, a declaration binding one of the reserved prefixes `xml`, `xmlns`
     /// or `xsd`, or the XML namespace URI, other than as the spec allows
     ReservedBinding {
-        span: codemap::Span,
+        span: SourceSpan,
         problem: ReservedBinding,
     },
+}
+
+impl fmt::Display for RelaxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RelaxError::Io(path, err) => write!(f, "Problem loading {path:?}: {:?}", err.kind()),
+            RelaxError::SchemaTooLarge(path) => write!(
+                f,
+                "Problem loading {path:?}: the schema's files are larger than 4 GiB in total"
+            ),
+            RelaxError::IncludeError(_, err) => err.fmt(f),
+            RelaxError::Parse(_, nom::error::ErrorKind::TooLarge) => {
+                f.write_str("Expression is too deeply nested")
+            }
+            RelaxError::Parse(_, kind) => write!(f, "Parse error: {kind:?}"),
+            RelaxError::ExceptNeedsParentheses(_) => {
+                f.write_str("Parentheses required around \"-\" expression")
+            }
+            RelaxError::TopLevelFollowAnnotation(_) => {
+                f.write_str("The top-level pattern can't have follow annotations")
+            }
+            RelaxError::XmlParse(_, err) => err.fmt(f),
+            RelaxError::DuplicateDefinition { name, .. } => {
+                write!(f, "Duplicate definition of {name:?}")
+            }
+            RelaxError::UndefinedNamespacePrefix { prefix, .. } => {
+                write!(f, "Undefined namespace prefix {prefix:?}")
+            }
+            RelaxError::UndefinedReference { identifier, .. } => {
+                write!(f, "Undefined: {identifier:?}")
+            }
+            RelaxError::UndefinedDatatypePrefix { prefix, .. } => {
+                write!(f, "The datatype prefix {prefix:?} is not defined")
+            }
+            RelaxError::NamespacePrefixAlreadyDefined { prefix, .. } => {
+                write!(f, "Namespace prefix {prefix:?} is already defined")
+            }
+            RelaxError::DatatypePrefixAlreadyDefined { prefix, .. } => {
+                write!(f, "Datatype prefix {prefix:?} is already defined")
+            }
+            RelaxError::StartRuleNotDefined { .. } => {
+                f.write_str("Grammar is missing a start rule")
+            }
+            RelaxError::DefineRulesMixesChoiceAndInterleave { .. } => {
+                f.write_str("Definition mixes 'combine' and 'interleave' combine-rules")
+            }
+            RelaxError::NoParentAvailable(_) => {
+                f.write_str("parent is not available in this context")
+            }
+            RelaxError::DatatypeError(err) => err.fmt(f),
+            RelaxError::RecursiveReference { ref_id, .. } => {
+                write!(f, "Recursive reference to {ref_id:?}")
+            }
+            RelaxError::ElementAsChildOfAttribute { .. } => {
+                f.write_str("An Element may not appear within an attribute definition")
+            }
+            RelaxError::RestrictionViolation(violation) => {
+                write!(f, "Schema restriction violated: {}", violation.kind)
+            }
+            RelaxError::RecursiveInclude { name, .. } => {
+                write!(f, "The resource {name:?} refers to itself recursively")
+            }
+            RelaxError::IncludedFileMustBeGrammar { .. } => f.write_str(
+                "Included files must use a top-level 'grammar', not any other pattern element",
+            ),
+            RelaxError::OverrideMissingFromInclude { name, .. } => write!(
+                f,
+                "Override {name:?} has no corresponding definition in included grammar"
+            ),
+            RelaxError::Input(_, err) => err.fmt(f),
+            RelaxError::InvalidAnnotationName { reason, .. } => reason.fmt(f),
+            RelaxError::DuplicateAnnotationAttribute {
+                namespace_uri,
+                local_name,
+                ..
+            } => {
+                write!(f, "Duplicate annotation attribute {local_name:?}")?;
+                if !namespace_uri.is_empty() {
+                    write!(f, " in namespace {namespace_uri:?}")?;
+                }
+                Ok(())
+            }
+            RelaxError::ReservedBinding { problem, .. } => problem.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for RelaxError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            RelaxError::Io(_, err) => Some(err),
+            RelaxError::IncludeError(_, err) => err.source(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -301,18 +391,6 @@ pub enum AnnotationNameError {
     InheritedNamespace { prefix: String },
 }
 
-impl AnnotationNameError {
-    fn declaration_label(&self) -> &'static str {
-        match self {
-            AnnotationNameError::UnqualifiedAttribute => "prefix bound to no namespace here",
-            AnnotationNameError::RelaxNgNamespace => "prefix bound to the RELAX NG namespace here",
-            AnnotationNameError::XmlnsNamespace => "prefix bound to the xmlns namespace here",
-            AnnotationNameError::XmlnsName => "attribute named `xmlns` here",
-            AnnotationNameError::InheritedNamespace { .. } => "prefix declared as `inherit` here",
-        }
-    }
-}
-
 impl std::fmt::Display for AnnotationNameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -347,15 +425,15 @@ pub(crate) enum NamespaceBinding {
 pub(crate) struct NamespaceDecl {
     binding: NamespaceBinding,
     /// The `namespace` declaration; `None` for the predeclared `xml` prefix
-    span: Option<codemap::Span>,
+    span: Option<SourceSpan>,
 }
 
 pub(crate) enum Context<'a> {
     Root {
-        file: Arc<codemap::File>,
+        file: Arc<SourceFile>,
         defines: RefCell<Vec<Option<model::DefineRule>>>,
         refs: RefCell<HashMap<RefKey, model::PatRef>>,
-        first_uses: RefCell<HashMap<RefKey, codemap::Span>>,
+        first_uses: RefCell<HashMap<RefKey, SourceSpan>>,
         namespaces: HashMap<String, NamespaceDecl>,
         default_namespace: String,
         inherited_namespace: String,
@@ -364,11 +442,11 @@ pub(crate) enum Context<'a> {
     },
     Include {
         parent: &'a Context<'a>,
-        file: Arc<codemap::File>,
+        file: Arc<SourceFile>,
         // we track what names are overiden for the included grammar, and also weather that
         // grammar actually had such a definition (it is an error to provide an override for
         // a name that's not defined in the include)
-        overrides: RefCell<HashMap<RefKey, (codemap::Span, bool)>>,
+        overrides: RefCell<HashMap<RefKey, (SourceSpan, bool)>>,
         namespaces: HashMap<String, NamespaceDecl>,
         default_namespace: String,
         inherited_namespace: String,
@@ -380,7 +458,7 @@ pub(crate) enum Context<'a> {
     Grammar {
         parent: &'a Context<'a>,
         refs: RefCell<HashMap<RefKey, model::PatRef>>,
-        first_uses: RefCell<HashMap<RefKey, codemap::Span>>,
+        first_uses: RefCell<HashMap<RefKey, SourceSpan>>,
     },
     // We track the context of a definition since the body of that definition must not reference
     // the identifier being defined, unless the reference is in the body of an element definition
@@ -398,11 +476,11 @@ pub(crate) enum Context<'a> {
     // as children of attributes
     Attribute {
         parent: &'a Context<'a>,
-        span: codemap::Span,
+        span: SourceSpan,
     },
 }
 impl<'a> Context<'a> {
-    pub fn new(file: Arc<codemap::File>) -> Context<'a> {
+    pub fn new(file: Arc<SourceFile>) -> Context<'a> {
         let mut namespaces = HashMap::new();
         namespaces.insert(
             "xml".to_string(),
@@ -428,8 +506,8 @@ impl<'a> Context<'a> {
     /// Creates a new context for an included file
     fn new_include(
         &self,
-        span: codemap::Span,
-        file: Arc<codemap::File>,
+        span: SourceSpan,
+        file: Arc<SourceFile>,
         ns: Option<&str>,
     ) -> Result<Context<'_>, RelaxError> {
         self.check_include(span, file.clone())?;
@@ -478,7 +556,7 @@ impl<'a> Context<'a> {
     }
 
     /// Creates a new context for the body of an element
-    fn new_element(&self, element_span: codemap::Span) -> Result<Context<'_>, RelaxError> {
+    fn new_element(&self, element_span: SourceSpan) -> Result<Context<'_>, RelaxError> {
         if let Some(attribute_span) = self.parent_attribute() {
             return Err(RelaxError::ElementAsChildOfAttribute {
                 attribute_span,
@@ -489,7 +567,7 @@ impl<'a> Context<'a> {
     }
 
     /// Creates a new context for the body of an element
-    fn new_attribute(&self, span: codemap::Span) -> Context<'_> {
+    fn new_attribute(&self, span: SourceSpan) -> Context<'_> {
         Context::Attribute { parent: self, span }
     }
 
@@ -506,7 +584,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn file(&self) -> Arc<codemap::File> {
+    fn file(&self) -> Arc<SourceFile> {
         match self {
             Context::Root { file, .. } | Context::Include { file, .. } => file.clone(),
             Context::IncludeOverrides { .. } => self.includer().file(),
@@ -517,10 +595,9 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// Utility to convert a simple Span from the relaxng-compact-syntax model into the specialised
-    /// Span type that we use for diagnostics
-    pub(super) fn convert_span(&self, span: &super::pattern::Span) -> codemap::Span {
-        self.file().span.subspan(span.start as u64, span.end as u64)
+    /// Converts a span within the file being compiled into one that also identifies the file
+    pub(super) fn convert_span(&self, span: &types::Span) -> SourceSpan {
+        self.file().subspan(span.clone())
     }
 
     // TODO: an enum to indicate either 'no namespace', or a uri
@@ -578,7 +655,7 @@ impl<'a> Context<'a> {
         &mut self,
         prefix: String,
         binding: NamespaceBinding,
-        span: codemap::Span,
+        span: SourceSpan,
     ) -> Result<(), RelaxError> {
         let is_xml_ns = binding == NamespaceBinding::Uri(XML_NAMESPACE.to_string());
         let problem = match &prefix[..] {
@@ -651,7 +728,7 @@ impl<'a> Context<'a> {
         &mut self,
         prefix: String,
         uri: String,
-        span: codemap::Span,
+        span: SourceSpan,
     ) -> Result<(), RelaxError> {
         if prefix == "xsd" && uri != datatype::xsd::NAMESPACE_URI {
             return Err(RelaxError::ReservedBinding {
@@ -840,10 +917,10 @@ impl<'a> Context<'a> {
             .map(|(key, _)| {
                 (
                     key,
-                    first_uses.get(key).copied().unwrap_or(self.file().span),
+                    first_uses.get(key).copied().unwrap_or(self.file().span()),
                 )
             })
-            .min_by_key(|(_, span)| (span.low(), span.high()));
+            .min_by_key(|(_, span)| *span);
         match undefined {
             Some((key, span)) => Err(RelaxError::UndefinedReference {
                 span,
@@ -856,7 +933,7 @@ impl<'a> Context<'a> {
     fn acquire_ref(
         &self,
         ref_id: &types::Identifier,
-        span: codemap::Span,
+        span: SourceSpan,
     ) -> Result<model::PatRef, RelaxError> {
         match self {
             Context::Root {
@@ -885,7 +962,7 @@ impl<'a> Context<'a> {
     fn acquire_parent_ref(
         &self,
         id: &types::Identifier,
-        span: codemap::Span,
+        span: SourceSpan,
     ) -> Result<model::PatRef, RelaxError> {
         match self {
             Context::Root { .. } => Err(RelaxError::NoParentAvailable(span)),
@@ -899,7 +976,7 @@ impl<'a> Context<'a> {
     }
     // Returns Some if the parent definition for which this is the context is defining an
     // attribute, and None otherwise
-    fn parent_attribute(&self) -> Option<codemap::Span> {
+    fn parent_attribute(&self) -> Option<SourceSpan> {
         match self {
             Context::Root { .. } | Context::Grammar { .. } => None,
             Context::Attribute { span, .. } => Some(*span),
@@ -912,8 +989,8 @@ impl<'a> Context<'a> {
 
     fn check_include(
         &self,
-        span: codemap::Span,
-        this_file: Arc<codemap::File>,
+        span: SourceSpan,
+        this_file: Arc<SourceFile>,
     ) -> Result<(), RelaxError> {
         match self {
             Context::Root { .. } => Ok(()),
@@ -950,8 +1027,8 @@ impl Files for FsFiles {
 }
 
 pub struct Compiler<FS: Files> {
-    loaded: HashMap<PathBuf, (Arc<codemap::File>, Rc<Schema>)>,
-    codemap: CodeMap,
+    loaded: HashMap<PathBuf, (Arc<SourceFile>, Rc<Schema>)>,
+    sources: Sources,
     fs: FS,
     syntax: Syntax,
     datatype_compiler: datatype::Compiler,
@@ -992,7 +1069,7 @@ impl<FS: Files> Compiler<FS> {
     pub fn new(fs: FS, syntax: Syntax) -> Compiler<FS> {
         Compiler {
             loaded: HashMap::default(),
-            codemap: CodeMap::default(),
+            sources: Sources::default(),
             fs,
             syntax,
             datatype_compiler: datatype::Compiler::default(),
@@ -1004,9 +1081,9 @@ impl<FS: Files> Compiler<FS> {
         self.loaded.keys()
     }
 
-    /// Access the underlying CodeMap for resolving spans to source locations.
-    pub fn code_map(&self) -> &CodeMap {
-        &self.codemap
+    /// The files loaded so far, which the spans in models and errors refer to.
+    pub fn sources(&self) -> &Sources {
+        &self.sources
     }
 
     // TODO: does this need to support URLs?
@@ -1017,7 +1094,7 @@ impl<FS: Files> Compiler<FS> {
         ctx.check_refs_defined()?;
 
         let Some(start) = ctx.get_ref(&RefKey::Start) else {
-            return Err(RelaxError::StartRuleNotDefined { span: file.span });
+            return Err(RelaxError::StartRuleNotDefined { span: file.span() });
         };
         let refs: Vec<_> = ctx.ref_iter().collect();
         let model = model::Model::new(ctx.defines().take(), start);
@@ -1134,615 +1211,16 @@ impl<FS: Files> Compiler<FS> {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn render_diagnostic(&self, err: &RelaxError) -> String {
-        let mut out = Vec::new();
-        codemap_diagnostic::Emitter::vec(&mut out, Some(&self.codemap))
-            .emit(&[self.diagnostic(err)]);
-        String::from_utf8_lossy(&out).into_owned()
-    }
-
-    /// Build a diagnostic describing `err`, whose spans resolve against [`Compiler::code_map`].
-    #[allow(clippy::only_used_in_recursion)]
-    pub fn diagnostic(&self, err: &RelaxError) -> codemap_diagnostic::Diagnostic {
-        match err {
-            RelaxError::IncludeError(span, err) => {
-                let mut d = self.diagnostic(err);
-                let style = if d.spans.is_empty() {
-                    codemap_diagnostic::SpanStyle::Primary
-                } else {
-                    codemap_diagnostic::SpanStyle::Secondary
-                };
-                let label = codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style,
-                    label: Some("as included here".to_owned()),
-                };
-                d.spans.push(label);
-                d
-            }
-            RelaxError::Io(path, err) => codemap_diagnostic::Diagnostic {
-                level: codemap_diagnostic::Level::Error,
-                message: format!("Problem loading {:?}: {:?}", path, err.kind()),
-                code: None,
-                spans: vec![],
-            },
-            RelaxError::UndefinedReference { span, identifier } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: Some("name is referenced here, but is not defined".to_owned()),
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("Undefined: {identifier:?}"),
-                    code: None,
-                    spans: vec![label],
-                }
-            }
-            RelaxError::NoParentAvailable(span) => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: Some("No parent context in which to look-up this name".to_owned()),
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: "parent is not available in this context".to_string(),
-                    code: None,
-                    spans: vec![label],
-                }
-            }
-            RelaxError::XmlParse(span, e) => match e {
-                crate::syntax::xml::Error::Expected(_, msg) => {
-                    let label = codemap_diagnostic::SpanLabel {
-                        span: *span,
-                        style: codemap_diagnostic::SpanStyle::Primary,
-                        label: None,
-                    };
-                    codemap_diagnostic::Diagnostic {
-                        level: codemap_diagnostic::Level::Error,
-                        message: format!("Expected: {msg}"),
-                        code: None,
-                        spans: vec![label],
-                    }
-                }
-                crate::syntax::xml::Error::Unexpected(_, msg) => {
-                    let label = codemap_diagnostic::SpanLabel {
-                        span: *span,
-                        style: codemap_diagnostic::SpanStyle::Primary,
-                        label: None,
-                    };
-                    codemap_diagnostic::Diagnostic {
-                        level: codemap_diagnostic::Level::Error,
-                        message: msg.to_string(),
-                        code: None,
-                        spans: vec![label],
-                    }
-                }
-                crate::syntax::xml::Error::UnexpectedChar {
-                    ch, at_start, what, ..
-                } => {
-                    let label = codemap_diagnostic::SpanLabel {
-                        span: *span,
-                        style: codemap_diagnostic::SpanStyle::Primary,
-                        label: None,
-                    };
-                    codemap_diagnostic::Diagnostic {
-                        level: codemap_diagnostic::Level::Error,
-                        message: crate::syntax::xml::Error::unexpected_char_message(
-                            *ch, *at_start, what,
-                        ),
-                        code: None,
-                        spans: vec![label],
-                    }
-                }
-                crate::syntax::xml::Error::Xml(_, msg) => {
-                    let label = codemap_diagnostic::SpanLabel {
-                        span: *span,
-                        style: codemap_diagnostic::SpanStyle::Primary,
-                        label: None,
-                    };
-                    codemap_diagnostic::Diagnostic {
-                        level: codemap_diagnostic::Level::Error,
-                        message: format!("XML parsing error: {msg}"),
-                        code: None,
-                        spans: vec![label],
-                    }
-                }
-                _ => panic!("{err:?}"),
-            },
-            RelaxError::InvalidAnnotationName {
-                span,
-                reason,
-                declaration,
-            } => {
-                let mut spans = vec![codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: None,
-                }];
-                if let Some(declaration) = declaration {
-                    spans.push(codemap_diagnostic::SpanLabel {
-                        span: *declaration,
-                        style: codemap_diagnostic::SpanStyle::Secondary,
-                        label: Some(reason.declaration_label().to_string()),
-                    });
-                }
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: reason.to_string(),
-                    code: None,
-                    spans,
-                }
-            }
-            RelaxError::DuplicateAnnotationAttribute {
-                duplicate,
-                original,
-                namespace_uri,
-                local_name,
-            } => codemap_diagnostic::Diagnostic {
-                level: codemap_diagnostic::Level::Error,
-                message: if namespace_uri.is_empty() {
-                    format!("Duplicate annotation attribute {local_name:?}")
-                } else {
-                    format!(
-                        "Duplicate annotation attribute {local_name:?} in namespace {namespace_uri:?}"
-                    )
-                },
-                code: None,
-                spans: vec![
-                    codemap_diagnostic::SpanLabel {
-                        span: *duplicate,
-                        style: codemap_diagnostic::SpanStyle::Primary,
-                        label: Some("duplicate".to_string()),
-                    },
-                    codemap_diagnostic::SpanLabel {
-                        span: *original,
-                        style: codemap_diagnostic::SpanStyle::Secondary,
-                        label: Some("first given here".to_string()),
-                    },
-                ],
-            },
-            RelaxError::UndefinedNamespacePrefix { span, prefix } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: None,
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("Undefined namespace prefix {prefix:?}"),
-                    code: None,
-                    spans: vec![label],
-                }
-            }
-            RelaxError::DatatypeError(e) => match e {
-                Errors::UnsupportedDatatypeLibrary { span, namespace } => {
-                    let label = codemap_diagnostic::SpanLabel {
-                        span: *span,
-                        style: codemap_diagnostic::SpanStyle::Primary,
-                        label: None,
-                    };
-                    codemap_diagnostic::Diagnostic {
-                        level: codemap_diagnostic::Level::Error,
-                        message: format!("Unsupported datatype library namespace {namespace:?}"),
-                        code: None,
-                        spans: vec![label],
-                    }
-                }
-                Errors::Relax(e) => match e {
-                    datatype::relax::Error::ParamNotAllowed { span, name: _ } => {
-                        let label = codemap_diagnostic::SpanLabel {
-                            span: *span,
-                            style: codemap_diagnostic::SpanStyle::Primary,
-                            label: Some("remove this parameter".to_string()),
-                        };
-                        codemap_diagnostic::Diagnostic {
-                            level: codemap_diagnostic::Level::Error,
-                            message: "relaxng built-in datatype supports no parameters".to_string(),
-                            code: None,
-                            spans: vec![label],
-                        }
-                    }
-                    datatype::relax::Error::DatataypeNameUnknown { span, name } => {
-                        let label = codemap_diagnostic::SpanLabel {
-                            span: *span,
-                            style: codemap_diagnostic::SpanStyle::Primary,
-                            label: Some("Only 'string' and 'token' supported".to_string()),
-                        };
-                        codemap_diagnostic::Diagnostic {
-                            level: codemap_diagnostic::Level::Error,
-                            message: format!(
-                                "The relaxng build-in datatype bibrary does not support the type {name:?}"
-                            ),
-                            code: None,
-                            spans: vec![label],
-                        }
-                    }
-                },
-                Errors::Xsd(e) => match e {
-                    XsdDatatypeError::Facet { type_name, facet } => {
-                        let mut labels = vec![];
-                        let mut message = format!("Problematic facet for {type_name} type");
-                        match facet {
-                            FacetError::ConflictingFacet { span, other, msg } => {
-                                message = format!("Conflicting facets for {type_name} type: {msg}");
-                                labels.push(codemap_diagnostic::SpanLabel {
-                                    span: *span,
-                                    style: codemap_diagnostic::SpanStyle::Primary,
-                                    label: Some("conflicting facet".to_string()),
-                                });
-                                labels.push(codemap_diagnostic::SpanLabel {
-                                    span: *other,
-                                    style: codemap_diagnostic::SpanStyle::Secondary,
-                                    label: Some("conflicts with this".to_string()),
-                                });
-                            }
-                            FacetError::InvalidInt(span, msg) => {
-                                labels.push(codemap_diagnostic::SpanLabel {
-                                    span: *span,
-                                    style: codemap_diagnostic::SpanStyle::Primary,
-                                    label: Some(format!("Invalid integer value: {msg}")),
-                                })
-                            }
-                            FacetError::InvalidFloat(span, msg) => {
-                                labels.push(codemap_diagnostic::SpanLabel {
-                                    span: *span,
-                                    style: codemap_diagnostic::SpanStyle::Primary,
-                                    label: Some(format!("Invalid floating-point value: {msg}")),
-                                })
-                            }
-                            FacetError::InvalidPattern(span, err) => {
-                                labels.push(codemap_diagnostic::SpanLabel {
-                                    span: *span,
-                                    style: codemap_diagnostic::SpanStyle::Primary,
-                                    label: Some(format!("Invalid pattern value: {err}")),
-                                })
-                            }
-                            FacetError::InvalidFacet(span, name) => {
-                                labels.push(codemap_diagnostic::SpanLabel {
-                                    span: *span,
-                                    style: codemap_diagnostic::SpanStyle::Primary,
-                                    label: Some(format!("Invalid facet for type: {name}")),
-                                })
-                            }
-                            FacetError::InvalidValue(span, msg) => {
-                                labels.push(codemap_diagnostic::SpanLabel {
-                                    span: *span,
-                                    style: codemap_diagnostic::SpanStyle::Primary,
-                                    label: Some(format!("Invalid facet value: {msg}")),
-                                })
-                            }
-                        }
-                        codemap_diagnostic::Diagnostic {
-                            level: codemap_diagnostic::Level::Error,
-                            message,
-                            code: None,
-                            spans: labels,
-                        }
-                    }
-                    XsdDatatypeError::UnsupportedDatatype { span, name } => {
-                        let label = codemap_diagnostic::SpanLabel {
-                            span: *span,
-                            style: codemap_diagnostic::SpanStyle::Primary,
-                            label: None,
-                        };
-                        codemap_diagnostic::Diagnostic {
-                            level: codemap_diagnostic::Level::Error,
-                            message: format!(
-                                "Unsupported datatype {name:?} for XML Schema datatype library"
-                            ),
-                            code: None,
-                            spans: vec![label],
-                        }
-                    }
-                    XsdDatatypeError::InvalidValueOfType { span, type_name } => {
-                        let label = codemap_diagnostic::SpanLabel {
-                            span: *span,
-                            style: codemap_diagnostic::SpanStyle::Primary,
-                            label: None,
-                        };
-                        codemap_diagnostic::Diagnostic {
-                            level: codemap_diagnostic::Level::Error,
-                            message: format!("Invalid value of type {type_name:?}"),
-                            code: None,
-                            spans: vec![label],
-                        }
-                    }
-                },
-            },
-            RelaxError::RecursiveReference {
-                ref_id,
-                ref_span,
-                def_id: _,
-                def_span,
-            } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: *ref_span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: None,
-                };
-                let definition = codemap_diagnostic::SpanLabel {
-                    span: *def_span,
-                    style: codemap_diagnostic::SpanStyle::Secondary,
-                    label: Some("Definition is here".to_string()),
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("Recursive reference to {ref_id:?}"),
-                    code: None,
-                    spans: vec![label, definition],
-                }
-            }
-            RelaxError::UndefinedDatatypePrefix { span, prefix } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: Some("undefined".to_string()),
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("The datatype prefix {prefix:?} is not defined"),
-                    code: None,
-                    spans: vec![label],
-                }
-            }
-            RelaxError::DuplicateDefinition {
-                name,
-                duplicate,
-                original,
-            } => {
-                let dup = codemap_diagnostic::SpanLabel {
-                    span: *duplicate,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: Some("Duplicated here".to_string()),
-                };
-                let orig = codemap_diagnostic::SpanLabel {
-                    span: *original,
-                    style: codemap_diagnostic::SpanStyle::Secondary,
-                    label: Some("First seen here".to_string()),
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("Duplicate definition of {name:?}"),
-                    code: None,
-                    spans: vec![dup, orig],
-                }
-            }
-            RelaxError::DefineRulesMixesChoiceAndInterleave {
-                this_span,
-                that_span,
-            } => {
-                let dup = codemap_diagnostic::SpanLabel {
-                    span: *this_span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: Some("Defined here with one define-rule".to_string()),
-                };
-                let orig = codemap_diagnostic::SpanLabel {
-                    span: *that_span,
-                    style: codemap_diagnostic::SpanStyle::Secondary,
-                    label: Some(
-                        "Previously defined here with a different combine-rule".to_string(),
-                    ),
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: "Definition mixes 'combine' and 'interleave' combine-rules"
-                        .to_string(),
-                    code: None,
-                    spans: vec![dup, orig],
-                }
-            }
-            RelaxError::StartRuleNotDefined { span } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: Some("needs a 'start' rule".to_string()),
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: "Grammar is missing a start rule".to_string(),
-                    code: None,
-                    spans: vec![label],
-                }
-            }
-            RelaxError::ElementAsChildOfAttribute {
-                attribute_span,
-                element_span,
-            } => {
-                let elem = codemap_diagnostic::SpanLabel {
-                    span: *element_span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: Some("Remove this element".to_string()),
-                };
-                let attr = codemap_diagnostic::SpanLabel {
-                    span: *attribute_span,
-                    style: codemap_diagnostic::SpanStyle::Secondary,
-                    label: Some("In this attribute's body".to_string()),
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: "An Element may not appear within an attribute definition".to_string(),
-                    code: None,
-                    spans: vec![elem, attr],
-                }
-            }
-            RelaxError::RecursiveInclude { name, span } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: Some("Remove recursive include reference".to_string()),
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("The resource {name:?} refers to itself recursively"),
-                    code: None,
-                    spans: vec![label],
-                }
-            }
-            RelaxError::IncludedFileMustBeGrammar { span } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: Some("Add a 'grammar' declaration at the top level".to_string()),
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: "Included files must use a top-level 'grammar', not any other pattern element".to_string(),
-                    code: None,
-                    spans: vec![label]
-                }
-            }
-            RelaxError::OverrideMissingFromInclude {
-                override_span,
-                include_span,
-                name,
-            } => {
-                let override_label = codemap_diagnostic::SpanLabel {
-                    span: *override_span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: Some("Either remove this override...".to_string()),
-                };
-                let include_label = codemap_diagnostic::SpanLabel {
-                    span: *include_span,
-                    style: codemap_diagnostic::SpanStyle::Secondary,
-                    label: Some(format!(
-                        "...or add a definition for {name:?} to this grammar"
-                    )),
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!(
-                        "Override {name:?} has no corresponding definition in included grammar"
-                    ),
-                    code: None,
-                    spans: vec![override_label, include_label],
-                }
-            }
-            RelaxError::RestrictionViolation(violation) => {
-                let mut spans = vec![codemap_diagnostic::SpanLabel {
-                    span: violation.span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: None,
-                }];
-                if let Some(span) = violation.other_span {
-                    spans.push(codemap_diagnostic::SpanLabel {
-                        span,
-                        style: codemap_diagnostic::SpanStyle::Secondary,
-                        label: Some("overlaps with this".to_string()),
-                    });
-                }
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("Schema restriction violated: {}", violation.kind),
-                    code: None,
-                    spans,
-                }
-            }
-            RelaxError::TopLevelFollowAnnotation(span) => codemap_diagnostic::Diagnostic {
-                level: codemap_diagnostic::Level::Error,
-                message: "The top-level pattern can't have follow annotations".to_string(),
-                code: None,
-                spans: vec![codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: Some("Remove this annotation".to_string()),
-                }],
-            },
-            RelaxError::ExceptNeedsParentheses(span) => codemap_diagnostic::Diagnostic {
-                level: codemap_diagnostic::Level::Error,
-                message: "Parentheses required around \"-\" expression".to_string(),
-                code: None,
-                spans: vec![codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: Some("Applies to a \"-\" expression".to_string()),
-                }],
-            },
-            RelaxError::Parse(span, kind) => {
-                let message = match kind {
-                    nom::error::ErrorKind::TooLarge => {
-                        "Expression is too deeply nested".to_string()
-                    }
-                    _ => format!("Parse error: {kind:?}"),
-                };
-                let label = codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: None,
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message,
-                    code: None,
-                    spans: vec![label],
-                }
-            }
-            RelaxError::Input(span, err) => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: None,
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: err.to_string(),
-                    code: None,
-                    spans: vec![label],
-                }
-            }
-            RelaxError::NamespacePrefixAlreadyDefined { span, prefix } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: Some("already defined".to_string()),
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("Namespace prefix {prefix:?} is already defined"),
-                    code: None,
-                    spans: vec![label],
-                }
-            }
-            RelaxError::DatatypePrefixAlreadyDefined { span, prefix } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: Some("already defined".to_string()),
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("Datatype prefix {prefix:?} is already defined"),
-                    code: None,
-                    spans: vec![label],
-                }
-            }
-            RelaxError::ReservedBinding { span, problem } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: *span,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                    label: None,
-                };
-                codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: problem.to_string(),
-                    code: None,
-                    spans: vec![label],
-                }
-            }
-        }
-    }
-
     #[inline(never)]
-    fn get_schema(&mut self, name: &Path) -> Result<(Arc<codemap::File>, Rc<Schema>), RelaxError> {
+    fn get_schema(&mut self, name: &Path) -> Result<(Arc<SourceFile>, Rc<Schema>), RelaxError> {
         if let Some((f, s)) = self.loaded.get(name) {
             return Ok((f.clone(), s.clone()));
         }
         let data = self.fs.load(name)?;
         let file = self
-            .codemap
-            .add_file(name.to_string_lossy().to_string(), data);
+            .sources
+            .add(name.to_string_lossy().to_string(), data)
+            .ok_or_else(|| RelaxError::SchemaTooLarge(name.to_path_buf()))?;
         let schema = self.syntax.resolve(name).parse(&file)?;
         let schema = Rc::new(schema);
         self.loaded
@@ -1886,15 +1364,12 @@ impl<FS: Files> Compiler<FS> {
         let file = ctx.file();
         let parent_dir = Path::new(file.name()).parent().unwrap_or(Path::new("."));
         let path = parent_dir.join(inc.uri.as_string_value());
-        let span = ctx
-            .file()
-            .span
-            .subspan(inc.uri.0.start as u64, inc.uri.0.end as u64);
+        let span = ctx.convert_span(&inc.uri.0);
         let (file, s) = self
             .get_schema(&path)
             .map_err(|e| RelaxError::IncludeError(span, Box::new(e)))?;
         // TODO: get the span of the grammar in the file, rather than the span of the whole file
-        let include_span = file.span;
+        let include_span = file.span();
 
         let ns = inherited_namespace(ctx, inc.ns.as_deref(), inc.inherit.as_ref())?;
         let mut inc_ctx = ctx.new_include(span, file, Some(&ns))?;
@@ -2179,10 +1654,7 @@ impl<FS: Files> Compiler<FS> {
         ctx: &mut Context,
         reference: &types::Identifier,
     ) -> Result<model::Pattern, RelaxError> {
-        let span = ctx
-            .file()
-            .span
-            .subspan((reference.0).start as u64, (reference.0).end as u64);
+        let span = ctx.convert_span(&reference.0);
         Ok(Pattern::Ref(
             span,
             reference.1.clone(),
@@ -2194,10 +1666,7 @@ impl<FS: Files> Compiler<FS> {
         ctx: &mut Context,
         reference: &types::Identifier,
     ) -> Result<model::Pattern, RelaxError> {
-        let span = ctx
-            .file()
-            .span
-            .subspan((reference.0).start as u64, (reference.0).end as u64);
+        let span = ctx.convert_span(&reference.0);
         Ok(Pattern::Ref(
             span,
             reference.1.clone(),
@@ -2217,7 +1686,7 @@ impl<FS: Files> Compiler<FS> {
         let (file, s) = self
             .get_schema(&path)
             .map_err(|e| RelaxError::IncludeError(span, Box::new(e)))?;
-        let file_span = file.span;
+        let file_span = file.span();
         let mut inc_ctx = ctx.new_include(span, file, Some(&ns))?;
 
         match &s.pattern_or_grammar {
@@ -2801,7 +2270,7 @@ mod tests {
         let input = Path::new("test.rnc");
         let result = match c.compile(input) {
             Err(e) => {
-                panic!("{}", c.render_diagnostic(&e));
+                panic!("{e}");
             }
             Ok(s) => s,
         };
@@ -2843,7 +2312,7 @@ mod tests {
         let result = match c.compile(input) {
             Ok(s) => s,
             Err(e) => {
-                panic!("{}", c.render_diagnostic(&e));
+                panic!("{e}");
             }
         };
         let start = result.model.start_rule().pattern();
@@ -2910,7 +2379,7 @@ mod tests {
             }
             assert_matches!(err, RelaxError::UndefinedReference { ref identifier, span }
                 if identifier == "missing"
-                    && c.code_map().find_file(span.low()).source_slice(span) == "missing",
+                    && c.sources().text(span) == "missing",
                 "{file}");
         }
     }
@@ -3177,10 +2646,7 @@ mod tests {
             panic!("expected an annotation name error with a declaration span");
         };
         assert_eq!(
-            c.code_map()
-                .look_up_span(declaration)
-                .file
-                .source_slice(declaration),
+            c.sources().text(declaration),
             "namespace r = \"http://relaxng.org/ns/structure/1.0\""
         );
     }
@@ -3375,7 +2841,7 @@ mod tests {
             panic!("expected a restriction violation");
         };
         assert_matches!(v.kind, restrictions::RestrictionKind::AttributeNameOverlap);
-        let line_of = |span: codemap::Span| c.codemap.look_up_span(span).begin.line;
+        let line_of = |span| line_of(&c, span);
         // 0-based lines of the second and first `attribute a`
         assert_eq!(line_of(v.span), 3);
         assert_eq!(line_of(v.other_span.expect("other span")), 2);
@@ -3396,7 +2862,7 @@ mod tests {
             v.kind,
             restrictions::RestrictionKind::InterleaveElementOverlap
         );
-        let line_of = |span: codemap::Span| c.codemap.look_up_span(span).begin.line;
+        let line_of = |span| line_of(&c, span);
         assert_eq!(line_of(v.span), 3);
         assert_eq!(line_of(v.other_span.expect("other span")), 1);
     }
@@ -3412,9 +2878,15 @@ mod tests {
             panic!("expected a restriction violation");
         };
         assert_matches!(v.kind, restrictions::RestrictionKind::InterleaveTextOverlap);
-        let line_of = |span: codemap::Span| c.codemap.look_up_span(span).begin.line;
+        let line_of = |span| line_of(&c, span);
         assert_eq!(line_of(v.span), 1);
         assert_eq!(line_of(v.other_span.expect("other span")), 3);
+    }
+
+    /// The 0-based line that `span` starts on
+    fn line_of<FS: Files>(c: &Compiler<FS>, span: SourceSpan) -> usize {
+        let (file, span) = c.sources().locate(span);
+        file.text()[..span.range().start].matches('\n').count()
     }
 
     fn restriction_violation_line(text: &'static str) -> (restrictions::RestrictionKind, usize) {
@@ -3422,7 +2894,7 @@ mod tests {
         let Err(RelaxError::RestrictionViolation(v)) = c.compile(Path::new("test.rnc")) else {
             panic!("expected a restriction violation");
         };
-        let line = c.codemap.look_up_span(v.span).begin.line;
+        let line = line_of(&c, v.span);
         (v.kind, line)
     }
 

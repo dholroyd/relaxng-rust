@@ -1,4 +1,5 @@
 use crate::model::compiler::Context;
+use crate::source::SourceSpan;
 use crate::syntax::types;
 use crate::syntax::types::DatatypeName;
 use crate::xml_whitespace::{
@@ -1373,27 +1374,60 @@ pub enum XsdDatatypeError {
         facet: FacetError,
     },
     UnsupportedDatatype {
-        span: codemap::Span,
+        span: SourceSpan,
         name: String,
     },
     InvalidValueOfType {
-        span: codemap::Span,
+        span: SourceSpan,
         type_name: &'static str,
     },
 }
 #[derive(Debug)]
 pub enum FacetError {
     ConflictingFacet {
-        span: codemap::Span,
-        other: codemap::Span,
+        span: SourceSpan,
+        other: SourceSpan,
         msg: String,
     },
-    InvalidInt(codemap::Span, String),
-    InvalidFloat(codemap::Span, String),
-    InvalidPattern(codemap::Span, regex::Error),
-    InvalidFacet(codemap::Span, String),
+    InvalidInt(SourceSpan, String),
+    InvalidFloat(SourceSpan, String),
+    InvalidPattern(SourceSpan, regex::Error),
+    InvalidFacet(SourceSpan, String),
     /// A facet value that is not a value of the type it restricts
-    InvalidValue(codemap::Span, String),
+    InvalidValue(SourceSpan, String),
+}
+
+impl fmt::Display for XsdDatatypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            XsdDatatypeError::Facet { type_name, facet } => match facet {
+                FacetError::ConflictingFacet { msg, .. } => {
+                    write!(f, "Conflicting facets for {type_name} type: {msg}")
+                }
+                _ => write!(f, "Problematic facet for {type_name} type: {facet}"),
+            },
+            XsdDatatypeError::UnsupportedDatatype { name, .. } => write!(
+                f,
+                "Unsupported datatype {name:?} for XML Schema datatype library"
+            ),
+            XsdDatatypeError::InvalidValueOfType { type_name, .. } => {
+                write!(f, "Invalid value of type {type_name:?}")
+            }
+        }
+    }
+}
+
+impl fmt::Display for FacetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FacetError::ConflictingFacet { msg, .. } => f.write_str(msg),
+            FacetError::InvalidInt(_, msg) => write!(f, "Invalid integer value: {msg}"),
+            FacetError::InvalidFloat(_, msg) => write!(f, "Invalid floating-point value: {msg}"),
+            FacetError::InvalidPattern(_, err) => write!(f, "Invalid pattern value: {err}"),
+            FacetError::InvalidFacet(_, name) => write!(f, "Invalid facet for type: {name}"),
+            FacetError::InvalidValue(_, msg) => write!(f, "Invalid facet value: {msg}"),
+        }
+    }
 }
 
 impl FacetError {
@@ -3185,14 +3219,16 @@ impl QNameVal {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::source::Sources;
     use crate::syntax::types;
     use assert_matches::assert_matches;
-    use codemap::CodeMap;
 
     #[test]
     fn any_uri_accepts_the_full_xsd_lexical_space() {
-        let mut map = CodeMap::new();
-        let file = map.add_file("main.rnc".to_string(), "just testing".to_string());
+        let mut map = Sources::default();
+        let file = map
+            .add("main.rnc".to_string(), "just testing".to_string())
+            .unwrap();
         let ctx = Context::new(file);
         let c = Compiler;
         let dt = c.any_uri(&ctx, &[]).unwrap();
@@ -3248,8 +3284,10 @@ mod test {
 
     #[test]
     fn it_works() {
-        let mut map = CodeMap::new();
-        let file = map.add_file("main.rnc".to_string(), "just testing".to_string());
+        let mut map = Sources::default();
+        let file = map
+            .add("main.rnc".to_string(), "just testing".to_string())
+            .unwrap();
         let ctx = Context::new(file);
         let c = Compiler;
         let name =
@@ -3278,8 +3316,8 @@ mod test {
 
     // Helper: compile an XSD datatype with no params
     fn compile_no_params(name: &str) -> XsdDatatypes {
-        let mut map = CodeMap::new();
-        let file = map.add_file("test.rnc".to_string(), "test".to_string());
+        let mut map = Sources::default();
+        let file = map.add("test.rnc".to_string(), "test".to_string()).unwrap();
         let ctx = Context::new(file);
         let c = Compiler;
         c.compile(&ctx, &(0..0), name, &[]).unwrap()
@@ -3287,8 +3325,8 @@ mod test {
 
     // Helper: compile an XSD datatype with a single param
     fn compile_one_param(name: &str, param_name: &str, param_value: &str) -> XsdDatatypes {
-        let mut map = CodeMap::new();
-        let file = map.add_file("test.rnc".to_string(), "test".to_string());
+        let mut map = Sources::default();
+        let file = map.add("test.rnc".to_string(), "test".to_string()).unwrap();
         let ctx = Context::new(file);
         let c = Compiler;
         let param = types::Param {
@@ -3928,8 +3966,8 @@ mod test {
     }
 
     fn compile_value(name: &str, value: &str) -> Result<XsdDatatypeValues, XsdDatatypeError> {
-        let mut map = CodeMap::new();
-        let file = map.add_file("test.rnc".to_string(), "test".to_string());
+        let mut map = Sources::default();
+        let file = map.add("test.rnc".to_string(), "test".to_string()).unwrap();
         let ctx = Context::new(file);
         Compiler.compile_value(&ctx, &(0..0), name, value, None, &[])
     }
@@ -4186,8 +4224,8 @@ mod test {
 
     #[test]
     fn facet_values_must_be_in_the_base_value_space() {
-        let mut map = CodeMap::new();
-        let file = map.add_file("test.rnc".to_string(), "test".to_string());
+        let mut map = Sources::default();
+        let file = map.add("test.rnc".to_string(), "test".to_string()).unwrap();
         let ctx = Context::new(file);
         let param = |name: &str, value: &str| types::Param {
             span: 0..0,
@@ -4306,8 +4344,8 @@ mod test {
         type_name: &str,
         params: &[(&str, &str)],
     ) -> Result<XsdDatatypes, XsdDatatypeError> {
-        let mut map = CodeMap::new();
-        let file = map.add_file("test.rnc".to_string(), "test".to_string());
+        let mut map = Sources::default();
+        let file = map.add("test.rnc".to_string(), "test".to_string()).unwrap();
         let ctx = Context::new(file);
         let params: Vec<_> = params
             .iter()

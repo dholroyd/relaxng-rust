@@ -1,4 +1,5 @@
 use crate::model::{Model, PatRef, Pattern};
+use crate::source::SourceSpan;
 use std::collections::HashSet;
 
 /// Lint warnings for patterns that are technically valid but likely unintended.
@@ -7,20 +8,20 @@ pub enum LintWarning {
     /// A Group or Interleave contains NotAllowed, making the whole pattern dead.
     DeadComposite {
         kind: &'static str,
-        span: codemap::Span,
+        span: SourceSpan,
     },
     /// Redundant nesting, e.g. Optional(Optional(x)).
     RedundantWrapping {
         outer: &'static str,
         inner: &'static str,
-        span: codemap::Span,
+        span: SourceSpan,
     },
     /// Datatype facets that the spec allows, but which no value satisfies.
     EmptyDatatype {
         datatype: &'static str,
         min: Option<(&'static str, String)>,
         max: Option<(&'static str, String)>,
-        span: codemap::Span,
+        span: SourceSpan,
     },
 }
 
@@ -130,7 +131,7 @@ impl LintWarning {
 fn check_redundant_wrapping(
     outer: &'static str,
     inner: &Pattern,
-    span: codemap::Span,
+    span: SourceSpan,
     warnings: &mut Vec<LintWarning>,
 ) {
     let inner_name = match inner {
@@ -172,10 +173,8 @@ mod tests {
         Model::new(Vec::new(), PatRef(0))
     }
 
-    fn dummy_span() -> codemap::Span {
-        let mut codemap = codemap::CodeMap::new();
-        let file = codemap.add_file("dummy".to_string(), "x".to_string());
-        file.span
+    fn dummy_span() -> SourceSpan {
+        SourceSpan::dummy()
     }
 
     fn empty() -> Pattern {

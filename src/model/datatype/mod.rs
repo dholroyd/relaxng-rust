@@ -1,4 +1,5 @@
 use crate::model::compiler::Context;
+use crate::source::SourceSpan;
 use crate::syntax::types;
 use crate::syntax::types::{DatatypeName, NamespacedName};
 
@@ -144,12 +145,21 @@ impl Datatype for Datatypes {
 }
 #[derive(Debug)]
 pub enum Errors {
-    UnsupportedDatatypeLibrary {
-        span: codemap::Span,
-        namespace: String,
-    },
+    UnsupportedDatatypeLibrary { span: SourceSpan, namespace: String },
     Relax(relax::Error),
     Xsd(xsd::XsdDatatypeError),
+}
+
+impl std::fmt::Display for Errors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Errors::UnsupportedDatatypeLibrary { namespace, .. } => {
+                write!(f, "Unsupported datatype library namespace {namespace:?}")
+            }
+            Errors::Relax(err) => err.fmt(f),
+            Errors::Xsd(err) => err.fmt(f),
+        }
+    }
 }
 
 #[derive(Default)]

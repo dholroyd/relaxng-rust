@@ -1820,7 +1820,7 @@ mod tests {
             let result = match c.compile(input) {
                 Ok(r) => r,
                 Err(e) => {
-                    panic!("{}", c.render_diagnostic(&e));
+                    panic!("{e}");
                 }
             };
             Fixture {
@@ -1892,7 +1892,7 @@ mod tests {
         let result = match c.compile(input) {
             Ok(r) => r,
             Err(e) => {
-                panic!("{}", c.render_diagnostic(&e));
+                panic!("{e}");
             }
         };
 

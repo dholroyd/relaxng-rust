@@ -24,23 +24,35 @@ pub enum Error {
     Todo(&'static str),
 }
 
-impl Error {
-    /// The message to report for an [`Error::UnexpectedChar`]
-    pub(crate) fn unexpected_char_message(ch: char, at_start: bool, what: &str) -> String {
-        let pos = if at_start { "at start of" } else { "in" };
-        // escape_debug() shows whitespace, controls and combining marks as escapes, which
-        // identify the character better than the character itself would
-        let quoted: String = ch.escape_debug().collect();
-        if ch.is_ascii() || quoted.len() != ch.len_utf8() {
-            format!("Unexpected character '{quoted}' {pos} {what}")
-        } else {
-            format!(
-                "Unexpected character '{ch}' (U+{:04X}) {pos} {what}",
-                ch as u32
-            )
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Expected(_, msg) => write!(f, "Expected: {msg}"),
+            Error::Unexpected(_, msg) => f.write_str(msg),
+            Error::UnexpectedChar {
+                ch, at_start, what, ..
+            } => {
+                let pos = if *at_start { "at start of" } else { "in" };
+                // escape_debug() shows whitespace, controls and combining marks as escapes, which
+                // identify the character better than the character itself would
+                let quoted: String = ch.escape_debug().collect();
+                if ch.is_ascii() || quoted.len() != ch.len_utf8() {
+                    write!(f, "Unexpected character '{quoted}' {pos} {what}")
+                } else {
+                    let code_point = *ch as u32;
+                    write!(
+                        f,
+                        "Unexpected character '{ch}' (U+{code_point:04X}) {pos} {what}"
+                    )
+                }
+            }
+            Error::Xml(_, msg) => write!(f, "XML parsing error: {msg}"),
+            Error::Todo(what) => write!(f, "Not supported: {what}"),
         }
     }
 }
+
+impl std::error::Error for Error {}
 
 pub fn parse(text: &str) -> Result<Schema> {
     let doc = roxmltree::Document::parse_with_options(
@@ -1588,17 +1600,9 @@ mod tests {
     fn unexpected_char(xml: &str) -> (&str, String) {
         let doc = roxmltree::Document::parse(xml).expect("Parsing XML");
         match super::pattern(doc.root_element()) {
-            Err(super::Error::UnexpectedChar {
-                span,
-                ch,
-                at_start,
-                what,
-            }) => (
-                xml.get(span.clone()).unwrap_or_else(|| {
-                    panic!("span {span:?} is not on char boundaries of {xml:?}")
-                }),
-                super::Error::unexpected_char_message(ch, at_start, what),
-            ),
+            Err(ref e @ super::Error::UnexpectedChar { ref span, .. }) => {
+                (&xml[span.clone()], e.to_string())
+            }
             other => panic!("Expected an UnexpectedChar error, got {other:?}"),
         }
     }

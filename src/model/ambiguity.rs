@@ -6,6 +6,7 @@
 
 use crate::model::restrictions;
 use crate::model::{Model, NameClass, PatRef, Pattern};
+use crate::source::SourceSpan;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
@@ -516,7 +517,7 @@ fn bisimulation_blocks(
 /// Elements are stored in LabelId order, so elements[i] has label LabelId(i).
 struct ElementInfo {
     name_class: NameClass,
-    span: codemap::Span,
+    span: SourceSpan,
 }
 
 /// Walk the pattern tree and enumerate all Element patterns, assigning each a unique LabelId.
@@ -1068,7 +1069,7 @@ pub enum AmbiguityKind {
     /// multiple valid interpretations of some document instances.
     AmbiguousGrammar {
         /// Pairs of element spans that are in the ambiguous relation
-        ambiguous_pairs: Vec<(codemap::Span, codemap::Span)>,
+        ambiguous_pairs: Vec<(SourceSpan, SourceSpan)>,
     },
 }
 
@@ -1283,10 +1284,8 @@ mod tests {
     }
 
     /// A placeholder source location for hand-built patterns
-    fn sp() -> codemap::Span {
-        codemap::CodeMap::new()
-            .add_file("test".to_string(), String::new())
-            .span
+    fn sp() -> SourceSpan {
+        SourceSpan::dummy()
     }
 
     // -- NFA operation tests --

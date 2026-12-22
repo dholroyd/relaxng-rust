@@ -1,3 +1,4 @@
+use crate::source::SourceSpan;
 use crate::validator::nameclass::{describe_datatype, describe_datatype_value, describe_nameclass};
 use crate::validator::schema::{Pat, PatternStore};
 use std::cell::Cell;
@@ -11,7 +12,7 @@ pub struct TrackablePattern {
     /// Human-readable name or description.
     pub name: String,
     /// Source spans where this pattern was defined.
-    pub spans: Vec<codemap::Span>,
+    pub spans: Vec<SourceSpan>,
 }
 
 /// Coverage report tracking which schema patterns were exercised during validation.

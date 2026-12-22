@@ -1817,14 +1817,14 @@ mod tests {
             }
             let mut c = Compiler::new(FS(schema.to_string()), Syntax::Compact);
             let input = Path::new("main.rnc");
-            let schema = match c.compile(input) {
-                Ok(s) => s,
+            let result = match c.compile(input) {
+                Ok(r) => r,
                 Err(e) => {
                     panic!("{}", c.render_diagnostic(&e));
                 }
             };
             Fixture {
-                schema: Schema::new(&schema.model).unwrap(),
+                schema: Schema::new(&result.model).unwrap(),
             }
         }
 
@@ -1889,14 +1889,14 @@ mod tests {
         }
         let mut c = Compiler::new(FS(schema.to_string()), Syntax::Compact);
         let input = Path::new("main.rnc");
-        let schema = match c.compile(input) {
-            Ok(s) => s,
+        let result = match c.compile(input) {
+            Ok(r) => r,
             Err(e) => {
                 panic!("{}", c.render_diagnostic(&e));
             }
         };
 
-        let compiled = Schema::new(&schema.model).unwrap();
+        let compiled = Schema::new(&result.model).unwrap();
         let mut v = Case::new(&compiled);
         println!("====");
         v.engine.store.d(v.engine.current_step).unwrap();

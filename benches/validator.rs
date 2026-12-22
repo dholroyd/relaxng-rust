@@ -21,7 +21,7 @@ impl Files for InMemoryFiles {
     }
 }
 
-fn compile_schema() -> Model {
+fn compile_model() -> Model {
     let mut resources = HashMap::new();
     resources.insert("schema.rnc".to_string(), SCHEMA.to_string());
     let mut compiler = Compiler::new(InMemoryFiles(resources), Syntax::Compact);
@@ -31,26 +31,26 @@ fn compile_schema() -> Model {
         .model
 }
 
-fn validate(schema: &Model, doc: &str) {
-    let compiled = Schema::new(schema).unwrap();
-    let mut v = Validator::new(&compiled, |_: &_, err| panic!("Validation error: {err:?}"));
+fn validate(model: &Model, doc: &str) {
+    let schema = Schema::new(model).unwrap();
+    let mut v = Validator::new(&schema, |_: &_, err| panic!("Validation error: {err:?}"));
     validate_slice(&mut v, doc.as_bytes()).unwrap();
 }
 
 fn bench_compile(c: &mut Criterion) {
     c.bench_function("compile_schema", |b| {
-        b.iter(compile_schema);
+        b.iter(compile_model);
     });
 }
 
 fn bench_validate(c: &mut Criterion) {
-    let schema = compile_schema();
+    let model = compile_model();
 
     let mut group = c.benchmark_group("validate");
     for sections in [5, 20, 50] {
         let doc = make_document(sections);
         group.bench_with_input(BenchmarkId::from_parameter(sections), &doc, |b, doc| {
-            b.iter(|| validate(&schema, doc));
+            b.iter(|| validate(&model, doc));
         });
     }
     group.finish();

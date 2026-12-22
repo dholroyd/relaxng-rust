@@ -31,7 +31,7 @@ impl Files for InMemoryFiles {
     }
 }
 
-fn compile_schema() -> Model {
+fn compile_model() -> Model {
     let mut resources = HashMap::new();
     resources.insert("schema.rnc".to_string(), SCHEMA.to_string());
     let mut compiler = Compiler::new(InMemoryFiles(resources), Syntax::Compact);
@@ -43,20 +43,20 @@ fn compile_schema() -> Model {
 
 /// Setup for the `validate` benchmarks, which runs outside the measured region.
 fn setup_validate(sections: usize) -> (Model, String) {
-    (compile_schema(), make_document(sections))
+    (compile_model(), make_document(sections))
 }
 
 #[library_benchmark]
 fn compile() -> Model {
-    black_box(compile_schema())
+    black_box(compile_model())
 }
 
 #[library_benchmark]
 #[bench::sections_5(setup_validate(5))]
 #[bench::sections_50(setup_validate(50))]
-fn validate((schema, doc): (Model, String)) {
-    let compiled = Schema::new(&schema).unwrap();
-    let mut v = Validator::new(&compiled, |_: &_, err| panic!("Validation error: {err:?}"));
+fn validate((model, doc): (Model, String)) {
+    let schema = Schema::new(&model).unwrap();
+    let mut v = Validator::new(&schema, |_: &_, err| panic!("Validation error: {err:?}"));
     validate_slice(&mut v, black_box(doc.as_bytes())).unwrap();
 }
 

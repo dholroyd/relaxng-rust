@@ -169,8 +169,8 @@ fn run_test(test_case: TestCase) -> Result<(), Failed> {
             let compiled = Schema::new(&result.model).unwrap();
             for (i, doc) in valid.iter().enumerate() {
                 let mut errors = vec![];
-                let mut v = Validator::new(&compiled, |_: &_, err| {
-                    errors.push(err);
+                let mut v = Validator::new(&compiled, |err: relaxng::validator::Error<'_>| {
+                    errors.push(err.to_string());
                 });
                 let rejected = validate_slice(&mut v, doc.as_bytes()).is_err();
                 drop(v);
@@ -186,7 +186,7 @@ fn run_test(test_case: TestCase) -> Result<(), Failed> {
             }
 
             for (i, doc) in invalid.iter().enumerate() {
-                let mut v = Validator::new(&compiled, |_: &_, _| {});
+                let mut v = Validator::new(&compiled, |_: relaxng::validator::Error<'_>| {});
                 if validate_slice(&mut v, doc.as_bytes()).is_ok() {
                     let schema = resources.get("correct.rng").unwrap();
                     return Err(format!(

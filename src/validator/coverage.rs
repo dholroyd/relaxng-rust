@@ -1,5 +1,5 @@
 use crate::source::SourceSpan;
-use crate::validator::nameclass::{describe_datatype, describe_datatype_value, describe_nameclass};
+use crate::validator::nameclass::{describe_datatype, describe_datatype_value};
 use crate::validator::schema::{Pat, PatternStore};
 use std::cell::Cell;
 
@@ -75,16 +75,8 @@ impl PatternStore<'_> {
                 continue;
             }
             let (kind, name) = match pat {
-                Pat::Element(nc, _) => {
-                    let mut desc = String::new();
-                    describe_nameclass(self.name_class(*nc), &mut desc);
-                    ("Element", desc)
-                }
-                Pat::Attribute(nc, _) => {
-                    let mut desc = String::new();
-                    describe_nameclass(self.name_class(*nc), &mut desc);
-                    ("Attribute", desc)
-                }
+                Pat::Element(nc, _) => ("Element", self.name_class(*nc).to_string()),
+                Pat::Attribute(nc, _) => ("Attribute", self.name_class(*nc).to_string()),
                 Pat::Datatype(dt) => ("Datatype", describe_datatype(self.datatype(*dt))),
                 Pat::DatatypeValue(dt) => (
                     "DatatypeValue",

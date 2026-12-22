@@ -44,7 +44,8 @@ fn is_valid_any_uri(value: &str) -> bool {
 
 mod uri;
 mod violation;
-pub(crate) use violation::{BYTE_COUNT, CHARACTER_COUNT, ITEM_COUNT, Violation};
+pub use violation::LengthUnit;
+pub(crate) use violation::Violation;
 
 pub(crate) const NAMESPACE_URI: &str = "http://www.w3.org/2001/XMLSchema-datatypes";
 
@@ -1090,7 +1091,7 @@ impl XsdDatatypes {
             if items.is_empty() || !items.iter().all(|i| item_valid(i)) {
                 return Err(Violation::Lexical);
             }
-            len.check_count(items.len(), ITEM_COUNT)?;
+            len.check_count(items.len(), LengthUnit::Items)?;
             Ok(XsdValue::List(items))
         }
         /// An integer in the lexical space, if it also satisfies the totalDigits facet
@@ -1229,12 +1230,12 @@ impl XsdDatatypes {
             },
             XsdDatatypes::HexBinary(len, _) => {
                 let bytes = parse_hex(s).ok_or(Violation::Lexical)?;
-                len.check_count(bytes.len(), BYTE_COUNT)?;
+                len.check_count(bytes.len(), LengthUnit::Bytes)?;
                 Ok(XsdValue::Binary(bytes))
             }
             XsdDatatypes::Base64Binary(len, _) => {
                 let bytes = parse_base64(s).ok_or(Violation::Lexical)?;
-                len.check_count(bytes.len(), BYTE_COUNT)?;
+                len.check_count(bytes.len(), LengthUnit::Bytes)?;
                 Ok(XsdValue::Binary(bytes))
             }
             XsdDatatypes::Duration(min_max, _) => {
@@ -1478,12 +1479,11 @@ impl LengthFacet {
         if let LengthFacet::Unbounded = self {
             return Ok(());
         }
-        self.check_count(value.chars().count(), CHARACTER_COUNT)
+        self.check_count(value.chars().count(), LengthUnit::Characters)
     }
 
-    /// Checks a length in whatever unit the datatype measures it in, which `unit` names, as one
-    /// of [`CHARACTER_COUNT`], [`ITEM_COUNT`] or [`BYTE_COUNT`]
-    fn check_count(&self, actual: usize, unit: &'static str) -> Result<(), Violation<'static>> {
+    /// Checks a length in whatever unit the datatype measures it in.
+    fn check_count(&self, actual: usize, unit: LengthUnit) -> Result<(), Violation<'static>> {
         let valid = match self {
             LengthFacet::Unbounded => true,
             LengthFacet::MinLength(min) => *min <= actual,

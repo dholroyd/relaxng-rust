@@ -145,45 +145,6 @@ impl NameMatcher {
     }
 }
 
-pub(crate) fn describe_nameclass(nc: &NameClass, desc: &mut String) {
-    match nc {
-        NameClass::Named {
-            namespace_uri,
-            name,
-        } => {
-            if !namespace_uri.is_empty() {
-                desc.push('{');
-                desc.push_str(namespace_uri);
-                desc.push('}');
-            }
-            desc.push_str(name);
-        }
-        NameClass::NsName {
-            namespace_uri,
-            except,
-        } => {
-            desc.push_str(namespace_uri);
-            desc.push_str(":*");
-            if let Some(except) = except {
-                desc.push('-');
-                describe_nameclass(except, desc);
-            }
-        }
-        NameClass::AnyName { except } => {
-            desc.push('*');
-            if let Some(except) = except {
-                desc.push('-');
-                describe_nameclass(except, desc);
-            }
-        }
-        NameClass::Alt { a, b } => {
-            describe_nameclass(a, desc);
-            desc.push('|');
-            describe_nameclass(b, desc);
-        }
-    }
-}
-
 pub(crate) fn describe_datatype(dt: &datatype::Datatypes) -> String {
     match dt {
         datatype::Datatypes::Relax(r) => match r {

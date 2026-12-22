@@ -212,13 +212,31 @@ impl fmt::Display for InputError {
 
 impl std::error::Error for InputError {}
 
+/// Why schema text could not be parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxError(ErrorKind);
+
+impl fmt::Display for SyntaxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            ErrorKind::TooLarge => f.write_str("Expression is too deeply nested"),
+            kind => write!(f, "Parse error: {kind:?}"),
+        }
+    }
+}
+
+impl std::error::Error for SyntaxError {}
+
 /// Error from [`parse`].
 #[derive(Debug)]
 pub enum CompactError {
     /// The source text was rejected before tokenisation.
     Input(InputError),
     /// The text could not be parsed.  The span is in original source offsets.
-    Syntax { span: Range<usize>, kind: ErrorKind },
+    Syntax {
+        span: Range<usize>,
+        kind: SyntaxError,
+    },
     /// An operator applied to a `-` (except) expression without parentheses; the span is that of
     /// the operator.
     ExceptNeedsParentheses { span: Range<usize> },
@@ -381,12 +399,12 @@ pub fn parse(source: &str) -> Result<Schema, CompactError> {
             let end = input.location_offset() + input.fragment().len();
             CompactError::Syntax {
                 span: original_offset(&input)..input.extra.original(end),
-                kind,
+                kind: SyntaxError(kind),
             }
         }
         nom::Err::Incomplete(_) => CompactError::Syntax {
             span: source.len()..source.len(),
-            kind: ErrorKind::Eof,
+            kind: SyntaxError(ErrorKind::Eof),
         },
     })
 }

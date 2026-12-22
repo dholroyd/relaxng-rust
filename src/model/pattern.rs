@@ -178,6 +178,34 @@ impl NameClass {
     }
 }
 
+/// Writes names as `{uri}local`, with `*` as a wildcard.
+impl std::fmt::Display for NameClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NameClass::Named {
+                namespace_uri,
+                name,
+            } if namespace_uri.is_empty() => f.write_str(name),
+            NameClass::Named {
+                namespace_uri,
+                name,
+            } => write!(f, "{{{namespace_uri}}}{name}"),
+            NameClass::NsName {
+                namespace_uri,
+                except,
+            } => {
+                write!(f, "{namespace_uri}:*")?;
+                except.iter().try_for_each(|e| write!(f, "-{e}"))
+            }
+            NameClass::AnyName { except } => {
+                f.write_str("*")?;
+                except.iter().try_for_each(|e| write!(f, "-{e}"))
+            }
+            NameClass::Alt { a, b } => write!(f, "{a}|{b}"),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub struct Param {
     pub span: crate::syntax::types::Span,

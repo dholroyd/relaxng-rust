@@ -4,210 +4,50 @@
 
 mod coverage;
 mod derivative;
+mod error;
 mod explain;
 mod infoset;
 mod nameclass;
 mod schema;
 
+use crate::source::Span;
 use crate::xml_whitespace::is_all_xml_whitespace;
-use foldhash::{HashSet, HashSetExt};
-use std::ops::Range;
-use xml_syntax_reader::Span;
+use xml_syntax_reader::Span as ReaderSpan;
 
 pub use coverage::{CoverageReport, TrackablePattern};
+pub use error::{
+    Comparison, Construct, Error, ErrorKind, Event, Expected, InvalidValue, LengthBound,
+    LengthUnit, Limit, NotAllowed, Reason, Rejection, SyntaxError, Unsupported, ValueKind,
+    Violation, XmlError,
+};
 pub use schema::{Schema, SchemaError};
 
-use infoset::{Failure, Handler, NamespaceScope, StartElement};
-use nameclass::*;
+use infoset::{Failure, Handler, NamespaceScope, StartElement, to_span};
 use schema::*;
 
-/// `kind` of a [`ValidatorError::InvalidValue`]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ValueKind {
-    Text,
-    Attribute,
-}
-
-#[derive(Debug)]
-pub enum ValidatorError {
-    /// XML well-formedness error from the parser.
-    Xml(xml_syntax_reader::Error),
-    /// The XML construct at the given span is not allowed by the schema.
-    NotAllowed {
-        span: Range<u64>,
-        kind: &'static str,
-        /// What the schema would have accepted at this point, used by
-        /// [`Explainer::diagnostic`].
-        expected: Expected,
-    },
-    InvalidValue {
-        span: Range<u64>,
-        kind: ValueKind,
-        /// value with entity and character references expanded
-        value: String,
-        expected: Expected,
-    },
-    UndefinedNamespacePrefix {
-        prefix: String,
-        span: Range<u64>,
-    },
-    /// A reference to an entity other than the predefined ones. Entities declared in a DTD are
-    /// not supported.
-    UndefinedEntity {
-        name: String,
-        span: Range<u64>,
-    },
-    InvalidOrUnclosedEntity {
-        span: Range<u64>,
-    },
-    /// A character that XML does not allow appears literally in content.
-    IllegalChar {
-        span: Range<u64>,
-        code_point: u32,
-        kind: &'static str,
-    },
-    /// A character reference to a code point that XML does not allow, such as `&#0;`.
-    IllegalCharRef {
-        span: Range<u64>,
-        code_point: u32,
-    },
-    /// An element or attribute name is not a valid XML Name.
-    InvalidName {
-        span: Range<u64>,
-        kind: &'static str,
-    },
-    /// Duplicate attribute on the same element.
-    DuplicateAttribute {
-        span: Range<u64>,
-    },
-    /// An end tag whose name differs from that of the open element, or that closes no element.
-    MismatchedEndTag {
-        span: Range<u64>,
-        /// The name of the open element's start tag, if any element is open.
-        start: Option<Range<u64>>,
-    },
-    /// The input ended inside an element. `span` is that of the innermost open element's
-    /// start-tag name.
-    UnclosedElement {
-        span: Range<u64>,
-    },
-    /// The document has no root element.
-    MissingRootElement,
-    /// Something other than a comment, processing instruction or whitespace before or after the
-    /// root element.
-    OutsideRootElement {
-        span: Range<u64>,
-        kind: &'static str,
-    },
-    /// The XML declaration names a version other than 1.x. `span` is that of the declaration.
-    UnsupportedXmlVersion {
-        version: String,
-        span: Range<u64>,
-    },
-    /// An XML declaration that is not at the very start of the document.
-    MisplacedXmlDeclaration {
-        span: Range<u64>,
-    },
-    /// A second DOCTYPE declaration. `span` runs from its `<!` to the end of its root element
-    /// name, and `first` likewise for the first DOCTYPE declaration.
-    DuplicateDoctype {
-        span: Range<u64>,
-        first: Range<u64>,
-    },
-    /// A DOCTYPE declaration within or after the root element. `span` runs from its `<!` to the
-    /// end of its root element name.
-    MisplacedDoctype {
-        span: Range<u64>,
-    },
-    /// Too many attributes on a single element.
-    TooManyAttributes {
-        span: Range<u64>,
-    },
-    /// An attribute value is too long. `span` is that of the attribute's name.
-    AttributeValueTooLong {
-        span: Range<u64>,
-    },
-    /// Elements are nested too deeply. `span` is that of the name of the first element beyond
-    /// the limit.
-    ElementTooDeep {
-        span: Range<u64>,
-    },
-    /// Bytes that should be UTF-8 (e.g. a namespace prefix) were not valid UTF-8.
-    InvalidUtf8 {
-        span: Range<u64>,
-        kind: &'static str,
-    },
-    /// The document is in an encoding other than UTF-8, the only one supported. `span` is that
-    /// of the byte order mark or first character from which a UTF-16 or UTF-32 encoding was
-    /// detected, or of the `<?xml` starting the XML declaration that names the encoding.
-    UnsupportedEncoding {
-        encoding: String,
-        span: Range<u64>,
-    },
-    TextBufferOverflow,
-    /// Validating the document needed more patterns, derived from the schema's own, than the
-    /// pattern table can hold.  The document's validity is unknown.
-    TooManyDerivedPatterns,
-}
-
-impl ValidatorError {
-    /// Whether validation can continue past this error. Schema errors are recoverable; errors
-    /// that leave the parser or element stack in an unknown state are not.
-    fn is_recoverable(&self) -> bool {
-        matches!(
-            self,
-            ValidatorError::NotAllowed { .. }
-                | ValidatorError::InvalidValue { .. }
-                | ValidatorError::InvalidName { .. }
-        )
-    }
-}
-
-/// The schema position at which a [`ValidatorError::NotAllowed`] occurred, captured when the
-/// error is found because error recovery may move the validator on before it is reported.
-#[derive(Debug, Clone, Copy)]
-pub struct Expected(PatId);
-
-/// Returned when at least one error was passed to the sink.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Invalid;
-
-impl std::fmt::Display for Invalid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "document is not valid")
-    }
-}
-
-impl std::error::Error for Invalid {}
+/// The most text, in bytes, that is buffered to check against a datatype.
+const MAX_TEXT_BUFFER: usize = 1024 * 1024;
 
 /// Why [`validate_reader`] failed.
 #[derive(Debug)]
 pub enum ReadError {
-    /// The document is not valid; the errors have been passed to the sink.
-    Invalid,
+    /// The document was read, but not accepted.
+    Rejected(Rejection),
     /// Reading the document failed.
     Io(std::io::Error),
-    /// A single XML construct, such as a tag, was larger than the read buffer.
-    BufferTooSmall { capacity: usize },
 }
 
-impl From<Invalid> for ReadError {
-    fn from(_: Invalid) -> Self {
-        ReadError::Invalid
+impl From<Rejection> for ReadError {
+    fn from(r: Rejection) -> Self {
+        ReadError::Rejected(r)
     }
 }
 
 impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ReadError::Invalid => Invalid.fmt(f),
+            ReadError::Rejected(r) => r.fmt(f),
             ReadError::Io(e) => write!(f, "I/O error: {e}"),
-            ReadError::BufferTooSmall { capacity } => {
-                write!(
-                    f,
-                    "XML construct larger than the {capacity}-byte read buffer"
-                )
-            }
         }
     }
 }
@@ -215,205 +55,65 @@ impl std::fmt::Display for ReadError {
 impl std::error::Error for ReadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            ReadError::Rejected(_) => None,
             ReadError::Io(e) => Some(e),
-            _ => None,
         }
     }
 }
 
-impl std::fmt::Display for ValidatorError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ValidatorError::Xml(e) => f.write_str(&xml_error_message(&e.kind)),
-            ValidatorError::NotAllowed { kind, .. } => write!(f, "{kind} not expected here"),
-            ValidatorError::InvalidValue { kind: of, .. } => match of {
-                ValueKind::Text => write!(f, "text content is not valid"),
-                ValueKind::Attribute => write!(f, "attribute value is not valid"),
-            },
-            ValidatorError::UndefinedNamespacePrefix { prefix, .. } => {
-                write!(f, "The prefix \"{prefix}\" is not defined")
-            }
-            ValidatorError::UndefinedEntity { name, .. } => {
-                write!(f, "The entity &{name}; is not defined")
-            }
-            ValidatorError::InvalidOrUnclosedEntity { .. } => {
-                write!(f, "Invalid or unclosed entity reference")
-            }
-            ValidatorError::IllegalChar {
-                code_point, kind, ..
-            } => {
-                write!(
-                    f,
-                    "{kind} contains U+{code_point:04X}, which is not a legal XML character"
-                )
-            }
-            ValidatorError::IllegalCharRef { code_point, .. } => {
-                write!(
-                    f,
-                    "character reference to U+{code_point:04X}, which is not a legal XML character"
-                )
-            }
-            ValidatorError::InvalidName { kind, .. } => {
-                write!(f, "{kind} name is not a valid XML Name")
-            }
-            ValidatorError::DuplicateAttribute { .. } => {
-                write!(f, "duplicate attribute")
-            }
-            ValidatorError::MismatchedEndTag { start: Some(_), .. } => {
-                write!(f, "end tag does not match the start tag")
-            }
-            ValidatorError::MismatchedEndTag { start: None, .. } => {
-                write!(f, "end tag has no matching start tag")
-            }
-            ValidatorError::UnclosedElement { .. } => {
-                write!(f, "element is not closed")
-            }
-            ValidatorError::MissingRootElement => {
-                write!(f, "document has no root element")
-            }
-            ValidatorError::OutsideRootElement { kind, .. } => {
-                write!(f, "{kind} not allowed outside the root element")
-            }
-            ValidatorError::UnsupportedXmlVersion { version, .. } => {
-                write!(f, "unsupported XML version {version:?}")
-            }
-            ValidatorError::MisplacedXmlDeclaration { .. } => {
-                write!(
-                    f,
-                    "XML declaration is only allowed at the start of the document"
-                )
-            }
-            ValidatorError::DuplicateDoctype { .. } => {
-                write!(f, "only one DOCTYPE declaration is allowed")
-            }
-            ValidatorError::MisplacedDoctype { .. } => {
-                write!(f, "DOCTYPE declaration must come before the root element")
-            }
-            ValidatorError::TooManyAttributes { .. } => {
-                write!(f, "too many attributes on element (limit: 256)")
-            }
-            ValidatorError::AttributeValueTooLong { .. } => {
-                write!(
-                    f,
-                    "attribute value too long (limit: {} bytes)",
-                    infoset::MAX_ATTRIBUTE_VALUE
-                )
-            }
-            ValidatorError::ElementTooDeep { .. } => {
-                write!(
-                    f,
-                    "elements nested too deeply (limit: {})",
-                    infoset::MAX_ELEMENT_DEPTH
-                )
-            }
-            ValidatorError::InvalidUtf8 { kind, .. } => {
-                write!(f, "{kind} contains invalid UTF-8")
-            }
-            ValidatorError::UnsupportedEncoding { encoding, .. } => {
-                write!(
-                    f,
-                    "unsupported encoding {encoding:?}; only UTF-8 is supported"
-                )
-            }
-            ValidatorError::TextBufferOverflow => {
-                write!(f, "Text content exceeds maximum buffer size")
-            }
-            ValidatorError::TooManyDerivedPatterns => {
-                write!(
-                    f,
-                    "too many patterns derived while validating (limit: {})",
-                    schema::MAX_PATTERNS
-                )
-            }
+/// An error that validation recovers from, before it is passed to the sink.
+struct Recoverable<'e> {
+    span: Span,
+    problem: Problem<'e>,
+}
+
+enum Problem<'e> {
+    NotAllowed {
+        event: Event,
+        expected: PatId,
+    },
+    InvalidValue {
+        kind: ValueKind,
+        value: &'e str,
+        expected: PatId,
+    },
+    InvalidName(Construct),
+}
+
+impl Recoverable<'_> {
+    fn set_expected(&mut self, position: PatId) {
+        if let Problem::NotAllowed { expected, .. } = &mut self.problem {
+            *expected = position;
         }
     }
 }
 
-impl From<infoset::Error> for ValidatorError {
-    fn from(e: infoset::Error) -> Self {
-        match e {
-            infoset::Error::Xml(e) => ValidatorError::Xml(e),
-            infoset::Error::UndefinedNamespacePrefix { prefix, span } => {
-                ValidatorError::UndefinedNamespacePrefix { prefix, span }
-            }
-            infoset::Error::UndefinedEntity { name, span } => {
-                ValidatorError::UndefinedEntity { name, span }
-            }
-            infoset::Error::InvalidOrUnclosedEntity { span } => {
-                ValidatorError::InvalidOrUnclosedEntity { span }
-            }
-            infoset::Error::IllegalChar {
-                span,
-                code_point,
-                kind,
-            } => ValidatorError::IllegalChar {
-                span,
-                code_point,
-                kind,
-            },
-            infoset::Error::IllegalCharRef { span, code_point } => {
-                ValidatorError::IllegalCharRef { span, code_point }
-            }
-            infoset::Error::InvalidName { span, kind } => {
-                ValidatorError::InvalidName { span, kind }
-            }
-            infoset::Error::DuplicateAttribute { span } => {
-                ValidatorError::DuplicateAttribute { span }
-            }
-            infoset::Error::MismatchedEndTag { span, start } => {
-                ValidatorError::MismatchedEndTag { span, start }
-            }
-            infoset::Error::UnclosedElement { span } => ValidatorError::UnclosedElement { span },
-            infoset::Error::MissingRootElement => ValidatorError::MissingRootElement,
-            infoset::Error::OutsideRootElement { span, kind } => {
-                ValidatorError::OutsideRootElement { span, kind }
-            }
-            infoset::Error::UnsupportedXmlVersion { version, span } => {
-                ValidatorError::UnsupportedXmlVersion { version, span }
-            }
-            infoset::Error::MisplacedXmlDeclaration { span } => {
-                ValidatorError::MisplacedXmlDeclaration { span }
-            }
-            infoset::Error::DuplicateDoctype { span, first } => {
-                ValidatorError::DuplicateDoctype { span, first }
-            }
-            infoset::Error::MisplacedDoctype { span } => ValidatorError::MisplacedDoctype { span },
-            infoset::Error::TooManyAttributes { span } => {
-                ValidatorError::TooManyAttributes { span }
-            }
-            infoset::Error::AttributeValueTooLong { span } => {
-                ValidatorError::AttributeValueTooLong { span }
-            }
-            infoset::Error::ElementTooDeep { span } => ValidatorError::ElementTooDeep { span },
-            infoset::Error::InvalidUtf8 { span, kind } => {
-                ValidatorError::InvalidUtf8 { span, kind }
-            }
-            infoset::Error::UnsupportedEncoding { encoding, span } => {
-                ValidatorError::UnsupportedEncoding { encoding, span }
-            }
-        }
-    }
+/// A limit was reached, which stops validation.
+struct LimitReached {
+    span: Span,
+    limit: Limit,
 }
 
-impl From<Overflow> for ValidatorError {
-    fn from(_: Overflow) -> Self {
-        ValidatorError::TooManyDerivedPatterns
+fn too_many_patterns(span: Span) -> impl Fn(Overflow) -> LimitReached {
+    move |Overflow| LimitReached {
+        span,
+        limit: Limit::TooManyPatterns,
     }
 }
 
 /// The outcome of a failed attempt to close an element's start tag (see
 /// [`Engine::close_element_start`]).
-struct CloseStartError {
-    error: ValidatorError,
+struct CloseStartError<'e> {
+    error: Recoverable<'e>,
     /// A position to continue validating from despite the error, when a sound one exists.
     /// `None` means the caller must leave its current position untouched.
     recovery: Option<PatId>,
 }
 
-impl CloseStartError {
+impl<'e> CloseStartError<'e> {
     /// An error with no recovery position — the caller must leave its current position
     /// untouched.
-    fn unrecoverable(error: ValidatorError) -> Self {
+    fn unrecoverable(error: Recoverable<'e>) -> Self {
         CloseStartError {
             error,
             recovery: None,
@@ -421,22 +121,12 @@ impl CloseStartError {
     }
 }
 
-/// Receives each error found while validating. The [`Explainer`] argument lets the sink render
-/// details, such as [`Explainer::diagnostic`], only when it wants them.
+/// Receives each error found while validating.
 ///
-/// To stop validating once an error has been found, check [`Validator::is_invalid`] between
+/// To stop validating once an error has been found, check [`Validator::rejection`] between
 /// buffers.
-pub trait Sink: FnMut(&Explainer<'_>, ValidatorError) {}
-impl<F> Sink for F where F: FnMut(&Explainer<'_>, ValidatorError) {}
-
-/// Renders details of a [`ValidatorError`] that are costly to produce, using the schema the
-/// error was found against.
-pub struct Explainer<'a> {
-    store: &'a PatternStore<'a>,
-    /// Namespaces in scope at the error, for diagnostics that need them.  Always present for
-    /// errors that validation recovers from; never for fatal ones (see `Engine::fail`).
-    ns: Option<&'a NamespaceScope<'a>>,
-}
+pub trait Sink: FnMut(Error<'_>) {}
+impl<F> Sink for F where F: FnMut(Error<'_>) {}
 
 /// Validates XML documents against a schema, passing each error found to a [`Sink`].
 ///
@@ -455,9 +145,9 @@ pub struct Explainer<'a> {
 ///     }
 ///     len += n;
 ///     let consumed = validator.feed(&buf[..len])?;
-///     if validator.is_invalid() {
+///     if let Some(rejection) = validator.rejection() {
 ///         validator.reset();
-///         break Err(Invalid);
+///         break Err(rejection);
 ///     }
 ///     buf.copy_within(consumed..len, 0);
 ///     len -= consumed;
@@ -493,38 +183,36 @@ impl<'s, S: Sink> Validator<'s, S> {
     /// Validates as much of `buf` as possible, passing any errors found to the sink, and returns
     /// the number of bytes consumed.
     ///
-    /// Returns `Err(Invalid)` if validation of the document has stopped after an error it cannot
-    /// recover from, so that further input would be ignored. Errors that validation recovers from
-    /// do not stop it; see [`Self::is_invalid`] to stop at those.
-    pub fn feed(&mut self, buf: &[u8]) -> Result<usize, Invalid> {
-        if self.stopped {
-            return Err(Invalid);
+    /// Returns `Err` if validation of the document has stopped after an error it cannot recover
+    /// from, so that further input would be ignored. Errors that validation recovers from do not
+    /// stop it; see [`Self::rejection`] to stop at those.
+    pub fn feed(&mut self, buf: &[u8]) -> Result<usize, Rejection> {
+        if !self.stopped {
+            match self.parser.feed(buf, &mut self.engine) {
+                Ok(consumed) => return Ok(consumed),
+                Err(failure) => self.stop_on(failure),
+            }
         }
-        let result = self.parser.feed(buf, &mut self.engine);
-        self.stop_on(result)
+        Err(self.rejection().expect("stopped by an error"))
     }
 
     /// Validates the last of the document, reporting anything left unfinished such as unclosed
     /// elements, and returns the outcome of validating the whole document. The validator is then
     /// ready for a new document.
-    pub fn finish(&mut self, buf: &[u8]) -> Result<(), Invalid> {
-        if !self.stopped {
-            let result = self.parser.finish(buf, &mut self.engine);
-            let _ = self.stop_on(result);
+    pub fn finish(&mut self, buf: &[u8]) -> Result<(), Rejection> {
+        if !self.stopped
+            && let Err(failure) = self.parser.finish(buf, &mut self.engine)
+        {
+            self.stop_on(failure);
         }
-        let outcome = if self.is_invalid() {
-            Err(Invalid)
-        } else {
-            Ok(())
-        };
+        let outcome = self.rejection().map_or(Ok(()), Err);
         self.reset();
         outcome
     }
 
-    /// Whether any error has been found in the current document, so that it is known to be
-    /// invalid.
-    pub fn is_invalid(&self) -> bool {
-        self.engine.invalid
+    /// Why the current document will not be accepted, if an error has been found in it so far.
+    pub fn rejection(&self) -> Option<Rejection> {
+        self.engine.rejection
     }
 
     /// Abandons the current document, ready to validate a new one from its start. Only needed
@@ -540,16 +228,15 @@ impl<'s, S: Sink> Validator<'s, S> {
         self.engine.coverage_report()
     }
 
-    /// Stops validation after a fatal error, passing the error to the sink.
-    fn stop_on<T>(&mut self, result: Result<T, Failure<ValidatorError>>) -> Result<T, Invalid> {
-        result.map_err(|failure| {
-            self.stopped = true;
-            self.engine.fail(match failure {
-                Failure::Infoset(err) => err.into(),
-                Failure::Handler(err) => err,
-            });
-            Invalid
-        })
+    /// Stops validation after an error it cannot recover from, passing the error to the sink.
+    fn stop_on(&mut self, failure: Failure<LimitReached>) {
+        self.stopped = true;
+        match &failure {
+            Failure::Infoset(e) => self.engine.fail(Error::new(e.span, e.kind())),
+            Failure::Handler(e) => self
+                .engine
+                .fail(Error::new(e.span, ErrorKind::Limit(e.limit))),
+        }
     }
 }
 
@@ -557,7 +244,7 @@ impl<'s, S: Sink> Validator<'s, S> {
 pub fn validate_slice<S: Sink>(
     validator: &mut Validator<'_, S>,
     source: &[u8],
-) -> Result<(), Invalid> {
+) -> Result<(), Rejection> {
     validator.reset();
     validator.finish(source)
 }
@@ -606,13 +293,22 @@ fn feed_from_reader<S: Sink, R: std::io::Read>(
         // A full buffer with nothing consumed means a single construct is larger than the
         // buffer, and reading into an empty slice would be mistaken for the end of input
         if len == buf.len() {
-            return Err(ReadError::BufferTooSmall { capacity: len });
+            let start = validator.parser.offset();
+            validator.stop_on(Failure::Handler(LimitReached {
+                span: Span::new(start, start),
+                limit: Limit::BufferTooSmall { capacity: len },
+            }));
+            return Ok(validator.finish(&[])?);
         }
     }
 }
 
+fn reject(rejection: &mut Option<Rejection>, new: Rejection) {
+    *rejection = Some(rejection.map_or(new, |old| old.min(new)));
+}
+
 /// Grows the span of a run of text to cover another piece of it.
-fn extend_span(run: &mut Option<Span>, piece: Span) {
+fn extend_span(run: &mut Option<ReaderSpan>, piece: ReaderSpan) {
     match run {
         None => *run = Some(piece),
         Some(existing) if piece.end > existing.end => existing.end = piece.end,
@@ -640,16 +336,15 @@ struct Engine<'s, S> {
     /// ends, so that the error covers the whole run however the input was split into pieces.
     untyped_text_failed: bool,
     /// Source span covering the current run of untyped text.
-    untyped_text_span: Option<Span>,
+    untyped_text_span: Option<ReaderSpan>,
     /// Typed text content buffered for deferred `text_deriv`.
     text_buffer: String,
     /// Source span covering the buffered text run, used for diagnostics on
     /// `flush_typed_text` failure. `None` when the buffer is empty.
-    text_buffer_span: Option<Span>,
-    max_text_buffer: usize,
+    text_buffer_span: Option<ReaderSpan>,
     skip_depth: u32,
     sink: S,
-    invalid: bool,
+    rejection: Option<Rejection>,
 }
 
 impl<'s, S: Sink> Engine<'s, S> {
@@ -666,10 +361,9 @@ impl<'s, S: Sink> Engine<'s, S> {
             untyped_text_span: None,
             text_buffer: String::new(),
             text_buffer_span: None,
-            max_text_buffer: 1024 * 1024,
             skip_depth: 0,
             sink,
-            invalid: false,
+            rejection: None,
         }
     }
 
@@ -689,36 +383,42 @@ impl<'s, S: Sink> Engine<'s, S> {
         self.text_buffer.clear();
         self.text_buffer_span = None;
         self.skip_depth = 0;
-        self.invalid = false;
+        self.rejection = None;
     }
 
     /// Passes an error that validation recovers from to the sink, with the namespace
     /// declarations in scope where it was found, for explanations that need them.
-    fn report(&mut self, err: ValidatorError, ns: &NamespaceScope<'_>) {
-        debug_assert!(err.is_recoverable(), "{err:?}");
-        self.invalid = true;
-        (self.sink)(
-            &Explainer {
-                store: &self.store,
-                ns: Some(ns),
-            },
-            err,
-        );
+    fn report(&mut self, err: Recoverable<'_>, ns: &NamespaceScope<'_>) {
+        let store = &self.store;
+        let kind = match err.problem {
+            Problem::NotAllowed { event, expected } => {
+                ErrorKind::Schema(Violation::NotAllowed(NotAllowed {
+                    store,
+                    event,
+                    expected,
+                }))
+            }
+            Problem::InvalidValue {
+                kind,
+                value,
+                expected,
+            } => ErrorKind::Schema(Violation::InvalidValue(InvalidValue {
+                store,
+                ns,
+                kind,
+                value,
+                expected,
+            })),
+            Problem::InvalidName(construct) => ErrorKind::Xml(XmlError::InvalidName { construct }),
+        };
+        reject(&mut self.rejection, kind.rejection());
+        (self.sink)(Error::new(err.span, kind));
     }
 
-    /// Passes a fatal error to the sink, marking the document invalid.  Fatal errors come from
-    /// outside the handler callbacks, where there is no namespace scope that could be relied
-    /// on (a malformed start tag may have pushed only some of its declarations), so the
-    /// explainer has none.
-    fn fail(&mut self, err: ValidatorError) {
-        self.invalid = true;
-        (self.sink)(
-            &Explainer {
-                store: &self.store,
-                ns: None,
-            },
-            err,
-        );
+    /// Passes an error that stops validation to the sink.
+    fn fail(&mut self, err: Error<'_>) {
+        reject(&mut self.rejection, err.kind().rejection());
+        (self.sink)(err);
     }
 
     /// Extract the coverage report. Returns `None` if coverage tracking was not enabled.
@@ -728,14 +428,14 @@ impl<'s, S: Sink> Engine<'s, S> {
 
     /// Checks the buffered typed text, just before the end tag of the element it is the whole
     /// content of, by applying `text_deriv`. On `NotAllowed`, reports an
-    /// [`ValidatorError::InvalidValue`] tagged with the buffered run's span and carries on as
+    /// [`Violation::InvalidValue`] tagged with the buffered run's span and carries on as
     /// though the text had matched, so that the end tag does not report the same content again
     /// as missing.
     ///
     /// Text that is only whitespace may also match as though it were absent, leaving a value
     /// still required, so that the end tag would fail.  That is reported here too, as the
     /// whitespace not being a valid value, since this is only called just before the end tag.
-    fn flush_typed_text(&mut self, ns: &NamespaceScope<'_>) -> Result<(), ValidatorError> {
+    fn flush_typed_text(&mut self, ns: &NamespaceScope<'_>) -> Result<(), Overflow> {
         if self.text_buffer.is_empty() {
             return Ok(());
         }
@@ -749,12 +449,14 @@ impl<'s, S: Sink> Engine<'s, S> {
                 matches!(self.store.patt(closed), Pat::NotAllowed)
             });
         if invalid {
-            let span = buf_span.unwrap_or(Span::new(0, 0));
-            let err = ValidatorError::InvalidValue {
-                span: span.start..span.end,
-                kind: ValueKind::Text,
-                value: std::mem::take(&mut self.text_buffer),
-                expected: Expected(self.current_step),
+            let value = std::mem::take(&mut self.text_buffer);
+            let err = Recoverable {
+                span: to_span(buf_span.unwrap_or(ReaderSpan::new(0, 0))),
+                problem: Problem::InvalidValue {
+                    kind: ValueKind::Text,
+                    value: &value,
+                    expected: self.current_step,
+                },
             };
             self.report(err, ns);
             // If even that finds no sound position, carry on as though the text were absent.
@@ -772,7 +474,7 @@ impl<'s, S: Sink> Engine<'s, S> {
     /// Checks buffered typed text that turns out to be followed by a child element, so can only
     /// match `text` patterns after all (the restrictions of spec section 7.2 forbid data
     /// alongside elements).
-    fn flush_text_before_child(&mut self, ns: &NamespaceScope<'_>) -> Result<(), ValidatorError> {
+    fn flush_text_before_child(&mut self, ns: &NamespaceScope<'_>) -> Result<(), Overflow> {
         if self.text_buffer.is_empty() {
             return Ok(());
         }
@@ -780,7 +482,7 @@ impl<'s, S: Sink> Engine<'s, S> {
         let whitespace = is_all_xml_whitespace(self.text_buffer.as_bytes());
         self.text_buffer.clear();
         if !whitespace && !self.match_untyped_text()? {
-            self.report_text_not_allowed(buf_span.unwrap_or(Span::new(0, 0)), ns);
+            self.report_text_not_allowed(buf_span.unwrap_or(ReaderSpan::new(0, 0)), ns);
         }
         Ok(())
     }
@@ -797,25 +499,30 @@ impl<'s, S: Sink> Engine<'s, S> {
         Ok(true)
     }
 
-    fn report_text_not_allowed(&mut self, span: Span, ns: &NamespaceScope<'_>) {
+    fn report_text_not_allowed(&mut self, span: ReaderSpan, ns: &NamespaceScope<'_>) {
         self.report(
-            ValidatorError::NotAllowed {
-                span: span.start..span.end,
-                kind: "text",
-                expected: Expected(self.current_step),
+            Recoverable {
+                span: to_span(span),
+                problem: Problem::NotAllowed {
+                    event: Event::Text,
+                    expected: self.current_step,
+                },
             },
             ns,
         );
     }
 
-    fn append_str(&mut self, s: &str, span: Span) -> Result<(), ValidatorError> {
+    fn append_str(&mut self, s: &str, span: ReaderSpan) -> Result<(), LimitReached> {
         // Buffer text for deferred processing — text fragments split by
         // PIs/comments must be concatenated before validation (spec 6.2.7).
         self.text_buffer.push_str(s);
-        if self.text_buffer.len() > self.max_text_buffer {
-            return Err(ValidatorError::TextBufferOverflow);
-        }
         extend_span(&mut self.text_buffer_span, span);
+        if self.text_buffer.len() > MAX_TEXT_BUFFER {
+            return Err(LimitReached {
+                span: to_span(self.text_buffer_span.unwrap_or(span)),
+                limit: Limit::TextTooLong,
+            });
+        }
         Ok(())
     }
 
@@ -833,29 +540,28 @@ impl<'s, S: Sink> Engine<'s, S> {
     /// and any other name is checked explicitly.
     ///
     /// The outer `Result` fails only if the pattern table overflows, which is fatal.
-    fn close_element_start(
+    fn close_element_start<'e>(
         &mut self,
         ns: &NamespaceScope<'_>,
-        element: &StartElement<'_>,
-    ) -> Result<Result<PatId, CloseStartError>, Overflow> {
-        let elem_name_span = element.name_span;
+        element: &StartElement<'e>,
+    ) -> Result<Result<PatId, CloseStartError<'e>>, Overflow> {
         let pat_id = self.current_step;
         let next_pat = match self.store.schema_names().key(&element.name) {
             Some(key) => self.store.start_tag_open_deriv(pat_id, key)?,
             None => PAT_NOT_ALLOWED,
         };
         if matches!(self.store.patt(next_pat), Pat::NotAllowed) {
-            let err = if !element.name.local_name.is_valid() {
-                ValidatorError::InvalidName {
-                    span: elem_name_span.start..elem_name_span.end,
-                    kind: "element",
-                }
+            let problem = if !element.name.local_name.is_valid() {
+                Problem::InvalidName(Construct::Element)
             } else {
-                ValidatorError::NotAllowed {
-                    span: elem_name_span.start..elem_name_span.end,
-                    kind: "element-start",
-                    expected: Expected(pat_id),
+                Problem::NotAllowed {
+                    event: Event::StartElement,
+                    expected: pat_id,
                 }
+            };
+            let err = Recoverable {
+                span: to_span(element.name_span),
+                problem,
             };
             // The element name itself is not allowed here, so there is no content model to
             // descend into and nothing to recover to.
@@ -869,7 +575,6 @@ impl<'s, S: Sink> Engine<'s, S> {
         let mut pat = next_pat;
         let mut first_attr_error = None;
         for attr in element.attributes() {
-            let attr_name_span = attr.name_span;
             // The position once the attribute's name has matched, if it has
             let mut named = None;
             let derived = match self.store.schema_names().key(&attr.name) {
@@ -889,22 +594,25 @@ impl<'s, S: Sink> Engine<'s, S> {
                             && self.store.patt(mid).is_text_typed()
                         {
                             // The name was allowed, and its value is checked by datatype
-                            ValidatorError::InvalidValue {
-                                span: attr.value_span.start..attr.value_span.end,
-                                kind: ValueKind::Attribute,
-                                value: attr.value.to_string(),
-                                expected: Expected(mid),
-                            }
-                        } else if !attr.name.local_name.is_valid() {
-                            ValidatorError::InvalidName {
-                                span: attr_name_span.start..attr_name_span.end,
-                                kind: "attribute",
+                            Recoverable {
+                                span: to_span(attr.value_span),
+                                problem: Problem::InvalidValue {
+                                    kind: ValueKind::Attribute,
+                                    value: attr.value,
+                                    expected: mid,
+                                },
                             }
                         } else {
-                            ValidatorError::NotAllowed {
-                                span: attr_name_span.start..attr_name_span.end,
-                                kind: "attribute",
-                                expected: Expected(pat_id),
+                            Recoverable {
+                                span: to_span(attr.name_span),
+                                problem: if attr.name.local_name.is_valid() {
+                                    Problem::NotAllowed {
+                                        event: Event::Attribute,
+                                        expected: pat_id,
+                                    }
+                                } else {
+                                    Problem::InvalidName(Construct::Attribute)
+                                },
                             }
                         },
                     );
@@ -934,11 +642,12 @@ impl<'s, S: Sink> Engine<'s, S> {
         // attributes purely to reach the element's content model; the document is already
         // known to be invalid (via `error` below), so this only affects which further errors
         // get reported for the rest of the document.
-        let span = element.close_span;
-        let error = first_attr_error.unwrap_or(ValidatorError::NotAllowed {
-            span: span.start..span.end,
-            kind: "element-end",
-            expected: Expected(pat_id),
+        let error = first_attr_error.unwrap_or(Recoverable {
+            span: to_span(element.close_span),
+            problem: Problem::NotAllowed {
+                event: Event::StartTagEnd,
+                expected: pat_id,
+            },
         });
         let recovered = self.store.force_start_tag_close_deriv(pat)?;
         let recovery =
@@ -950,7 +659,7 @@ impl<'s, S: Sink> Engine<'s, S> {
         &mut self,
         ns: &NamespaceScope<'_>,
         element: &StartElement<'_>,
-    ) -> Result<(), ValidatorError> {
+    ) -> Result<(), Overflow> {
         match self.close_element_start(ns, element)? {
             Ok(next_pat) => {
                 self.current_step = next_pat;
@@ -965,7 +674,7 @@ impl<'s, S: Sink> Engine<'s, S> {
                 self.current_step = recovered;
                 self.last_was_start_element = true;
                 self.text_typed = self.store.patt(recovered).is_text_typed();
-                set_expected(&mut error, recovered);
+                error.set_expected(recovered);
                 self.report(error, ns);
                 Ok(())
             }
@@ -986,28 +695,30 @@ impl<'s, S: Sink> Engine<'s, S> {
     /// from its content position `content`.  Where the content is typed, a value is what is
     /// missing, so the empty value is reported as not valid; otherwise something else required
     /// is missing, and the end tag is reported as too early.
-    fn unclosed_content_error(&self, content: PatId, span: Span) -> ValidatorError {
-        if self.store.patt(content).is_text_typed() {
-            ValidatorError::InvalidValue {
-                span: span.start..span.end,
+    fn unclosed_content_error(&self, content: PatId, span: ReaderSpan) -> Recoverable<'static> {
+        let problem = if self.store.patt(content).is_text_typed() {
+            Problem::InvalidValue {
                 kind: ValueKind::Text,
-                value: String::new(),
-                expected: Expected(content),
+                value: "",
+                expected: content,
             }
         } else {
-            ValidatorError::NotAllowed {
-                span: span.start..span.end,
-                kind: "element-end",
-                expected: Expected(content),
+            Problem::NotAllowed {
+                event: Event::EndElement,
+                expected: content,
             }
+        };
+        Recoverable {
+            span: to_span(span),
+            problem,
         }
     }
 
     fn handle_end_tag(
         &mut self,
         ns: &NamespaceScope<'_>,
-        span: Span,
-    ) -> Result<(), ValidatorError> {
+        span: ReaderSpan,
+    ) -> Result<(), Overflow> {
         let result = if self.last_was_start_element {
             // The element had no child elements or text nodes, so complete it through the
             // same empty-content rule as a self-closing tag.
@@ -1044,7 +755,7 @@ impl<'s, S: Sink> Engine<'s, S> {
         &mut self,
         ns: &NamespaceScope<'_>,
         element: &StartElement<'_>,
-    ) -> Result<(), ValidatorError> {
+    ) -> Result<(), Overflow> {
         let span = element.close_span;
         let next_id = match self.close_element_start(ns, element)? {
             Ok(next_id) => next_id,
@@ -1064,7 +775,7 @@ impl<'s, S: Sink> Engine<'s, S> {
                         self.current_step = closed;
                         self.last_was_start_element = false;
                     }
-                    set_expected(&mut error, recovered);
+                    error.set_expected(recovered);
                 }
                 self.report(error, ns);
                 return Ok(());
@@ -1089,549 +800,15 @@ impl<'s, S: Sink> Engine<'s, S> {
     }
 }
 
-impl Explainer<'_> {
-    fn heads(&self, id: PatId) -> HashSet<Pat> {
-        let mut result = HashSet::new();
-        self.head(&mut result, id);
-        result
-    }
-    fn head(&self, result: &mut HashSet<Pat>, p: PatId) {
-        // https://www.kohsuke.org/relaxng/implbook/Validation1.html#IDATGOO
-        let pat = self.store.patt(p);
-        match pat {
-            Pat::Choice(p1, p2, _) => {
-                self.head(result, p1);
-                self.head(result, p2);
-            }
-            Pat::Interleave(p1, p2, _) => {
-                self.head(result, p1);
-                self.head(result, p2);
-            }
-            Pat::Group(p1, p2, _) => {
-                if self.store.patt(p1).is_nullable() {
-                    self.head(result, p1);
-                    self.head(result, p2);
-                } else {
-                    self.head(result, p1);
-                }
-            }
-            Pat::OneOrMore(p, _) => self.head(result, p),
-            Pat::Empty => {}
-            Pat::Text => {}
-            Pat::NotAllowed => {}
-            Pat::Attribute(_, _) => {
-                result.insert(pat);
-            }
-            Pat::Element(_, _) => {
-                result.insert(pat);
-            }
-            Pat::Datatype(_) => {
-                result.insert(pat);
-            }
-            Pat::DatatypeValue(_) => {
-                result.insert(pat);
-            }
-            Pat::DatatypeExcept(_, _) => {
-                result.insert(pat);
-            }
-            Pat::List(p) => self.head(result, p),
-            Pat::After(p, _, _) => self.head(result, p),
-        }
-    }
-
-    fn describe_expected(&self, expected_patt: PatId) -> String {
-        let heads = self.heads(expected_patt);
-        let mut result = String::new();
-        const MAX_ELEMENTS: usize = 4;
-        let mut rest = 0;
-        for (i, nameclass) in heads
-            .iter()
-            .filter_map(|p| {
-                if let Pat::Element(nameclass, _) = p {
-                    Some(nameclass)
-                } else {
-                    None
-                }
-            })
-            .enumerate()
-        {
-            if i == 0 {
-                result.push_str("Element ");
-            }
-            if i >= MAX_ELEMENTS {
-                rest += 1;
-            } else {
-                if i > 0 {
-                    result.push(' ');
-                }
-                // TODO: also provide namespace information; grouping by namespace to make the
-                //       information more succinct
-                let mut desc = String::new();
-                describe_nameclass(self.store.name_class(*nameclass), &mut desc);
-                result.push_str(&desc);
-            }
-        }
-        if rest > 0 {
-            result.push_str(&format!(" .. or one of {rest} more"))
-        }
-        // TODO: plus attributes and everything else
-        result
-    }
-
-    /// Build diagnostics for `err`, which was found while validating `source`.
-    pub fn diagnostic(
-        &self,
-        name: String,
-        source: &[u8],
-        err: &ValidatorError,
-    ) -> (codemap::CodeMap, Vec<codemap_diagnostic::Diagnostic>) {
-        let mut map = codemap::CodeMap::new();
-        let file = map.add_file(name, offset_preserving_lossy(source));
-        let mut diagnostics = vec![];
-        match err {
-            ValidatorError::Xml(err) => {
-                let start = err.offset.min(source.len() as u64);
-                let end = (start + xml_error_len(&err.kind)).min(source.len() as u64);
-                let span = file.span.subspan(start, end);
-
-                let label = codemap_diagnostic::SpanLabel {
-                    span,
-                    label: None,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: xml_error_message(&err.kind),
-                    code: None,
-                    spans: vec![label],
-                });
-            }
-            ValidatorError::InvalidValue {
-                span,
-                value,
-                expected,
-                ..
-            } => {
-                let reasons = self.value_reasons(expected.0, value);
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: err.to_string(),
-                    code: None,
-                    spans: vec![codemap_diagnostic::SpanLabel {
-                        span: file.span.subspan(span.start as _, span.end as _),
-                        // The reasons can be long, so are given below, rather than beside it
-                        label: Some("Not valid".to_string()),
-                        style: codemap_diagnostic::SpanStyle::Primary,
-                    }],
-                });
-                if !reasons.is_empty() {
-                    diagnostics.push(codemap_diagnostic::Diagnostic {
-                        level: codemap_diagnostic::Level::Help,
-                        message: format!(
-                            "The value {}",
-                            crate::model::datatype::reason::join_or(&reasons).text
-                        ),
-                        code: None,
-                        spans: vec![],
-                    });
-                }
-            }
-            ValidatorError::NotAllowed {
-                span,
-                kind,
-                expected,
-            } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: Some("Not allowed".to_string()),
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("{kind} not expected here"),
-                    code: None,
-                    spans: vec![label],
-                });
-
-                let desc = self.describe_expected(expected.0);
-                let message = if desc.is_empty() {
-                    "Remove this".to_string()
-                } else {
-                    format!("Expected {desc}")
-                };
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Help,
-                    message,
-                    code: None,
-                    spans: vec![],
-                });
-            }
-            ValidatorError::UndefinedNamespacePrefix { prefix, span } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: Some(format!(
-                        "Add an xmlns:{prefix}=\"..\" attribute to define this prefix"
-                    )),
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("The prefix \"{prefix}\" is not defined"),
-                    code: None,
-                    spans: vec![label],
-                });
-            }
-            ValidatorError::UndefinedEntity { name, span } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: Some("undefined".to_string()),
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("The entity &{name}; is not defined"),
-                    code: None,
-                    spans: vec![label],
-                });
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Help,
-                    message: "Only the predefined entities (&lt; &gt; &amp; &apos; &quot;) are \
-                              supported (entities declared in a DTD are unsupported)"
-                        .to_string(),
-                    code: None,
-                    spans: vec![],
-                });
-            }
-            ValidatorError::InvalidOrUnclosedEntity { span } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: None,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: "Invalid or unclosed entity reference".to_string(),
-                    code: None,
-                    spans: vec![label],
-                });
-            }
-            ValidatorError::IllegalChar { span, .. }
-            | ValidatorError::IllegalCharRef { span, .. } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: Some("not a legal XML character".to_string()),
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: err.to_string(),
-                    code: None,
-                    spans: vec![label],
-                });
-            }
-            ValidatorError::InvalidName { span, kind } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: Some("not a valid XML Name".to_string()),
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("{kind} name is not a valid XML Name"),
-                    code: None,
-                    spans: vec![label],
-                });
-            }
-            ValidatorError::DuplicateAttribute { span } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: Some("duplicate".to_string()),
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: "duplicate attribute".to_string(),
-                    code: None,
-                    spans: vec![label],
-                });
-            }
-            ValidatorError::MismatchedEndTag { span, start } => {
-                let mut spans = vec![codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: None,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                }];
-                let message = if let Some(start) = start {
-                    spans.push(codemap_diagnostic::SpanLabel {
-                        span: file.span.subspan(start.start as _, start.end as _),
-                        label: Some("start tag".to_string()),
-                        style: codemap_diagnostic::SpanStyle::Secondary,
-                    });
-                    "end tag does not match the start tag"
-                } else {
-                    "end tag has no matching start tag"
-                };
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: message.to_string(),
-                    code: None,
-                    spans,
-                });
-            }
-            ValidatorError::UnclosedElement { span } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: Some("start tag".to_string()),
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: "element is not closed".to_string(),
-                    code: None,
-                    spans: vec![label],
-                });
-            }
-            ValidatorError::MissingRootElement => {
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: "document has no root element".to_string(),
-                    code: None,
-                    spans: vec![],
-                });
-            }
-            ValidatorError::OutsideRootElement { span, kind } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: None,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("{kind} not allowed outside the root element"),
-                    code: None,
-                    spans: vec![label],
-                });
-            }
-            ValidatorError::UnsupportedXmlVersion { span, .. }
-            | ValidatorError::MisplacedXmlDeclaration { span }
-            | ValidatorError::MisplacedDoctype { span } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: None,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: err.to_string(),
-                    code: None,
-                    spans: vec![label],
-                });
-            }
-            ValidatorError::DuplicateDoctype { span, first } => {
-                let spans = vec![
-                    codemap_diagnostic::SpanLabel {
-                        span: file.span.subspan(span.start as _, span.end as _),
-                        label: None,
-                        style: codemap_diagnostic::SpanStyle::Primary,
-                    },
-                    codemap_diagnostic::SpanLabel {
-                        span: file.span.subspan(first.start as _, first.end as _),
-                        label: Some("first DOCTYPE here".to_string()),
-                        style: codemap_diagnostic::SpanStyle::Secondary,
-                    },
-                ];
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: err.to_string(),
-                    code: None,
-                    spans,
-                });
-            }
-            ValidatorError::TooManyAttributes { span } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: None,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: "too many attributes on element (limit: 256)".to_string(),
-                    code: None,
-                    spans: vec![label],
-                });
-            }
-            ValidatorError::AttributeValueTooLong { span } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: Some("value too long".to_string()),
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!(
-                        "attribute value too long (limit: {} bytes)",
-                        infoset::MAX_ATTRIBUTE_VALUE
-                    ),
-                    code: None,
-                    spans: vec![label],
-                });
-            }
-            ValidatorError::ElementTooDeep { span } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: None,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: err.to_string(),
-                    code: None,
-                    spans: vec![label],
-                });
-            }
-            ValidatorError::InvalidUtf8 { span, kind } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: Some("invalid UTF-8".to_string()),
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: format!("{kind} contains invalid UTF-8"),
-                    code: None,
-                    spans: vec![label],
-                });
-            }
-            ValidatorError::UnsupportedEncoding { span, .. } => {
-                let label = codemap_diagnostic::SpanLabel {
-                    span: file.span.subspan(span.start as _, span.end as _),
-                    label: None,
-                    style: codemap_diagnostic::SpanStyle::Primary,
-                };
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: err.to_string(),
-                    code: None,
-                    spans: vec![label],
-                });
-            }
-            ValidatorError::TextBufferOverflow => {
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: "Text content exceeds maximum buffer size".to_string(),
-                    code: None,
-                    spans: vec![],
-                });
-            }
-            ValidatorError::TooManyDerivedPatterns => {
-                diagnostics.push(codemap_diagnostic::Diagnostic {
-                    level: codemap_diagnostic::Level::Error,
-                    message: err.to_string(),
-                    code: None,
-                    spans: vec![],
-                });
-            }
-        }
-        (map, diagnostics)
-    }
-}
-
-fn xml_error_len(kind: &xml_syntax_reader::ErrorKind) -> u64 {
-    use xml_syntax_reader::ErrorKind::*;
-    match *kind {
-        // Only ASCII, so that the span can't end inside a multi-byte character.
-        ExpectedName(b) | ExpectedEquals(b) | ExpectedQuote(b) | ExpectedClose(b)
-        | ExpectedKeyword(b)
-            if b.is_ascii() =>
-        {
-            1
-        }
-        DoubleDashInComment => 2,
-        CdataEndInContent => 3,
-        _ => 0,
-    }
-}
-
-fn describe_byte(b: u8) -> String {
-    match b {
-        b'!'..=b'~' => format!("'{}'", b as char),
-        b' ' => "a space".to_string(),
-        b'\t' => "a tab".to_string(),
-        b'\n' | b'\r' => "a line break".to_string(),
-        _ => format!("byte 0x{b:02X}"),
-    }
-}
-
-fn xml_error_message(kind: &xml_syntax_reader::ErrorKind) -> String {
-    use xml_syntax_reader::ErrorKind::*;
-    match *kind {
-        ExpectedName(b) => format!("expected a name, found {}", describe_byte(b)),
-        ExpectedEquals(b) => {
-            format!(
-                "expected '=' after attribute name, found {}",
-                describe_byte(b)
-            )
-        }
-        ExpectedQuote(b) => format!("expected a quoted value, found {}", describe_byte(b)),
-        ExpectedClose(b) => format!("expected '>', found {}", describe_byte(b)),
-        ExpectedKeyword(b) => format!(
-            "unrecognised markup declaration: unexpected {}",
-            describe_byte(b)
-        ),
-        UnexpectedEof => "document ends inside unfinished markup".to_string(),
-        InvalidCharRef => "invalid character reference".to_string(),
-        DoubleDashInComment => "'--' is not allowed inside a comment".to_string(),
-        DoctypeMissingWhitespace => "expected whitespace after 'DOCTYPE'".to_string(),
-        DoctypeMissingName => "DOCTYPE declaration has no valid root element name".to_string(),
-        CdataEndInContent => "']]>' is not allowed in text content".to_string(),
-        InvalidUtf8 => "invalid UTF-8".to_string(),
-        NameTooLong => "name too long (limit: 1000 bytes)".to_string(),
-        CharRefTooLong => "character reference too long".to_string(),
-        MalformedXmlDeclaration => "malformed XML declaration".to_string(),
-        ReservedPITarget => {
-            "processing instruction target 'xml' (in any case) is reserved".to_string()
-        }
-        DtdInvalidMarkup => "unrecognised markup in DTD internal subset".to_string(),
-        DtdDeclMissingWhitespace => "expected whitespace after DTD declaration keyword".to_string(),
-        DtdDeclMissingName => "DTD declaration has no valid name".to_string(),
-        LiteralTooLong => "quoted literal too long (limit: 8192 bytes)".to_string(),
-        DtdParensTooDeep => "parentheses nested too deeply in DTD declaration".to_string(),
-    }
-}
-
-/// Converts `source` to a string for display, replacing each byte that is not part of valid UTF-8
-/// with `?`. Unlike [`String::from_utf8_lossy`], whose replacement character is longer than the
-/// byte it replaces, this keeps every byte offset the same, so that error spans still fall on
-/// the text they were found in.
-fn offset_preserving_lossy(source: &[u8]) -> String {
-    let mut text = String::with_capacity(source.len());
-    for chunk in source.utf8_chunks() {
-        text.push_str(chunk.valid());
-        text.extend(std::iter::repeat_n('?', chunk.invalid().len()));
-    }
-    text
-}
-
-fn set_expected(err: &mut ValidatorError, pid: PatId) {
-    if let ValidatorError::NotAllowed { expected, .. } = err {
-        *expected = Expected(pid);
-    }
-}
-
 /// A fatal error stops parsing, and is passed to the sink by [`Validator::stop_on`].
 impl<S: Sink> Handler for Engine<'_, S> {
-    type Error = ValidatorError;
+    type Error = LimitReached;
 
     fn start_element(
         &mut self,
         ns: &NamespaceScope<'_>,
         element: &StartElement<'_>,
-    ) -> Result<(), ValidatorError> {
+    ) -> Result<(), LimitReached> {
         if self.skip_depth > 0 {
             if !element.empty {
                 self.skip_depth += 1;
@@ -1644,25 +821,33 @@ impl<S: Sink> Handler for Engine<'_, S> {
         // context of this element, not the parent.  That doesn't matter since we are not
         // treating the sibling text children as typed in this path, so diagnostics will not need
         // to resolve prefixes on QName values
-        self.flush_text_before_child(ns)?;
+        let too_many = too_many_patterns(to_span(element.name_span));
+        self.flush_text_before_child(ns).map_err(&too_many)?;
         self.text_typed = false;
         if element.empty {
-            self.handle_empty_element(ns, element)
+            self.handle_empty_element(ns, element).map_err(too_many)
         } else {
-            self.handle_start_tag_close(ns, element)
+            self.handle_start_tag_close(ns, element).map_err(too_many)
         }
     }
 
-    fn end_element(&mut self, ns: &NamespaceScope<'_>, span: Span) -> Result<(), ValidatorError> {
+    fn end_element(
+        &mut self,
+        ns: &NamespaceScope<'_>,
+        span: ReaderSpan,
+    ) -> Result<(), LimitReached> {
         if self.skip_depth > 0 {
             self.skip_depth -= 1;
             return Ok(());
         }
         // `ns` is still the scope of the element that the text is in
-        self.flush_typed_text(ns)?;
+        let text_span = self.text_buffer_span.unwrap_or(span);
+        self.flush_typed_text(ns)
+            .map_err(too_many_patterns(to_span(text_span)))?;
         // Back in the parent, which has now had a child element
         self.text_typed = false;
         self.handle_end_tag(ns, span)
+            .map_err(too_many_patterns(to_span(span)))
     }
 
     /// Buffers typed text, to check once it is known whether a child element or the end tag
@@ -1672,8 +857,8 @@ impl<S: Sink> Handler for Engine<'_, S> {
         &mut self,
         _ns: &NamespaceScope<'_>,
         s: &str,
-        span: Span,
-    ) -> Result<(), ValidatorError> {
+        span: ReaderSpan,
+    ) -> Result<(), LimitReached> {
         // Any text content (even whitespace) means this element is not empty,
         // so clear the flag that would trigger an empty-text derivative on close.
         self.last_was_start_element = false;
@@ -1688,17 +873,22 @@ impl<S: Sink> Handler for Engine<'_, S> {
             return Ok(());
         }
         self.untyped_text_matched = true;
-        self.untyped_text_failed = !self.match_untyped_text()?;
+        self.untyped_text_failed =
+            !self
+                .match_untyped_text()
+                .map_err(too_many_patterns(to_span(
+                    self.untyped_text_span.unwrap_or(span),
+                )))?;
         Ok(())
     }
 
     /// Typed text stays buffered past the end of its run, until the next element event shows
     /// how to check it.
-    fn end_text(&mut self, ns: &NamespaceScope<'_>) -> Result<(), ValidatorError> {
+    fn end_text(&mut self, ns: &NamespaceScope<'_>) -> Result<(), LimitReached> {
         self.untyped_text_matched = false;
         let span = self.untyped_text_span.take();
         if std::mem::take(&mut self.untyped_text_failed) {
-            self.report_text_not_allowed(span.unwrap_or(Span::new(0, 0)), ns);
+            self.report_text_not_allowed(span.unwrap_or(ReaderSpan::new(0, 0)), ns);
         }
         Ok(())
     }
@@ -1707,18 +897,58 @@ impl<S: Sink> Handler for Engine<'_, S> {
 #[cfg(test)]
 mod tests {
     use crate::model::{Compiler, Files, RelaxError, Syntax};
-    use crate::validator::{Explainer, Schema, Validator, ValidatorError};
+    use crate::validator::{
+        Error, ErrorKind, Expected, Rejection, Schema, Validator, Violation, validate_slice,
+    };
     use assert_matches::assert_matches;
     use std::cell::RefCell;
     use std::io;
+    use std::ops::Range;
     use std::rc::Rc;
 
-    type BoxedSink = Box<dyn FnMut(&Explainer<'_>, crate::validator::ValidatorError)>;
+    type BoxedSink = Box<dyn FnMut(Error<'_>)>;
+
+    /// What tests check of an error, which can't itself be kept once the sink returns.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Reported {
+        span: Range<u64>,
+        /// `Debug` of the [`ErrorKind`]
+        kind: String,
+        message: String,
+        /// Names of the elements and attributes that were expected
+        expected: Vec<String>,
+        /// The text the error covers, filled in by [`Case::validate_all`]
+        source: String,
+    }
+
+    impl Reported {
+        fn new(err: Error<'_>) -> Reported {
+            let expected = match err.kind() {
+                ErrorKind::Schema(Violation::NotAllowed(e)) => e.expected(),
+                _ => vec![],
+            };
+            Reported {
+                span: err.span().into(),
+                kind: format!("{:?}", err.kind()),
+                message: err.to_string(),
+                expected: expected
+                    .iter()
+                    .filter_map(|e| match e {
+                        Expected::Element(name) | Expected::Attribute(name) => {
+                            Some(name.to_string())
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                source: String::new(),
+            }
+        }
+    }
 
     /// A validator whose sink collects every error, for tests that inspect them afterwards.
     struct Case<'s> {
         v: Validator<'s, BoxedSink>,
-        errors: Rc<RefCell<Vec<crate::validator::ValidatorError>>>,
+        errors: Rc<RefCell<Vec<Reported>>>,
     }
 
     impl<'s> Case<'s> {
@@ -1733,8 +963,8 @@ mod tests {
         fn build(schema: &'s Schema, coverage: bool) -> Case<'s> {
             let errors = Rc::new(RefCell::new(vec![]));
             let sink = errors.clone();
-            let sink: BoxedSink = Box::new(move |_: &Explainer<'_>, err| {
-                sink.borrow_mut().push(err);
+            let sink: BoxedSink = Box::new(move |err: Error<'_>| {
+                sink.borrow_mut().push(Reported::new(err));
             });
             let v = if coverage {
                 Validator::new_with_coverage(schema, sink)
@@ -1744,14 +974,15 @@ mod tests {
             Case { v, errors }
         }
 
-        fn validate_all(
-            &mut self,
-            source: &[u8],
-        ) -> Result<(), Vec<crate::validator::ValidatorError>> {
-            match crate::validator::validate_slice(&mut self.v, source) {
-                Ok(()) => Ok(()),
-                Err(super::Invalid) => Err(self.errors.take()),
-            }
+        fn validate_all(&mut self, source: &[u8]) -> Result<(), Vec<Reported>> {
+            validate_slice(&mut self.v, source).map_err(|_| {
+                let mut errors = self.errors.take();
+                for e in &mut errors {
+                    let covered = &source[e.span.start as usize..e.span.end as usize];
+                    e.source = String::from_utf8_lossy(covered).into_owned();
+                }
+                errors
+            })
         }
     }
 
@@ -1768,31 +999,6 @@ mod tests {
         }
     }
 
-    fn first_diagnostics(
-        v: &mut Case,
-        source: &[u8],
-    ) -> (
-        crate::validator::ValidatorError,
-        Vec<codemap_diagnostic::Diagnostic>,
-    ) {
-        let err = v
-            .validate_all(source)
-            .expect_err("document should be invalid")
-            .remove(0);
-        let (_, d) = Explainer {
-            store: &v.engine.store,
-            ns: None,
-        }
-        .diagnostic("doc".to_string(), source, &err);
-        (err, d)
-    }
-
-    fn emit(explainer: &Explainer<'_>, source: &[u8], err: &crate::validator::ValidatorError) {
-        let (map, d) = explainer.diagnostic("valid.xml".to_string(), source, err);
-        let mut emitter =
-            codemap_diagnostic::Emitter::stderr(codemap_diagnostic::ColorConfig::Auto, Some(&map));
-        emitter.emit(&d[..]);
-    }
     use std::path::Path;
 
     struct Fixture {
@@ -1831,16 +1037,6 @@ mod tests {
         fn valid(&self, xml: &str) {
             let mut v = Case::new(&self.schema);
             if let Err(errors) = v.validate_all(xml.as_bytes()) {
-                for err in &errors {
-                    emit(
-                        &Explainer {
-                            store: &v.engine.store,
-                            ns: None,
-                        },
-                        xml.as_bytes(),
-                        err,
-                    );
-                }
                 panic!("{errors:?}");
             }
         }
@@ -1848,16 +1044,6 @@ mod tests {
         fn valid_with_coverage(&self, xml: &str) -> super::CoverageReport {
             let mut v = Case::with_coverage(&self.schema);
             if let Err(errors) = v.validate_all(xml.as_bytes()) {
-                for err in &errors {
-                    emit(
-                        &Explainer {
-                            store: &v.engine.store,
-                            ns: None,
-                        },
-                        xml.as_bytes(),
-                        err,
-                    );
-                }
                 panic!("{errors:?}");
             }
             v.coverage_report().expect("coverage should be enabled")
@@ -1911,48 +1097,9 @@ mod tests {
         element step { text }*
     }"#;
 
-    /// A reported error: its `Display` text, the source text its span covers, and the
-    /// "Expected .." help text the diagnostics produce for it.
-    #[derive(Debug)]
-    struct Reported {
-        message: String,
-        source: String,
-        help: String,
-    }
-
     /// Validate `doc` to the end, collecting every error.
     fn all_errors(schema: &str, doc: &str) -> Vec<Reported> {
-        let f = Fixture::correct(schema);
-        let mut v = Case::new(&f.schema);
-        let errors = v.validate_all(doc.as_bytes()).err().unwrap_or_default();
-        errors
-            .into_iter()
-            .map(|err| {
-                let (_, diagnostics) = Explainer {
-                    store: &v.engine.store,
-                    ns: None,
-                }
-                .diagnostic("doc".to_string(), doc.as_bytes(), &err);
-                let help = diagnostics
-                    .iter()
-                    .find(|d| d.level == codemap_diagnostic::Level::Help)
-                    .map(|d| d.message.clone())
-                    .unwrap_or_default();
-                let source = match &err {
-                    crate::validator::ValidatorError::NotAllowed { span, .. }
-                    | crate::validator::ValidatorError::InvalidValue { span, .. }
-                    | crate::validator::ValidatorError::InvalidName { span, .. } => {
-                        doc[span.start as usize..span.end as usize].to_string()
-                    }
-                    _ => String::new(),
-                };
-                Reported {
-                    message: err.to_string(),
-                    source,
-                    help,
-                }
-            })
-            .collect()
+        validate_doc(schema, doc).err().unwrap_or_default()
     }
 
     #[test]
@@ -1993,12 +1140,14 @@ mod tests {
             r#"<recipe serving="2"><ingredient>i</ingredient></recipe>"#,
         );
         assert_eq!(
-            child_element_error(&errs).help,
-            "Expected Element title",
+            child_element_error(&errs).expected,
+            ["title"],
             "got {errs:?}"
         );
         assert!(
-            !errs.iter().any(|e| e.help.contains("recipe")),
+            !errs
+                .iter()
+                .any(|e| e.expected.iter().any(|n| n == "recipe")),
             "no error should still be expecting <recipe>, got {errs:?}"
         );
     }
@@ -2012,8 +1161,8 @@ mod tests {
             r#"<recipe servings="2"><ingredient>i</ingredient></recipe>"#,
         );
         assert_eq!(
-            child_element_error(&errs).help,
-            "Expected Element title",
+            child_element_error(&errs).expected,
+            ["title"],
             "got {errs:?}"
         );
     }
@@ -2057,7 +1206,7 @@ mod tests {
             v.engine.skip_depth, 0,
             "element tracking not unwound after the document ended"
         );
-        assert_eq!(v.finish(b""), Err(super::Invalid));
+        assert_eq!(v.finish(b""), Err(Rejection::Invalid));
         let errors = v.errors.take();
         assert_eq!(
             errors.len(),
@@ -2082,12 +1231,12 @@ mod tests {
         // still outstanding under a repeat makes the start tag fail to close.
         let doc = "<foo></foo>";
         let errs = validate_doc(REPEATED_ATTR, doc).unwrap_err();
-        assert_matches!(
-            &errs[..],
-            [super::ValidatorError::NotAllowed { kind: "element-end", span, .. }]
-                if span.start == 4 && span.end == 5,
-            "got {errs:?}"
+        assert_eq!(errs.len(), 1, "got {errs:?}");
+        assert_eq!(
+            errs[0].kind,
+            "Schema(NotAllowed(NotAllowed { event: StartTagEnd, .. }))"
         );
+        assert_eq!(errs[0].span, 4..5);
     }
 
     #[test]
@@ -2158,7 +1307,7 @@ mod tests {
             "expected only the missing-attribute error, got {errs:?}"
         );
         assert!(
-            !errs[0].help.contains("recipe"),
+            !errs[0].expected.iter().any(|n| n == "recipe"),
             "the single error should not still be expecting <recipe>, got {errs:?}"
         );
     }
@@ -2215,7 +1364,7 @@ mod tests {
         );
         assert_eq!(errs.len(), 1, "got {errs:?}");
         assert_eq!(errs[0].message, "element-end not expected here");
-        assert_eq!(errs[0].help, "Expected Element b");
+        assert_eq!(errs[0].expected, ["b"]);
     }
 
     #[test]
@@ -2227,276 +1376,6 @@ mod tests {
         assert_eq!(errs.len(), 2, "got {errs:?}");
         assert_eq!(errs[0].source, "oops");
         assert_eq!(errs[1].source, "again");
-    }
-
-    /// Validates `doc`, and for each error returns the text it covers and its explanation: the
-    /// label beside it, followed by any help
-    fn explained(schema: &str, doc: &str) -> Vec<(String, String)> {
-        let f = Fixture::correct(schema);
-        let out = Rc::new(RefCell::new(vec![]));
-        let sink_out = out.clone();
-        let source = doc.as_bytes().to_vec();
-        let mut v = Validator::new(&f.schema, move |e: &Explainer<'_>, err| {
-            let (_, d) = e.diagnostic("doc".to_string(), &source, &err);
-            let span = match &err {
-                ValidatorError::NotAllowed { span, .. }
-                | ValidatorError::InvalidValue { span, .. } => span.clone(),
-                other => panic!("unexpected error {other:?}"),
-            };
-            let label = d[0].spans[0].label.clone().unwrap_or_default();
-            let text = if let ValidatorError::InvalidValue { .. } = err {
-                // Always the same label, with the reasons given in a help message
-                assert_eq!(label, "Not valid");
-                assert!(d.len() <= 2, "{d:?}");
-                d.get(1).map_or(String::new(), |help| {
-                    help.message
-                        .strip_prefix("The value ")
-                        .expect("help starts \"The value\"")
-                        .to_string()
-                })
-            } else {
-                let mut text = label;
-                for help in &d[1..] {
-                    text.push_str(" / ");
-                    text.push_str(&help.message);
-                }
-                text
-            };
-            let covered = String::from_utf8_lossy(&source[span.start as usize..span.end as usize]);
-            sink_out.borrow_mut().push((covered.into_owned(), text));
-        });
-        let _ = crate::validator::validate_slice(&mut v, doc.as_bytes());
-        out.take()
-    }
-
-    fn explained_strs(schema: &str, doc: &str) -> Vec<(String, String)> {
-        explained(&format!("start = element r {{ {schema} }}"), doc)
-    }
-
-    #[track_caller]
-    fn assert_explained(schema: &str, doc: &str, expected: &[(&str, &str)]) {
-        let got = explained_strs(schema, doc);
-        let got: Vec<_> = got.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        assert_eq!(got, expected);
-    }
-
-    #[test]
-    fn invalid_value_names_the_violated_facet() {
-        let cases: &[(&str, &str, &str)] = &[
-            (
-                r#"xsd:string { minLength = "3" }"#,
-                "na",
-                "must have a character count of at least 3 (it has 2)",
-            ),
-            (
-                r#"xsd:string { maxLength = "1" }"#,
-                "na",
-                "must have a character count of at most 1 (it has 2)",
-            ),
-            (
-                r#"xsd:string { length = "3" }"#,
-                "na",
-                "must have a character count of exactly 3 (it has 2)",
-            ),
-            (
-                r#"xsd:string { minLength = "3" maxLength = "5" }"#,
-                "na",
-                "must have a character count of at least 3 (it has 2)",
-            ),
-            (
-                r#"xsd:string { minLength = "3" maxLength = "5" }"#,
-                "abcdefg",
-                "must have a character count of at most 5 (it has 7)",
-            ),
-            (
-                r#"xsd:string { pattern = "[a-z]+[0-9]" }"#,
-                "ab",
-                r#"must match the pattern "[a-z]+[0-9]""#,
-            ),
-            (
-                r#"xsd:decimal { minInclusive = "0" }"#,
-                "-0.1",
-                "must be greater than or equal to 0",
-            ),
-            (
-                r#"xsd:decimal { maxExclusive = "100" }"#,
-                "100",
-                "must be less than 100",
-            ),
-            (
-                r#"xsd:decimal { fractionDigits = "2" }"#,
-                "1.234",
-                "must have a fraction digit count of at most 2 (it has 3)",
-            ),
-            (
-                r#"xsd:decimal { fractionDigits = "0" }"#,
-                "1.5",
-                "must have a fraction digit count of 0 (it has 1)",
-            ),
-            (
-                r#"xsd:integer { totalDigits = "2" }"#,
-                "123",
-                "must have a digit count of at most 2 (it has 3)",
-            ),
-            (
-                r#"xsd:integer { minExclusive = "0" }"#,
-                "0",
-                "must be greater than 0",
-            ),
-            ("xsd:integer", "1.5", "must be a valid integer"),
-            ("xsd:byte", "128", "must be within the range of byte"),
-            (
-                "xsd:positiveInteger",
-                "0",
-                "must be within the range of positiveInteger",
-            ),
-            (
-                r#"xsd:hexBinary { maxLength = "1" }"#,
-                "0a0b",
-                "must have a byte count of at most 1 (it has 2)",
-            ),
-            (
-                r#"xsd:NMTOKENS { minLength = "2" }"#,
-                "a",
-                "must have an item count of at least 2 (it has 1)",
-            ),
-            (
-                r#"xsd:float { minInclusive = "0.1" }"#,
-                "0",
-                "must be greater than or equal to 0.1",
-            ),
-            (
-                r#"xsd:double { maxInclusive = "INF" minExclusive = "-INF" }"#,
-                "-INF",
-                "must be greater than -INF",
-            ),
-            (
-                r#"xsd:date { minInclusive = "2020-01-01" }"#,
-                "2019-12-31",
-                "must be 2020-01-01 or later",
-            ),
-            (
-                r#"xsd:dateTime { maxExclusive = "2020-01-01T10:00:00.25Z" }"#,
-                "2020-01-01T10:00:00.25Z",
-                "must be earlier than 2020-01-01T10:00:00.25Z",
-            ),
-            (
-                r#"xsd:time { maxInclusive = "12:30:00" }"#,
-                "13:00:00",
-                "must be 12:30:00 or earlier",
-            ),
-            (
-                r#"xsd:gYear { minInclusive = "-0044" }"#,
-                "-0045",
-                "must be -0044 or later",
-            ),
-            (
-                r#"xsd:gYearMonth { minInclusive = "2020-02" }"#,
-                "2020-01",
-                "must be 2020-02 or later",
-            ),
-            (
-                r#"xsd:gMonthDay { minInclusive = "--02-29" }"#,
-                "--02-28",
-                "must be --02-29 or later",
-            ),
-            (
-                r#"xsd:gMonth { minInclusive = "--03" }"#,
-                "--02",
-                "must be --03 or later",
-            ),
-            (
-                r#"xsd:gDay { minInclusive = "---10" }"#,
-                "---09",
-                "must be ---10 or later",
-            ),
-            // Bounds are shown as written, not as normalized, which for this one is to UTC
-            (
-                r#"xsd:date { minInclusive = "2020-01-01+05:00" }"#,
-                "2019-12-31Z",
-                "must be 2020-01-01+05:00 or later",
-            ),
-            (
-                r#"xsd:decimal { minInclusive = " +1.50 " }"#,
-                "1",
-                "must be greater than or equal to +1.50",
-            ),
-            (
-                r#"xsd:duration { maxInclusive = "P1DT2H30.5S" }"#,
-                "P2D",
-                "must be less than or equal to P1DT2H30.5S",
-            ),
-            (
-                r#"xsd:duration { minExclusive = "PT0S" }"#,
-                "PT0S",
-                "must be greater than PT0S",
-            ),
-        ];
-        for (datatype, value, reason) in cases {
-            let got = explained_strs(
-                &format!("element a {{ {datatype} }}"),
-                &format!("<r><a>{value}</a></r>"),
-            );
-            assert_eq!(got, [(value.to_string(), reason.to_string())], "{datatype}");
-        }
-    }
-
-    #[test]
-    fn invalid_value_names_the_digit_limit() {
-        let value = "1".repeat(crate::model::datatype::xsd::MAX_DIGITS + 1);
-        let got = explained_strs(
-            "element a { xsd:integer }",
-            &format!("<r><a>{value}</a></r>"),
-        );
-        let reasons: Vec<_> = got.iter().map(|(_, reason)| reason.as_str()).collect();
-        assert_eq!(
-            reasons,
-            [
-                "must have a significant digit count within this validator's limit of 100 (it has 101)"
-            ]
-        );
-    }
-
-    #[test]
-    fn invalid_value_explains_list_at_the_failing_item() {
-        // Several lists, as a schema allowing tokens in any order might have: the reason comes
-        // from what is allowed after the items that matched, in the lists that matched most
-        assert_explained(
-            r#"element a {
-                 token "all"
-                 | list { "additions", "removals"?, "text"? }
-                 | list { "additions", "text"?, "removals"? }
-                 | list { "removals", "additions"? }
-               }*"#,
-            "<r><a>additions bogus</a><a>removals removals</a></r>",
-            &[
-                (
-                    "additions bogus",
-                    r#"must be equal to "all", or list item "bogus" must be equal to "removals" or "text""#,
-                ),
-                (
-                    "removals removals",
-                    r#"must be equal to "all" or list item "removals" must be equal to "additions""#,
-                ),
-            ],
-        );
-    }
-
-    #[test]
-    fn invalid_value_explains_qname_using_document_namespaces() {
-        let got = explained(
-            r#"namespace x = "urn:a"
-               start = element r { element q { xsd:QName }, element v { xsd:QName "x:y" } }"#,
-            r#"<r xmlns:p="urn:b"><q>zz:y</q><v>p:y</v></r>"#,
-        );
-        let got: Vec<_> = got.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        assert_eq!(
-            got,
-            [
-                ("zz:y", r#"uses the prefix "zz", which is not declared"#),
-                ("p:y", r#"must be equal to "{urn:a}y" (it is "{urn:b}y")"#),
-            ]
-        );
     }
 
     #[test]
@@ -2523,11 +1402,14 @@ mod tests {
             .validate_all(b"<root>text<a/>&undefined;</root>")
             .unwrap_err();
         assert_eq!(errors.len(), 2, "got {errors:?}");
-        assert_matches!(
-            errors[0],
-            super::ValidatorError::NotAllowed { kind: "text", .. }
+        assert_eq!(
+            errors[0].kind,
+            "Schema(NotAllowed(NotAllowed { event: Text, .. }))"
         );
-        assert_matches!(errors[1], super::ValidatorError::UndefinedEntity { .. });
+        assert_eq!(
+            errors[1].kind,
+            r#"Xml(UndefinedEntity { name: "undefined" })"#
+        );
     }
 
     #[test]
@@ -2538,38 +1420,34 @@ mod tests {
         let mut v = Case::new(&f.schema);
         let errors = v.validate_all(doc).unwrap_err();
         assert_eq!(errors.len(), 1, "got {errors:?}");
-        assert_matches!(
-            errors[0],
-            super::ValidatorError::OutsideRootElement { kind: "text", .. }
+        assert_eq!(
+            errors[0].kind,
+            "Xml(OutsideRootElement { construct: Text })"
         );
 
         let mut v = Case::new(&f.schema);
         let errors = match crate::validator::validate_reader(&mut v.v, &doc[..]) {
             Ok(()) => vec![],
-            Err(super::ReadError::Invalid) => v.errors.take(),
+            Err(super::ReadError::Rejected(Rejection::NotWellFormed)) => v.errors.take(),
             Err(e) => panic!("{e}"),
         };
         assert_eq!(errors.len(), 1, "got {errors:?}");
-        assert_matches!(
-            errors[0],
-            super::ValidatorError::OutsideRootElement { kind: "text", .. }
+        assert_eq!(
+            errors[0].kind,
+            "Xml(OutsideRootElement { construct: Text })"
         );
     }
 
     /// Validates `doc` as it arrives in chunks of `size` bytes, keeping what each
     /// [`Validator::feed`] leaves unconsumed for the next call, as a caller must.
     /// Returns the result and the errors reported.
-    fn push_in_chunks(
-        v: &mut Case,
-        doc: &[u8],
-        size: usize,
-    ) -> (Result<(), super::Invalid>, String) {
+    fn push_in_chunks(v: &mut Case, doc: &[u8], size: usize) -> (Result<(), Rejection>, String) {
         let mut buf = vec![];
         for chunk in doc.chunks(size) {
             buf.extend_from_slice(chunk);
             match v.feed(&buf) {
                 Ok(consumed) => drop(buf.drain(..consumed)),
-                Err(super::Invalid) => break,
+                Err(_) => break,
             }
         }
         let result = v.finish(&buf);
@@ -2619,20 +1497,20 @@ mod tests {
         let mut v = Case::new(&f.schema);
         // The buffer ends partway through a tag, which is left for the next call
         assert_eq!(v.feed(b"<root><x/><y"), Ok(10));
-        assert!(!v.is_invalid());
+        assert!(v.rejection().is_none());
         // The validator recovers from the unexpected element, so carries on, but the document
         // is now known to be invalid
         assert_eq!(v.feed(b"<y/><x"), Ok(4));
-        assert!(v.is_invalid());
+        assert_eq!(v.rejection(), Some(Rejection::Invalid));
         // The caller stops here, having learned what it needs, without finishing the document
         v.reset();
         assert_eq!(v.errors.borrow().len(), 1);
 
         // The validator can then be reused for another document
         v.errors.take();
-        assert!(!v.is_invalid());
+        assert!(v.rejection().is_none());
         assert_eq!(v.feed(b"<root><x/></root>"), Ok(17));
-        assert!(!v.is_invalid());
+        assert!(v.rejection().is_none());
         assert_eq!(v.finish(b""), Ok(()));
     }
 
@@ -2640,12 +1518,12 @@ mod tests {
     fn push_validation_ignores_input_after_fatal_error() {
         let f = Fixture::correct("start = element root { empty }");
         let mut v = Case::new(&f.schema);
-        assert_eq!(v.feed(b"<root></wrong>"), Err(super::Invalid));
-        assert_eq!(v.feed(b"<more"), Err(super::Invalid));
-        assert_eq!(v.finish(b"<more"), Err(super::Invalid));
+        assert_eq!(v.feed(b"<root></wrong>"), Err(Rejection::NotWellFormed));
+        assert_eq!(v.feed(b"<more"), Err(Rejection::NotWellFormed));
+        assert_eq!(v.finish(b"<more"), Err(Rejection::NotWellFormed));
         let errors = v.errors.take();
         assert_eq!(errors.len(), 1, "got {errors:?}");
-        assert_matches!(errors[0], super::ValidatorError::MismatchedEndTag { .. });
+        assert!(errors[0].kind.starts_with("Xml(MismatchedEndTag"));
     }
 
     #[test]
@@ -2666,21 +1544,88 @@ mod tests {
     }
 
     #[test]
-    fn name_longer_than_read_buffer_is_a_read_error_not_a_validation_error() {
+    fn name_longer_than_read_buffer_leaves_validity_undetermined() {
         // Unlike text and attribute values, which are passed on in pieces, a name must be read
         // whole
-        let f = Fixture::correct("start = element * { empty }");
-        let mut v = Case::new(&f.schema);
-        let doc = format!("<{}/>", "x".repeat(100));
+        let f = Fixture::correct("start = element * { element * { empty }* }");
+        let read = |doc: String| {
+            let mut v = Case::new(&f.schema);
+            let result =
+                crate::validator::validate_reader_with_capacity(&mut v.v, &mut doc.as_bytes(), 64);
+            let kinds: Vec<_> = v
+                .errors
+                .take()
+                .into_iter()
+                .map(|e| (e.kind, e.span))
+                .collect();
+            (result, kinds)
+        };
+        let long = "x".repeat(100);
+        let limit = || "Limit(BufferTooSmall { capacity: 64 })".to_string();
+
+        let (result, errors) = read(format!("<{long}/>"));
         assert_matches!(
-            crate::validator::validate_reader_with_capacity(&mut v.v, &mut doc.as_bytes(), 64),
-            Err(super::ReadError::BufferTooSmall { .. })
+            result,
+            Err(super::ReadError::Rejected(Rejection::Undetermined))
         );
-        assert!(v.errors.borrow().is_empty());
+        assert_eq!(errors, [(limit(), 0..0)]);
+
+        // An error before that still shows the document to be invalid
+        let (result, errors) = read(format!("<a><b><c/></b><{long}/></a>"));
+        assert_matches!(result, Err(super::ReadError::Rejected(Rejection::Invalid)));
+        assert_eq!(
+            errors,
+            [
+                (
+                    "Schema(NotAllowed(NotAllowed { event: StartElement, .. }))".to_string(),
+                    7..8
+                ),
+                (limit(), 14..14)
+            ]
+        );
+    }
+
+    #[test]
+    fn rejection_prefers_what_is_known_of_the_document() {
+        let f = Fixture::correct("start = element a { element * { text }* }");
+        for (doc, expected) in [
+            ("<a>x</a>", Rejection::Invalid),
+            ("<a>", Rejection::NotWellFormed),
+            ("<?xml version='2.0'?><a/>", Rejection::Undetermined),
+            ("<a>x<b>", Rejection::Invalid),
+            ("<!DOCTYPE a><a>x<b>&e;</b></a>", Rejection::Invalid),
+            ("<!DOCTYPE a><a><b>&e;</b></a>", Rejection::Undetermined),
+            ("<a><b>&e;</b></a>", Rejection::NotWellFormed),
+            // Validation continues past a bad name
+            (
+                "<!DOCTYPE a><a><b!/><b>&e;</b></a>",
+                Rejection::NotWellFormed,
+            ),
+        ] {
+            let mut v = Case::new(&f.schema);
+            assert_eq!(
+                validate_slice(&mut v.v, doc.as_bytes()),
+                Err(expected),
+                "{doc}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_over_the_limit_is_reported_with_its_span() {
+        let text = "x".repeat(super::MAX_TEXT_BUFFER + 1);
+        let errors = validate_doc(
+            "start = element a { xsd:string }",
+            &format!("<a>{text}</a>"),
+        )
+        .unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind, "Limit(TextTooLong)");
+        assert_eq!(errors[0].span, 3..3 + text.len() as u64);
     }
 
     /// Validates `doc`, which is expected to be well-formed, against `schema`.
-    fn validate_doc(schema: &str, doc: &str) -> Result<(), Vec<crate::validator::ValidatorError>> {
+    fn validate_doc(schema: &str, doc: &str) -> Result<(), Vec<Reported>> {
         let f = Fixture::correct(schema);
         Case::new(&f.schema).validate_all(doc.as_bytes())
     }
@@ -2698,16 +1643,15 @@ mod tests {
     }
 
     #[test]
-    fn entity_declared_in_dtd_is_undefined() {
+    fn entity_declared_in_dtd_is_unsupported() {
         // The DOCTYPE is skipped, including the `]>` in the literal
         let doc = r#"<!DOCTYPE r [<!ENTITY e "]>">]><r v="&e;">&e;</r>"#;
         let errors =
             validate_doc("start = element r { attribute v { text }, text }", doc).unwrap_err();
-        assert_matches!(
-            &errors[..],
-            [super::ValidatorError::UndefinedEntity { name, span }, ..]
-                if name == "e" && doc[span.start as usize..span.end as usize] == *"e"
-        );
+        assert_eq!(errors.len(), 1);
+        // The DTD may well define it, so the document can't be said to be ill-formed
+        assert_eq!(errors[0].kind, r#"Unsupported(Entity { name: "e" })"#);
+        assert_eq!(errors[0].source, "e");
     }
 
     const NESTING_SCHEMA: &str = "start = e  e = element e { e? }";
@@ -2727,20 +1671,18 @@ mod tests {
         let max = super::infoset::MAX_ELEMENT_DEPTH;
         let doc = nested(max + 1);
         let errors = validate_doc(NESTING_SCHEMA, &doc).unwrap_err();
-        assert_matches!(
-            &errors[..],
-            [super::ValidatorError::ElementTooDeep { span }]
-                if span.start as usize == max * 3 + 1 && doc[span.start as usize..span.end as usize] == *"e"
-        );
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind, "Limit(ElementTooDeep)");
+        let start = max as u64 * 3 + 1;
+        assert_eq!(errors[0].span, start..start + 1);
     }
 
     #[test]
     fn deeply_nested_document_does_not_exhaust_patterns() {
         let doc = nested(40_000);
         let errors = validate_doc(NESTING_SCHEMA, &doc).unwrap_err();
-        // Not assert_matches! - would print every error
         assert!(
-            matches!(&errors[..], [super::ValidatorError::ElementTooDeep { .. }]),
+            matches!(&errors[..], [e] if e.kind == "Limit(ElementTooDeep)"),
             "{} errors, first: {:?}",
             errors.len(),
             errors[0]
@@ -2783,7 +1725,7 @@ mod tests {
         // The document is valid, so it must not be reported as invalid against the schema.
         let errors = validate_doc(WIDE_SCHEMA, &wide(16)).unwrap_err();
         assert!(
-            matches!(&errors[..], [super::ValidatorError::TooManyDerivedPatterns]),
+            matches!(&errors[..], [e] if e.kind == "Limit(TooManyPatterns)"),
             "{} errors, first: {:?}",
             errors.len(),
             errors.first()
@@ -2825,11 +1767,9 @@ mod tests {
             format!(r#"<r v="{long}&amp;"/>"#),
         ] {
             let errors = validate_doc(schema, &doc).unwrap_err();
-            assert_matches!(
-                &errors[..],
-                [super::ValidatorError::AttributeValueTooLong { span }]
-                    if doc[span.start as usize..span.end as usize] == *"v"
-            );
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].kind, "Limit(AttributeValueTooLong)");
+            assert_eq!(errors[0].source, "v");
         }
     }
 
@@ -2844,16 +1784,17 @@ mod tests {
         let result =
             crate::validator::validate_reader_with_capacity(&mut case.v, &mut doc.as_bytes(), 4096);
         assert_matches!(result, Err(_));
-        assert_matches!(
-            case.errors.borrow()[..],
-            [super::ValidatorError::AttributeValueTooLong { .. }]
-        );
+        let errors = case.errors.take();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind, "Limit(AttributeValueTooLong)");
     }
 
     #[test]
     fn valid_document_reports_nothing_to_sink() {
         let f = Fixture::correct("start = element root { empty }");
-        let mut v = Validator::new(&f.schema, |_: &_, err| panic!("unexpected error {err:?}"));
+        let mut v = Validator::new(&f.schema, |err: Error<'_>| {
+            panic!("unexpected error {err:?}")
+        });
         assert!(crate::validator::validate_reader(&mut v, &b"<root/>"[..]).is_ok());
     }
 
@@ -3182,38 +2123,13 @@ mod tests {
     }
 
     #[test]
-    fn error_message_includes_namespace() {
-        let schema = "namespace foo = \"urn:foo\" \
-                      start = element foo:root { \
-                          element foo:child { text } \
-                      }";
-        let f = Fixture::correct(schema);
-
-        let xml = "<root xmlns=\"urn:foo\"><wrong xmlns=\"urn:bar\">text</wrong></root>";
-        let mut v = Case::new(&f.schema);
-        let (_, diagnostics) = first_diagnostics(&mut v, xml.as_bytes());
-        let messages: Vec<_> = diagnostics.iter().map(|d| d.message.as_str()).collect();
-        assert!(
-            messages.iter().any(|m| m.contains("{urn:foo}child")),
-            "Error should mention namespace URI, got: {messages:?}"
+    fn expected_names_include_namespace() {
+        let errs = all_errors(
+            r#"namespace foo = "urn:foo"
+               start = element foo:root { element foo:child { text } | element child { text } }"#,
+            r#"<root xmlns="urn:foo"><wrong xmlns="urn:bar">text</wrong></root>"#,
         );
-    }
-
-    #[test]
-    fn error_message_no_namespace_omits_braces() {
-        let schema = "start = element root { element child { text } }";
-        let f = Fixture::correct(schema);
-
-        let xml = "<root><wrong>text</wrong></root>";
-        let mut v = Case::new(&f.schema);
-        let (_, diagnostics) = first_diagnostics(&mut v, xml.as_bytes());
-        let messages: Vec<_> = diagnostics.iter().map(|d| d.message.as_str()).collect();
-        assert!(
-            messages
-                .iter()
-                .any(|m| m.contains("child") && !m.contains('{')),
-            "Error for no-namespace element should not have braces, got: {messages:?}"
-        );
+        assert_eq!(errs[0].expected, ["{urn:foo}child", "child"]);
     }
 
     #[test]
@@ -3231,13 +2147,7 @@ mod tests {
         let f = Fixture::correct("start = element * { empty }");
         let mut v = Case::new(&f.schema);
         let err = v.validate_all(b"<b!ad/>").unwrap_err().remove(0);
-        assert_matches!(
-            err,
-            super::ValidatorError::InvalidName {
-                kind: "element",
-                ..
-            }
-        );
+        assert_eq!(err.kind, "Xml(InvalidName { construct: Element })");
     }
 
     #[test]
@@ -3247,7 +2157,10 @@ mod tests {
         let f = Fixture::correct("start = element a { empty }");
         let mut v = Case::new(&f.schema);
         let err = v.validate_all(b"<1bad/>").unwrap_err().remove(0);
-        assert_matches!(err, super::ValidatorError::InvalidName { .. });
+        assert_eq!(
+            err.kind,
+            "Xml(InvalidName { construct: ElementOrAttribute })"
+        );
     }
 
     #[test]
@@ -3262,13 +2175,7 @@ mod tests {
             .validate_all(b"<a x=\"v\" b@d=\"x\"/>")
             .unwrap_err()
             .remove(0);
-        assert_matches!(
-            err,
-            super::ValidatorError::InvalidName {
-                kind: "attribute",
-                ..
-            }
-        );
+        assert_eq!(err.kind, "Xml(InvalidName { construct: Attribute })");
     }
 
     #[test]
@@ -3305,7 +2212,7 @@ mod tests {
             .validate_all(b"<a x=\"1\" x=\"2\"/>")
             .unwrap_err()
             .remove(0);
-        assert_matches!(err, super::ValidatorError::DuplicateAttribute { .. });
+        assert_eq!(err.kind, "Xml(DuplicateAttribute)");
     }
 
     #[test]
@@ -3314,10 +2221,8 @@ mod tests {
         let mut v = Case::new(&f.schema);
         let doc = b"<e xmlns:a=\"u\" xmlns:b=\"u\" a:x=\"1\" b:x=\"2\"/>";
         let err = v.validate_all(doc).unwrap_err().remove(0);
-        assert_matches!(
-            err,
-            super::ValidatorError::DuplicateAttribute { span } if span == (35..38)
-        );
+        assert_eq!(err.kind, "Xml(DuplicateAttribute)");
+        assert_eq!(err.span, 35..38);
     }
 
     #[test]
@@ -3336,7 +2241,7 @@ mod tests {
             .validate_all(b"<a xmlns=\"urn:x\" xmlns=\"urn:y\"/>")
             .unwrap_err()
             .remove(0);
-        assert_matches!(err, super::ValidatorError::DuplicateAttribute { .. });
+        assert_eq!(err.kind, "Xml(DuplicateAttribute)");
     }
 
     #[test]
@@ -3344,11 +2249,11 @@ mod tests {
         let f = Fixture::correct("start = element a { empty }");
         let mut v = Case::new(&f.schema);
         let err = v.validate_all(b"<a></b>").unwrap_err().remove(0);
-        assert_matches!(
-            err,
-            super::ValidatorError::MismatchedEndTag { span, start: Some(start) }
-                if span == (5..6) && start == (1..2)
+        assert_eq!(
+            err.kind,
+            "Xml(MismatchedEndTag { start: Some(Span { start: 1, end: 2 }) })"
         );
+        assert_eq!(err.span, 5..6);
     }
 
     #[test]
@@ -3360,7 +2265,7 @@ mod tests {
             .validate_all(b"<p:a xmlns:p=\"urn:x\" xmlns:q=\"urn:x\"></q:a>")
             .unwrap_err()
             .remove(0);
-        assert_matches!(err, super::ValidatorError::MismatchedEndTag { .. });
+        assert!(err.kind.starts_with("Xml(MismatchedEndTag"));
     }
 
     #[test]
@@ -3368,9 +2273,9 @@ mod tests {
         let f = Fixture::correct("start = element a { empty }");
         let mut v = Case::new(&f.schema);
         let errs = v.validate_all(b"<a/></a>").unwrap_err();
-        assert_matches!(
-            errs.last(),
-            Some(super::ValidatorError::MismatchedEndTag { start: None, .. })
+        assert_eq!(
+            errs.last().unwrap().kind,
+            "Xml(MismatchedEndTag { start: None })"
         );
     }
 
@@ -3379,10 +2284,8 @@ mod tests {
         let f = Fixture::correct("start = element a { element b { empty } }");
         let mut v = Case::new(&f.schema);
         let err = v.validate_all(b"<a><b>").unwrap_err().remove(0);
-        assert_matches!(
-            err,
-            super::ValidatorError::UnclosedElement { span } if span == (4..5)
-        );
+        assert_eq!(err.kind, "Xml(UnclosedElement)");
+        assert_eq!(err.span, 4..5);
     }
 
     #[test]
@@ -3391,7 +2294,9 @@ mod tests {
         for doc in ["", " \n", "<?xml version=\"1.0\"?><!-- c -->"] {
             let mut v = Case::new(&f.schema);
             let err = v.validate_all(doc.as_bytes()).unwrap_err().remove(0);
-            assert_matches!(err, super::ValidatorError::MissingRootElement, "{doc:?}");
+            assert_eq!(err.kind, "Xml(MissingRootElement)", "{doc:?}");
+            let end = doc.len() as u64;
+            assert_eq!(err.span, end..end, "{doc:?}");
         }
     }
 
@@ -3409,9 +2314,9 @@ mod tests {
         ] {
             let mut v = Case::new(&f.schema);
             let err = v.validate_all(doc.as_bytes()).unwrap_err().remove(0);
-            assert_matches!(
-                err,
-                super::ValidatorError::OutsideRootElement { kind, .. } if kind == expected,
+            assert_eq!(
+                err.message,
+                format!("{expected} not allowed outside the root element"),
                 "{doc:?}"
             );
         }
@@ -3429,37 +2334,55 @@ mod tests {
     fn invalid_prolog_rejected() {
         let f = Fixture::correct("start = element a { element b { empty }? }");
         let cases = [
-            ("<?xml version=\"9.9\"?><a/>", "version", 0..21),
-            ("<?xml version=\"1.\"?><a/>", "version", 0..20),
-            ("<?xml version=\"1.0a\"?><a/>", "version", 0..22),
-            (" <?xml version=\"1.0\"?><a/>", "xml decl", 1..22),
-            ("\n<?xml version=\"1.0\"?><a/>", "xml decl", 1..22),
-            ("<!DOCTYPE a><!DOCTYPE a><a/>", "duplicate doctype", 12..23),
-            ("<a/><!DOCTYPE  a>", "misplaced doctype", 4..16),
-            ("<a><!DOCTYPE a></a>", "misplaced doctype", 3..14),
-            ("<a><b/><!DOCTYPE a></a>", "misplaced doctype", 7..18),
+            (
+                "<?xml version=\"9.9\"?><a/>",
+                r#"Unsupported(XmlVersion { version: "9.9" })"#,
+                0..21,
+            ),
+            (
+                "<?xml version=\"1.\"?><a/>",
+                r#"Unsupported(XmlVersion { version: "1." })"#,
+                0..20,
+            ),
+            (
+                "<?xml version=\"1.0a\"?><a/>",
+                r#"Unsupported(XmlVersion { version: "1.0a" })"#,
+                0..22,
+            ),
+            (
+                " <?xml version=\"1.0\"?><a/>",
+                "Xml(MisplacedXmlDeclaration)",
+                1..22,
+            ),
+            (
+                "\n<?xml version=\"1.0\"?><a/>",
+                "Xml(MisplacedXmlDeclaration)",
+                1..22,
+            ),
+            (
+                "<!DOCTYPE a><!DOCTYPE a><a/>",
+                "Xml(DuplicateDoctype { first: Span { start: 0, end: 11 } })",
+                12..23,
+            ),
+            ("<a/><!DOCTYPE  a>", "Xml(MisplacedDoctype)", 4..16),
+            ("<a><!DOCTYPE a></a>", "Xml(MisplacedDoctype)", 3..14),
+            ("<a><b/><!DOCTYPE a></a>", "Xml(MisplacedDoctype)", 7..18),
         ];
         for (doc, expected, expected_span) in cases {
             let mut v = Case::new(&f.schema);
             let err = v.validate_all(doc.as_bytes()).unwrap_err().remove(0);
-            let (kind, span) = match &err {
-                ValidatorError::UnsupportedXmlVersion { span, .. } => ("version", span),
-                ValidatorError::MisplacedXmlDeclaration { span } => ("xml decl", span),
-                ValidatorError::DuplicateDoctype { span, first } => {
-                    assert_eq!(*first, 0..11, "{doc:?}");
-                    ("duplicate doctype", span)
-                }
-                ValidatorError::MisplacedDoctype { span } => ("misplaced doctype", span),
-                _ => panic!("{doc:?}: unexpected {err:?}"),
-            };
-            assert_eq!((kind, span.clone()), (expected, expected_span), "{doc:?}");
+            assert_eq!(
+                (&err.kind[..], &err.span),
+                (expected, &expected_span),
+                "{doc:?}"
+            );
         }
         let mut v = Case::new(&f.schema);
         let err = v
             .validate_all(b"<?xml version='9.9'?><a/>")
             .unwrap_err()
             .remove(0);
-        assert_eq!(err.to_string(), "unsupported XML version \"9.9\"");
+        assert_eq!(err.message, "unsupported XML version \"9.9\"");
     }
 
     #[test]
@@ -3497,7 +2420,7 @@ mod tests {
         // 0xC0 is an invalid UTF-8 lead byte (overlong encoding).
         let bad = b"<a>hello\xC0world</a>";
         let err = v.validate_all(bad).unwrap_err().remove(0);
-        assert_matches!(err, super::ValidatorError::InvalidUtf8 { kind: "text", .. });
+        assert_eq!(err.kind, "Xml(InvalidUtf8 { within: Text })");
     }
 
     #[test]
@@ -3509,7 +2432,7 @@ mod tests {
         // Lone continuation byte — invalid UTF-8.
         let bad = b"<a>\x80</a>";
         let err = v.validate_all(bad).unwrap_err().remove(0);
-        assert_matches!(err, super::ValidatorError::InvalidUtf8 { kind: "text", .. });
+        assert_eq!(err.kind, "Xml(InvalidUtf8 { within: Text })");
     }
 
     #[test]
@@ -3518,16 +2441,10 @@ mod tests {
         let mut v = Case::new(&f.schema);
         let bad = b"<a><![CDATA[\xFF]]></a>";
         let err = v.validate_all(bad).unwrap_err().remove(0);
-        assert_matches!(
-            err,
-            super::ValidatorError::InvalidUtf8 {
-                kind: "CDATA content",
-                ..
-            }
-        );
+        assert_eq!(err.kind, "Xml(InvalidUtf8 { within: CdataSection })");
     }
 
-    fn first_error(doc: &[u8]) -> super::ValidatorError {
+    fn first_error(doc: &[u8]) -> Reported {
         let f = Fixture::correct("start = element a { attribute * { text }*, text }");
         let mut v = Case::new(&f.schema);
         v.validate_all(doc).unwrap_err().remove(0)
@@ -3536,30 +2453,24 @@ mod tests {
     #[test]
     fn illegal_chars_rejected() {
         let cases: &[(&[u8], &str, u32, u64)] = &[
-            (b"<a>x\x00y</a>", "text", 0, 4),
-            (b"<a>\x01</a>", "text", 1, 3),
-            (b"<a>\x1F</a>", "text", 0x1F, 3),
-            (b"<a>\x0B</a>", "text", 0xB, 3),
-            (b"<a>\xEF\xBF\xBE</a>", "text", 0xFFFE, 3),
-            (b"<a>\xEF\xBF\xBF</a>", "text", 0xFFFF, 3),
-            (b"<a><![CDATA[\x00]]></a>", "CDATA content", 0, 12),
-            (b"<a x='\x07'/>", "attribute value", 7, 6),
-            (b"<a><!--\x00--></a>", "comment", 0, 7),
-            (b"<!--\x0C--><a/>", "comment", 0xC, 4),
-            (b"<a/><!--\xEF\xBF\xBF-->", "comment", 0xFFFF, 8),
-            (b"<a><?pi \x00?></a>", "processing instruction", 0, 8),
+            (b"<a>x\x00y</a>", "Text", 0, 4),
+            (b"<a>\x01</a>", "Text", 1, 3),
+            (b"<a>\x1F</a>", "Text", 0x1F, 3),
+            (b"<a>\x0B</a>", "Text", 0xB, 3),
+            (b"<a>\xEF\xBF\xBE</a>", "Text", 0xFFFE, 3),
+            (b"<a>\xEF\xBF\xBF</a>", "Text", 0xFFFF, 3),
+            (b"<a><![CDATA[\x00]]></a>", "CdataSection", 0, 12),
+            (b"<a x='\x07'/>", "AttributeValue", 7, 6),
+            (b"<a><!--\x00--></a>", "Comment", 0, 7),
+            (b"<!--\x0C--><a/>", "Comment", 0xC, 4),
+            (b"<a/><!--\xEF\xBF\xBF-->", "Comment", 0xFFFF, 8),
+            (b"<a><?pi \x00?></a>", "ProcessingInstruction", 0, 8),
         ];
-        for &(doc, kind, code_point, offset) in cases {
+        for &(doc, within, code_point, offset) in cases {
             let err = first_error(doc);
-            let ValidatorError::IllegalChar {
-                span,
-                code_point: cp,
-                kind: k,
-            } = &err
-            else {
-                panic!("{doc:?}: expected IllegalChar, got {err:?}");
-            };
-            assert_eq!((*k, *cp, span.start), (kind, code_point, offset), "{doc:?}");
+            let expected =
+                format!("Xml(IllegalChar {{ code_point: {code_point}, within: {within} }})");
+            assert_eq!((err.kind, err.span.start), (expected, offset), "{doc:?}");
         }
     }
 
@@ -3580,9 +2491,9 @@ mod tests {
         ];
         for (doc, code_point) in cases {
             let err = first_error(doc.as_bytes());
-            assert_matches!(
-                err,
-                ValidatorError::IllegalCharRef { code_point: cp, .. } if cp == code_point,
+            assert_eq!(
+                err.kind,
+                format!("Xml(IllegalCharRef {{ code_point: {code_point} }})"),
                 "{doc}"
             );
         }
@@ -3603,13 +2514,7 @@ mod tests {
         let mut v = Case::new(&f.schema);
         let bad = b"<a x=\"hi\xC0there\"/>";
         let err = v.validate_all(bad).unwrap_err().remove(0);
-        assert_matches!(
-            err,
-            super::ValidatorError::InvalidUtf8 {
-                kind: "attribute value",
-                ..
-            }
-        );
+        assert_eq!(err.kind, "Xml(InvalidUtf8 { within: AttributeValue })");
     }
 
     #[test]
@@ -3620,22 +2525,7 @@ mod tests {
         let mut v = Case::new(&f.schema);
         let bad = b"<a xmlns:foo=\"urn:\xFFbad\"/>";
         let err = v.validate_all(bad).unwrap_err().remove(0);
-        assert_matches!(
-            err,
-            super::ValidatorError::InvalidUtf8 {
-                kind: "attribute value",
-                ..
-            }
-        );
-    }
-
-    fn unsupported_encoding(err: &super::ValidatorError) -> (&str, std::ops::Range<u64>) {
-        match err {
-            super::ValidatorError::UnsupportedEncoding { encoding, span } => {
-                (encoding.as_str(), span.clone())
-            }
-            other => panic!("expected UnsupportedEncoding, got {other:?}"),
-        }
+        assert_eq!(err.kind, "Xml(InvalidUtf8 { within: AttributeValue })");
     }
 
     #[test]
@@ -3650,11 +2540,7 @@ mod tests {
         let f = Fixture::correct("start = element a { empty }");
         let mut v = Case::new(&f.schema);
         let err = v.validate_all(b"\xEF\xBB\xBF<b/>").unwrap_err().remove(0);
-        let span = match err {
-            super::ValidatorError::NotAllowed { span, .. } => span,
-            other => panic!("unexpected {other:?}"),
-        };
-        assert_eq!(span, 4..5);
+        assert_eq!(err.span, 4..5);
     }
 
     #[test]
@@ -3674,12 +2560,20 @@ mod tests {
         let doc = b"<?xml version='1.0' encoding='ISO-8859-1'?><a>x</a>";
         let errors = v.validate_all(doc).unwrap_err();
         assert_eq!(errors.len(), 1, "got {errors:?}");
-        assert_eq!(unsupported_encoding(&errors[0]), ("ISO-8859-1", 0..5));
+        assert_eq!(
+            errors[0].kind,
+            r#"Unsupported(Encoding { encoding: "ISO-8859-1" })"#
+        );
+        assert_eq!(errors[0].span, 0..5);
 
         // A UTF-8 byte order mark does not excuse a declaration naming another encoding
         let doc = b"\xEF\xBB\xBF<?xml version='1.0' encoding='windows-1252'?><a/>";
         let errors = v.validate_all(doc).unwrap_err();
-        assert_eq!(unsupported_encoding(&errors[0]), ("windows-1252", 3..8));
+        assert_eq!(
+            errors[0].kind,
+            r#"Unsupported(Encoding { encoding: "windows-1252" })"#
+        );
+        assert_eq!(errors[0].span, 3..8);
     }
 
     #[test]
@@ -3690,15 +2584,11 @@ mod tests {
         let mut v = Case::new(&f.schema);
         let xml = b"<a>nope</a>";
         let err = v.validate_all(xml).unwrap_err().remove(0);
-        let span = match err {
-            super::ValidatorError::NotAllowed {
-                span, kind: "text", ..
-            } => span,
-            other => panic!("expected NotAllowed text error, got {other:?}"),
-        };
-        // "nope" starts at byte 3 in the document.
-        assert_eq!(span.start, 3, "span start should point at the text");
-        assert_eq!(span.end, 7, "span end should be after the text");
+        assert_eq!(
+            err.kind,
+            "Schema(NotAllowed(NotAllowed { event: Text, .. }))"
+        );
+        assert_eq!(err.source, "nope");
     }
 
     /// Runs `f` on its own thread, failing if it does not finish within `secs`, so that a
@@ -3868,7 +2758,7 @@ mod tests {
             "<x>5<y/></x>",
         );
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("kind: \"text\", "), "{errors:?}");
+        assert!(errors[0].contains("event: Text"), "{errors:?}");
         assert!(errors[0].contains("span: 3..4, "), "{errors:?}");
     }
 
@@ -3896,7 +2786,7 @@ mod tests {
         let schema = "start = element x { element y { empty }* }";
         let errors = text_errors(schema, "<x> a&amp;<![CDATA[b]]><!-- c -->d <y/></x>");
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("kind: \"text\", "), "{errors:?}");
+        assert!(errors[0].contains("event: Text"), "{errors:?}");
         assert!(errors[0].contains("span: 3..35, "), "{errors:?}");
         // Whitespace between elements is ignored
         Fixture::correct(schema).valid("<x>\n  <y/>\n  <y/>\n</x>");

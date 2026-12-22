@@ -11,8 +11,8 @@ use std::str::FromStr;
 
 /// XSD 1.0 anyURI lexical check: the value must be a valid URI reference
 /// once the characters that XLink 1.0 §5.4 says to escape (controls, space,
-/// `<>"{}|\\^\``, DEL and non-ASCII) have been %-escaped. This is what Jing
-/// does. Other URI syntax, such as `%`, `#` and `:`, still has to be valid.
+/// `<>"{}|\\^\``, DEL and non-ASCII) have been %-escaped. Other URI syntax,
+/// such as `%`, `#` and `:`, still has to be valid.
 fn is_valid_any_uri(value: &str) -> bool {
     use std::borrow::Cow;
     use std::fmt::Write;
@@ -38,9 +38,10 @@ fn is_valid_any_uri(value: &str) -> bool {
     } else {
         Cow::Borrowed(value)
     };
-    uriparse::URIReference::try_from(escaped.as_ref()).is_ok()
+    uri::Rfc2396UriRef::parse(&escaped).is_some()
 }
 
+mod uri;
 mod violation;
 pub(crate) use violation::{BYTE_COUNT, CHARACTER_COUNT, ITEM_COUNT, Violation};
 

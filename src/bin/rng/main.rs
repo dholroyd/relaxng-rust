@@ -1,12 +1,14 @@
 mod diagnostic;
 mod reason;
+mod source_text;
 
-use diagnostic::{Diagnostic, Level, Renderer};
+use diagnostic::{Diagnostic, SchemaReporter};
 use relaxng::model::{Compiler, Syntax};
 use relaxng::source::{SourceSpan, Sources};
 use relaxng::validator::{
     CoverageReport, Error, ReadError, Rejection, Schema, Validator, validate_reader,
 };
+use source_text::SourceText;
 
 use std::fs::File;
 use std::io::BufReader;
@@ -91,7 +93,7 @@ fn main() {
 }
 
 fn dump_diagnostic(compiler: &Compiler<relaxng::model::FsFiles>, err: &relaxng::model::RelaxError) {
-    Renderer::new(compiler.sources()).emit(diagnostic::schema_error(err));
+    SchemaReporter::new(compiler.sources()).emit(&diagnostic::schema_error(err));
 }
 
 fn make_compiler(syntax: Syntax) -> Compiler<relaxng::model::FsFiles> {
@@ -113,11 +115,12 @@ fn compile_schema(syntax: Syntax, schema: &Path) -> relaxng::model::CompileResul
 fn error_sink(xml: &Path) -> impl FnMut(Error<'_>) + '_ {
     // The source is only needed for diagnostic context, so read it on the first error rather
     // than holding valid documents in memory.
-    let mut source: Option<Option<Vec<u8>>> = None;
-    move |err: Error<'_>| match source.get_or_insert_with(|| std::fs::read(xml).ok()) {
-        Some(source) => {
-            diagnostic::emit_document_error(xml.to_string_lossy().to_string(), source, &err);
-        }
+    let mut document: Option<Option<SourceText<'_>>> = None;
+    move |err: Error<'_>| match document.get_or_insert_with(|| {
+        let source = std::fs::read(xml).ok()?;
+        Some(SourceText::from_bytes(xml.to_string_lossy(), &source))
+    }) {
+        Some(document) => diagnostic::emit_document_error(document, &err),
         None => eprintln!("Validation error in {xml:?}: {err}"),
     }
 }
@@ -196,18 +199,15 @@ fn lint(syntax: Syntax, schema: PathBuf) {
         }
     };
 
-    let renderer = Renderer::new(compiler.sources());
+    let reporter = SchemaReporter::new(compiler.sources());
     let mut warning_count = 0;
 
     // Check for unreachable definitions
     let unreachable = result.unreachable_definitions();
     for def in &unreachable {
-        renderer.emit(
-            Diagnostic::new(
-                Level::Warning,
-                format!("unreachable definition '{}'", def.name),
-            )
-            .primary(def.span, "defined here"),
+        reporter.emit(
+            &Diagnostic::warning(format!("unreachable definition '{}'", def.name))
+                .primary(def.span, "defined here"),
         );
         warning_count += 1;
     }
@@ -243,7 +243,7 @@ fn lint(syntax: Syntax, schema: PathBuf) {
                 (format!("no {datatype} value satisfies {facets}"), *span)
             }
         };
-        renderer.emit(Diagnostic::new(Level::Warning, message).at(span));
+        reporter.emit(&Diagnostic::warning(message).at(span));
         warning_count += 1;
     }
 
@@ -261,10 +261,8 @@ fn lint(syntax: Syntax, schema: PathBuf) {
         match &w.kind {
             relaxng::model::ambiguity::AmbiguityKind::AmbiguousGrammar { ambiguous_pairs } => {
                 for (span_a, span_b) in ambiguous_pairs {
-                    renderer.emit(
-                        Diagnostic::new(
-                            Level::Warning,
-                            "grammar is ambiguous: elements with overlapping names have ambiguous content models",
+                    reporter.emit(&
+                        Diagnostic::warning("grammar is ambiguous: elements with overlapping names have ambiguous content models",
                         )
                         .primary(*span_a, "this element")
                         .primary(*span_b, "ambiguous with this element"),
@@ -294,15 +292,15 @@ fn print_coverage_text(report: &CoverageReport, sources: &Sources) {
     }
 
     // Emit uncovered patterns as diagnostics for those with spans
-    let renderer = Renderer::new(sources);
+    let reporter = SchemaReporter::new(sources);
     let mut no_span_patterns = vec![];
     for p in &uncovered {
         if p.spans.is_empty() {
             no_span_patterns.push(p);
             continue;
         }
-        let d = Diagnostic::new(Level::Warning, format!("Uncovered {}: {}", p.kind, p.name));
-        renderer.emit(p.spans.iter().fold(d, |d, span| d.at(*span)));
+        let d = Diagnostic::warning(format!("Uncovered {}: {}", p.kind, p.name));
+        reporter.emit(&p.spans.iter().fold(d, |d, span| d.at(*span)));
     }
 
     for p in &no_span_patterns {

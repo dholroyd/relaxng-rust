@@ -116,6 +116,14 @@ pub(crate) struct ExpandedName<'a> {
     pub(crate) local_name: Name<'a>,
 }
 
+/// A name as it appears in the document.
+#[derive(Clone, Copy)]
+pub(crate) struct QualifiedName<'a> {
+    pub(crate) prefix: Option<Name<'a>>,
+    pub(crate) name: ExpandedName<'a>,
+    pub(crate) span: Span,
+}
+
 /// A complete start tag (or empty-element tag), with every attribute's value assembled and every
 /// prefix resolved.
 pub(crate) struct StartElement<'a> {
@@ -136,6 +144,7 @@ impl<'a> StartElement<'a> {
     pub(crate) fn attributes(&self) -> impl Iterator<Item = Attribute<'a>> {
         let (arena, stack) = (self.arena, self.stack);
         self.attrs.iter().map(move |a| Attribute {
+            prefix: a.prefix.map(|r| Name::new(arena.get_name(r))),
             name: ExpandedName {
                 namespace_uri: stack.namespace_uri(a.namespace),
                 local_name: Name::new(arena.get_name(a.local)),
@@ -148,11 +157,22 @@ impl<'a> StartElement<'a> {
 }
 
 pub(crate) struct Attribute<'a> {
+    pub(crate) prefix: Option<Name<'a>>,
     pub(crate) name: ExpandedName<'a>,
     pub(crate) name_span: Span,
     pub(crate) value_span: Span,
     /// The value with entity and character references expanded.
     pub(crate) value: &'a str,
+}
+
+impl<'a> Attribute<'a> {
+    pub(crate) fn qualified_name(&self) -> QualifiedName<'a> {
+        QualifiedName {
+            prefix: self.prefix,
+            name: self.name,
+            span: self.name_span,
+        }
+    }
 }
 
 /// The namespace declarations in scope at the current point in the document.
@@ -161,6 +181,16 @@ pub(crate) struct NamespaceScope<'a> {
 }
 
 impl<'a> NamespaceScope<'a> {
+    /// The name of the element that this is the scope of.
+    pub(crate) fn element(&self) -> QualifiedName<'a> {
+        self.stack.element_name(self.stack.scopes.len() - 1)
+    }
+
+    /// The name of the parent of [`Self::element`], which must not be the root.
+    pub(crate) fn parent_element(&self) -> QualifiedName<'a> {
+        self.stack.element_name(self.stack.scopes.len() - 2)
+    }
+
     /// The namespace URI bound to `prefix`, including the predeclared `xml` prefix. The empty
     /// prefix is never bound; see [`Self::default_namespace`].
     pub(crate) fn lookup_prefix(&self, prefix: &str) -> Option<&'a str> {
@@ -496,6 +526,8 @@ struct ElementScope {
     prefix: Option<NameRange>,
     local: NameRange,
     name_span: Span,
+    /// Resolved once the whole start tag has been read.
+    namespace: NsRef,
     /// Index into `ns_declarations` where this element's declarations start.
     ns_decl_start: u32,
     /// The default namespace declaration in scope outside this element, restored on pop.
@@ -547,6 +579,19 @@ impl ElementStack {
         }
     }
 
+    fn element_name(&self, index: usize) -> QualifiedName<'_> {
+        let scope = &self.scopes[index];
+        let name = |range| Name::new(get_name(&self.names, range));
+        QualifiedName {
+            prefix: scope.prefix.map(name),
+            name: ExpandedName {
+                namespace_uri: self.namespace_uri(scope.namespace),
+                local_name: name(scope.local),
+            },
+            span: scope.name_span,
+        }
+    }
+
     fn resolve_element_namespace(
         &self,
         prefix: Option<&[u8]>,
@@ -592,6 +637,7 @@ impl ElementStack {
             prefix,
             local,
             name_span: name.span(),
+            namespace: NsRef::None,
             ns_decl_start: self.ns_declarations.len() as u32,
             outer_default_ns: self.default_ns,
         });
@@ -928,6 +974,7 @@ impl<'s, 'h, H: Handler> Driver<'s, 'h, H> {
             }
         }
 
+        self.state.stack.scopes.last_mut().unwrap().namespace = elem_ns;
         let state = &self.state;
         let scope = state.stack.scopes.last().unwrap();
         let element = StartElement {

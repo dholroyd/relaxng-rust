@@ -2,7 +2,7 @@
 
 use super::MAX_TEXT_BUFFER;
 use super::explain;
-use super::infoset::{self, NamespaceScope};
+use super::infoset::{self, NamespaceScope, QualifiedName, to_span};
 use super::schema::{MAX_PATTERNS, Pat, PatId, PatternStore};
 use crate::model::NameClass;
 use crate::model::datatype::{DatatypeValues, Datatypes};
@@ -120,6 +120,83 @@ pub enum Violation<'a> {
     InvalidValue(InvalidValue<'a>),
 }
 
+impl<'a> Violation<'a> {
+    /// The element that is not allowed or, for any other error, the one that it was found in.
+    pub fn element(&self) -> NodeName<'a> {
+        self.nodes().element
+    }
+
+    /// The attribute that is not allowed, or whose value is not valid. `None` if the error is
+    /// about something else, including an attribute that is missing.
+    pub fn attribute(&self) -> Option<NodeName<'a>> {
+        self.nodes().attribute
+    }
+
+    fn nodes(&self) -> Nodes<'a> {
+        match self {
+            Violation::NotAllowed(e) => e.nodes,
+            Violation::InvalidValue(e) => e.nodes,
+        }
+    }
+}
+
+/// What in the document a [`Violation`] is about.
+#[derive(Clone, Copy)]
+pub(crate) struct Nodes<'a> {
+    pub(crate) element: NodeName<'a>,
+    pub(crate) attribute: Option<NodeName<'a>>,
+}
+
+/// The name of an element or attribute in a document. `Display` gives it as written there, with
+/// any prefix.
+#[derive(Clone, Copy)]
+pub struct NodeName<'a>(QualifiedName<'a>);
+
+impl<'a> NodeName<'a> {
+    /// `name` must be known to be valid.
+    pub(crate) fn new(name: QualifiedName<'a>) -> NodeName<'a> {
+        NodeName(name)
+    }
+
+    /// The namespace URI, or `None` if the name is not in a namespace.
+    pub fn namespace(&self) -> Option<&'a str> {
+        self.0.name.namespace_uri
+    }
+
+    pub fn prefix(&self) -> Option<&'a str> {
+        self.0.prefix.map(|p| p.as_str())
+    }
+
+    pub fn local_name(&self) -> &'a str {
+        self.0.name.local_name.as_str()
+    }
+
+    /// Where the name is, including any prefix. For an element, this is in its start tag.
+    pub fn span(&self) -> Span {
+        to_span(self.0.span)
+    }
+}
+
+impl fmt::Display for NodeName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(prefix) = self.prefix() {
+            write!(f, "{prefix}:")?;
+        }
+        f.write_str(self.local_name())
+    }
+}
+
+impl fmt::Debug for NodeName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeName")
+            .field("namespace", &self.namespace())
+            .field("prefix", &self.prefix())
+            .field("local_name", &self.local_name())
+            .field("span", &self.span())
+            .finish()
+    }
+}
+
 impl fmt::Display for Violation<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -135,6 +212,7 @@ impl fmt::Display for Violation<'_> {
 /// See [`Violation::NotAllowed`].
 #[derive(Clone, Copy)]
 pub struct NotAllowed<'a> {
+    pub(crate) nodes: Nodes<'a>,
     pub(crate) store: &'a PatternStore<'a>,
     pub(crate) event: Event,
     pub(crate) expected: PatId,
@@ -257,6 +335,7 @@ impl Collector<'_> {
 /// See [`Violation::InvalidValue`].
 #[derive(Clone, Copy)]
 pub struct InvalidValue<'a> {
+    pub(crate) nodes: Nodes<'a>,
     pub(crate) store: &'a PatternStore<'a>,
     pub(crate) ns: &'a NamespaceScope<'a>,
     pub(crate) kind: ValueKind,

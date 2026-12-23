@@ -147,6 +147,7 @@ impl Syntax {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RelaxError {
     Io(PathBuf, io::Error),
     /// Loading this file would take the total size of the schema's files over 4 GiB
@@ -244,6 +245,55 @@ pub enum RelaxError {
         span: SourceSpan,
         problem: ReservedBinding,
     },
+}
+
+impl RelaxError {
+    /// Where the error is in the schema.
+    ///
+    /// For an included file that couldn't be loaded, this is the reference to it. It is `None` only
+    /// when the top-level schema couldn't be loaded.
+    pub fn span(&self) -> Option<SourceSpan> {
+        let span = match self {
+            RelaxError::Io(..) | RelaxError::SchemaTooLarge(_) => return None,
+            RelaxError::IncludeError(span, err) => err.span().unwrap_or(*span),
+            RelaxError::DatatypeError(err) => err.span(),
+            RelaxError::RestrictionViolation(violation) => violation.span,
+            RelaxError::Parse(span, _)
+            | RelaxError::ExceptNeedsParentheses(span)
+            | RelaxError::TopLevelFollowAnnotation(span)
+            | RelaxError::XmlParse(span, _)
+            | RelaxError::NoParentAvailable(span)
+            | RelaxError::Input(span, _)
+            | RelaxError::DuplicateDefinition {
+                duplicate: span, ..
+            }
+            | RelaxError::UndefinedNamespacePrefix { span, .. }
+            | RelaxError::UndefinedReference { span, .. }
+            | RelaxError::UndefinedDatatypePrefix { span, .. }
+            | RelaxError::NamespacePrefixAlreadyDefined { span, .. }
+            | RelaxError::DatatypePrefixAlreadyDefined { span, .. }
+            | RelaxError::StartRuleNotDefined { span }
+            | RelaxError::DefineRulesMixesChoiceAndInterleave {
+                this_span: span, ..
+            }
+            | RelaxError::RecursiveReference { ref_span: span, .. }
+            | RelaxError::ElementAsChildOfAttribute {
+                element_span: span, ..
+            }
+            | RelaxError::RecursiveInclude { span, .. }
+            | RelaxError::IncludedFileMustBeGrammar { span }
+            | RelaxError::OverrideMissingFromInclude {
+                override_span: span,
+                ..
+            }
+            | RelaxError::InvalidAnnotationName { span, .. }
+            | RelaxError::DuplicateAnnotationAttribute {
+                duplicate: span, ..
+            }
+            | RelaxError::ReservedBinding { span, .. } => *span,
+        };
+        Some(span)
+    }
 }
 
 impl fmt::Display for RelaxError {
@@ -2424,6 +2474,37 @@ mod tests {
         let result = c.compile(Path::new("test.rnc")).unwrap();
         let unreachable = result.unreachable_definitions();
         assert!(unreachable.is_empty());
+    }
+
+    #[test]
+    fn error_span() {
+        struct FS;
+        impl Files for FS {
+            fn load(&self, name: &Path) -> io::Result<String> {
+                match name.to_str().unwrap() {
+                    "main.rnc" => Ok("include 'inc.rnc'".to_string()),
+                    "inc.rnc" => Ok("start = external 'missing.rnc'".to_string()),
+                    "bad.rnc" => Ok("include 'type.rnc'".to_string()),
+                    "type.rnc" => Ok("start = element a { xsd:nope }".to_string()),
+                    _ => Err(io::ErrorKind::NotFound.into()),
+                }
+            }
+        }
+        for (main, expected) in [
+            ("main.rnc", Some(("inc.rnc", "'missing.rnc'"))),
+            ("bad.rnc", Some(("type.rnc", "nope"))),
+            ("missing.rnc", None),
+        ] {
+            let mut c = Compiler::new(FS, Syntax::Compact);
+            let Err(err) = c.compile(Path::new(main)) else {
+                panic!("{main}: expected error");
+            };
+            let sources = c.sources();
+            let got = err
+                .span()
+                .map(|s| (sources.locate(s).0.name(), sources.text(s)));
+            assert_eq!(got, expected, "{main}");
+        }
     }
 
     /// Schema files held in memory, as (name, text) pairs

@@ -113,15 +113,19 @@ fn compile_schema(syntax: Syntax, schema: &Path) -> relaxng::model::CompileResul
 
 /// Reports each validation error on stderr, with the context of the document at `xml`.
 fn error_sink(xml: &Path) -> impl FnMut(Error<'_>) + '_ {
-    // The source is only needed for diagnostic context, so read it on the first error rather
-    // than holding valid documents in memory.
-    let mut document: Option<Option<SourceText<'_>>> = None;
-    move |err: Error<'_>| match document.get_or_insert_with(|| {
-        let source = std::fs::read(xml).ok()?;
-        Some(SourceText::from_bytes(xml.to_string_lossy(), &source))
-    }) {
-        Some(document) => diagnostic::emit_document_error(document, &err),
-        None => eprintln!("Validation error in {xml:?}: {err}"),
+    let mut document = None;
+    move |err| {
+        let document = document.get_or_insert_with(|| {
+            // Anything else, such as a pipe, can't be read again
+            let file = xml.is_file().then(|| File::open(xml).ok())??;
+            Some(SourceText::new(xml.to_string_lossy(), file))
+        });
+        let shown = document
+            .as_ref()
+            .is_some_and(|document| diagnostic::emit_document_error(document, &err).is_ok());
+        if !shown {
+            eprintln!("Validation error in {xml:?}: {err}");
+        }
     }
 }
 

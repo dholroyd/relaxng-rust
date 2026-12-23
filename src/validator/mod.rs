@@ -17,12 +17,13 @@ use xml_syntax_reader::Span as ReaderSpan;
 pub use coverage::{CoverageReport, TrackablePattern};
 pub use error::{
     Comparison, Construct, Error, ErrorKind, Event, Expected, InvalidValue, LengthBound,
-    LengthUnit, Limit, NotAllowed, Reason, Rejection, SyntaxError, Unsupported, ValueKind,
-    Violation, XmlError,
+    LengthUnit, Limit, NodeName, NotAllowed, Reason, Rejection, SyntaxError, Unsupported,
+    ValueKind, Violation, XmlError,
 };
 pub use schema::{Schema, SchemaError};
 
-use infoset::{Failure, Handler, NamespaceScope, StartElement, to_span};
+use error::Nodes;
+use infoset::{Failure, Handler, NamespaceScope, QualifiedName, StartElement, to_span};
 use schema::*;
 
 /// The most text, in bytes, that is buffered to check against a datatype.
@@ -64,6 +65,8 @@ impl std::error::Error for ReadError {
 /// An error that validation recovers from, before it is passed to the sink.
 struct Recoverable<'e> {
     span: Span,
+    /// The attribute that this is about, if it is about one.
+    attribute: Option<QualifiedName<'e>>,
     problem: Problem<'e>,
 }
 
@@ -399,13 +402,24 @@ impl<'s> Engine<'s> {
         self.rejection = None;
     }
 
-    /// Passes an error that validation recovers from to the sink, with the namespace
-    /// declarations in scope where it was found, for explanations that need them.
-    fn report(&mut self, err: Recoverable<'_>, ns: &NamespaceScope<'_>, sink: &mut Sink<'_>) {
+    /// Passes an error that validation recovers from to the sink, with the element it was found in
+    /// and the namespace declarations in scope there, for explanations that need them.
+    fn report(
+        &mut self,
+        err: Recoverable<'_>,
+        element: QualifiedName<'_>,
+        ns: &NamespaceScope<'_>,
+        sink: &mut Sink<'_>,
+    ) {
         let store = &self.store;
+        let nodes = Nodes {
+            element: NodeName::new(element),
+            attribute: err.attribute.map(NodeName::new),
+        };
         let kind = match err.problem {
             Problem::NotAllowed { event, expected } => {
                 ErrorKind::Schema(Violation::NotAllowed(NotAllowed {
+                    nodes,
                     store,
                     event,
                     expected,
@@ -416,6 +430,7 @@ impl<'s> Engine<'s> {
                 value,
                 expected,
             } => ErrorKind::Schema(Violation::InvalidValue(InvalidValue {
+                nodes,
                 store,
                 ns,
                 kind,
@@ -469,13 +484,14 @@ impl<'s> Engine<'s> {
             let value = std::mem::take(&mut self.text_buffer);
             let err = Recoverable {
                 span: to_span(buf_span.unwrap_or(ReaderSpan::new(0, 0))),
+                attribute: None,
                 problem: Problem::InvalidValue {
                     kind: ValueKind::Text,
                     value: &value,
                     expected: self.current_step,
                 },
             };
-            self.report(err, ns, sink);
+            self.report(err, ns.element(), ns, sink);
             // If even that finds no sound position, carry on as though the text were absent.
             let forced = self.store.force_text_deriv(self.current_step)?;
             if !matches!(self.store.patt(forced), Pat::NotAllowed) {
@@ -503,7 +519,13 @@ impl<'s> Engine<'s> {
         let whitespace = is_all_xml_whitespace(self.text_buffer.as_bytes());
         self.text_buffer.clear();
         if !whitespace && !self.match_untyped_text()? {
-            self.report_text_not_allowed(buf_span.unwrap_or(ReaderSpan::new(0, 0)), ns, sink);
+            // `ns` is the scope of the child
+            self.report_text_not_allowed(
+                buf_span.unwrap_or(ReaderSpan::new(0, 0)),
+                ns.parent_element(),
+                ns,
+                sink,
+            );
         }
         Ok(())
     }
@@ -523,17 +545,20 @@ impl<'s> Engine<'s> {
     fn report_text_not_allowed(
         &mut self,
         span: ReaderSpan,
+        element: QualifiedName<'_>,
         ns: &NamespaceScope<'_>,
         sink: &mut Sink<'_>,
     ) {
         self.report(
             Recoverable {
                 span: to_span(span),
+                attribute: None,
                 problem: Problem::NotAllowed {
                     event: Event::Text,
                     expected: self.current_step,
                 },
             },
+            element,
             ns,
             sink,
         );
@@ -588,6 +613,7 @@ impl<'s> Engine<'s> {
             };
             let err = Recoverable {
                 span: to_span(element.name_span),
+                attribute: None,
                 problem,
             };
             // The element name itself is not allowed here, so there is no content model to
@@ -623,6 +649,7 @@ impl<'s> Engine<'s> {
                             // The name was allowed, and its value is checked by datatype
                             Recoverable {
                                 span: to_span(attr.value_span),
+                                attribute: Some(attr.qualified_name()),
                                 problem: Problem::InvalidValue {
                                     kind: ValueKind::Attribute,
                                     value: attr.value,
@@ -632,6 +659,7 @@ impl<'s> Engine<'s> {
                         } else {
                             Recoverable {
                                 span: to_span(attr.name_span),
+                                attribute: Some(attr.qualified_name()),
                                 problem: if attr.name.local_name.is_valid() {
                                     Problem::NotAllowed {
                                         event: Event::Attribute,
@@ -671,6 +699,7 @@ impl<'s> Engine<'s> {
         // get reported for the rest of the document.
         let error = first_attr_error.unwrap_or(Recoverable {
             span: to_span(element.close_span),
+            attribute: None,
             problem: Problem::NotAllowed {
                 event: Event::StartTagEnd,
                 expected: pat_id,
@@ -703,7 +732,7 @@ impl<'s> Engine<'s> {
                 self.last_was_start_element = true;
                 self.text_typed = self.store.patt(recovered).is_text_typed();
                 error.set_expected(recovered);
-                self.report(error, ns, sink);
+                self.report(error, ns.element(), ns, sink);
                 Ok(())
             }
             Err(CloseStartError {
@@ -713,7 +742,7 @@ impl<'s> Engine<'s> {
                 // Nothing to check this element's contents against, so skip them; the
                 // position is left where the element was expected.
                 self.skip_depth = 1;
-                self.report(error, ns, sink);
+                self.report(error, ns.element(), ns, sink);
                 Ok(())
             }
         }
@@ -738,6 +767,7 @@ impl<'s> Engine<'s> {
         };
         Recoverable {
             span: to_span(span),
+            attribute: None,
             problem,
         }
     }
@@ -771,7 +801,7 @@ impl<'s> Engine<'s> {
                 self.last_was_start_element = false;
             }
             let err = self.unclosed_content_error(before, span);
-            self.report(err, ns, sink);
+            self.report(err, ns.element(), ns, sink);
             return Ok(());
         }
         self.current_step = result;
@@ -807,7 +837,7 @@ impl<'s> Engine<'s> {
                     }
                     error.set_expected(recovered);
                 }
-                self.report(error, ns, sink);
+                self.report(error, ns.element(), ns, sink);
                 return Ok(());
             }
         };
@@ -821,7 +851,7 @@ impl<'s> Engine<'s> {
                 self.last_was_start_element = false;
             }
             let err = self.unclosed_content_error(next_id, span);
-            self.report(err, ns, sink);
+            self.report(err, ns.element(), ns, sink);
             return Ok(());
         }
         self.current_step = result;
@@ -935,7 +965,12 @@ impl Handler for Events<'_, '_> {
         engine.untyped_text_matched = false;
         let span = engine.untyped_text_span.take();
         if std::mem::take(&mut engine.untyped_text_failed) {
-            engine.report_text_not_allowed(span.unwrap_or(ReaderSpan::new(0, 0)), ns, sink);
+            engine.report_text_not_allowed(
+                span.unwrap_or(ReaderSpan::new(0, 0)),
+                ns.element(),
+                ns,
+                sink,
+            );
         }
         Ok(())
     }
@@ -959,6 +994,9 @@ mod tests {
         /// `Debug` of the [`ErrorKind`]
         kind: String,
         message: String,
+        /// The element and any attribute that the error is about, as `{namespace}prefix:name` and
+        /// the offset of the name
+        about: Vec<(String, u64)>,
         /// Names of the elements and attributes that were expected
         expected: Vec<String>,
         /// The text the error covers, filled in by [`Case::validate_all`]
@@ -971,7 +1009,18 @@ mod tests {
                 ErrorKind::Schema(Violation::NotAllowed(e)) => e.expected(),
                 _ => vec![],
             };
+            let about = match err.kind() {
+                ErrorKind::Schema(v) => std::iter::once(v.element())
+                    .chain(v.attribute())
+                    .map(|n| {
+                        let ns = n.namespace().unwrap_or("");
+                        (format!("{{{ns}}}{n}"), n.span().start)
+                    })
+                    .collect(),
+                _ => vec![],
+            };
             Reported {
+                about,
                 span: err.span().into(),
                 kind: format!("{:?}", err.kind()),
                 message: err.to_string(),
@@ -2929,5 +2978,59 @@ mod tests {
                 true,
             ),
         ]);
+    }
+
+    #[test]
+    fn schema_errors_name_the_element_and_attribute() {
+        let f = Fixture::correct(
+            r#"default namespace = "urn:d"
+               namespace p = "urn:p"
+               start = element r {
+                 element p:a { attribute p:x { xsd:int }?, attribute y { text }? }*,
+                 element n { xsd:int }*,
+                 element m { attribute z { text }, element k { empty }, empty }*
+               }"#,
+        );
+        #[track_caller]
+        fn check(f: &Fixture, content: &str, expected: &[(&str, &str)]) {
+            let start = r#"<r xmlns="urn:d" xmlns:p="urn:p">"#;
+            let doc = format!("{start}{content}</r>");
+            let mut v = Case::new(&f.schema);
+            let _ = v.validate_slice(doc.as_bytes());
+            let about: Vec<_> = v.errors[0]
+                .about
+                .iter()
+                .map(|(name, offset)| (name.as_str(), &doc[*offset as usize..]))
+                .collect();
+            assert_eq!(about.len(), expected.len(), "{about:?}");
+            for ((name, at), (expected_name, expected_at)) in about.iter().zip(expected) {
+                assert_eq!(name, expected_name);
+                assert!(at.starts_with(expected_at), "{at}");
+            }
+        }
+        let r = ("{urn:d}r", "r xmlns=");
+        check(&f, "<bad/>", &[("{urn:d}bad", "bad/>")]);
+        check(
+            &f,
+            "<q:bad xmlns:q='urn:q'/>",
+            &[("{urn:q}q:bad", "q:bad ")],
+        );
+        let a = ("{urn:p}p:a", "p:a ");
+        check(&f, "<p:a w='1'/>", &[a, ("{}w", "w=")]);
+        check(&f, "<p:a y='' p:x='no'/>", &[a, ("{urn:p}p:x", "p:x=")]);
+        // Text is found to be wrong only once a child has started, which must not be blamed, nor
+        // change what the namespace is taken to be
+        check(&f, "text<p:a xmlns='urn:other'/>", &[r]);
+        check(
+            &f,
+            "<n>1<p:a xmlns='urn:other'/></n>",
+            &[("{urn:d}n", "n>")],
+        );
+        check(&f, "<n>no</n>", &[("{urn:d}n", "n>no")]);
+        check(&f, "<n></n>", &[("{urn:d}n", "n></")]);
+        check(&f, "<m><k/></m>", &[("{urn:d}m", "m><k")]);
+        check(&f, "<m z=''/>", &[("{urn:d}m", "m z")]);
+        check(&f, "<m z=''><k/>text</m>", &[("{urn:d}m", "m z")]);
+        check(&f, "<m z=''></m>", &[("{urn:d}m", "m z")]);
     }
 }

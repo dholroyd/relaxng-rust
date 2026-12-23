@@ -16,6 +16,13 @@ impl<'a> Name<'a> {
         Name { bytes }
     }
 
+    /// # Panics
+    ///
+    /// If the name is not UTF-8, so check that it is valid first.
+    pub(crate) fn as_str(&self) -> &'a str {
+        std::str::from_utf8(self.bytes).expect("name should have been checked")
+    }
+
     /// Checks that the name is a valid NCName.
     pub(crate) fn is_valid(&self) -> bool {
         is_ncname(self.bytes)

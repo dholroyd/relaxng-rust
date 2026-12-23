@@ -1,0 +1,11 @@
+---
+source: tests/diagnostics.rs
+expression: "rng_validate(schema.parent().unwrap(), &[name])"
+input_file: tests/diagnostics/schema/xml_name_whitespace.rng
+---
+exit code: 1
+error: Unexpected character '\t' in NCName
+ --> xml_name_whitespace.rng:1:16
+  |
+1 | <element name="a&#9;b" xmlns="http://relaxng.org/ns/structure/1.0">
+  |                ^^^^^^

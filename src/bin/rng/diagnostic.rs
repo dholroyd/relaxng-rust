@@ -412,25 +412,6 @@ mod tests {
     }
 
     #[test]
-    fn labels_are_shown_at_their_own_lines() {
-        let d = Diagnostic::error("oops")
-            .primary(Span::new(17, 20), "here")
-            .secondary(Span::new(4, 5), "there");
-        assert_eq!(
-            rendered(b"one\ntwo\nthree\nfo\xffur\n", &d),
-            "\
-error: oops
- --> doc.xml:4:4
-  |
-2 | two
-  | - there
-3 | three
-4 | fo?ur
-  |    ^^ here"
-        );
-    }
-
-    #[test]
     fn long_lines_are_cut() {
         let source = format!("<a>{}<b/>{}</a>", "x".repeat(5000), "y".repeat(5000));
         let d = Diagnostic::error("oops").primary(Span::new(5003, 5007), "here");

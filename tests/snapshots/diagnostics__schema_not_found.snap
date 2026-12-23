@@ -1,0 +1,6 @@
+---
+source: tests/diagnostics.rs
+expression: "rng_validate(Path::new(\"tests\"), &[\"absent.rnc\".as_ref()])"
+---
+exit code: 1
+error: Problem loading "absent.rnc": NotFound

@@ -1,0 +1,46 @@
+---
+source: tests/diagnostics.rs
+expression: "rng_validate(document.parent().unwrap(),\n&[schema.file_name().unwrap(), document.file_name().unwrap()],)"
+input_file: tests/diagnostics/validity/value_choice.xml
+---
+exit code: 2
+Validating "value_choice.xml"
+error: text content is not valid
+ --> value_choice.xml:2:8
+  |
+2 |   <two>maybe</two>
+  |        ^^^^^ Not valid
+  |
+  = help: The value must be equal to "on" or "off"
+
+error: text content is not valid
+ --> value_choice.xml:3:9
+  |
+3 |   <many>z</many>
+  |         ^ Not valid
+  |
+  = help: The value must be equal to "a", "b", "c", "d" or one of 2 more
+
+error: text content is not valid
+ --> value_choice.xml:4:10
+  |
+4 |   <types>x</types>
+  |          ^ Not valid
+  |
+  = help: The value must be a valid date, gYear or integer
+
+error: text content is not valid
+ --> value_choice.xml:5:10
+  |
+5 |   <types>5</types>
+  |          ^ Not valid
+  |
+  = help: The value must be a valid date or gYear, or must be greater than or equal to 10
+
+error: text content is not valid
+ --> value_choice.xml:6:12
+  |
+6 |   <lengths>abc</lengths>
+  |            ^^^ Not valid
+  |
+  = help: The value must have a character count of at least 5 or at most 2 (it has 3)

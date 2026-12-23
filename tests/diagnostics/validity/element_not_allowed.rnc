@@ -1,0 +1,4 @@
+element recipe {
+  element title { text },
+  element step { text }+
+}

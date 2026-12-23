@@ -1,0 +1,11 @@
+---
+source: tests/diagnostics.rs
+expression: "rng_validate(schema.parent().unwrap(), &[name])"
+input_file: tests/diagnostics/schema/xml_name_non_ascii.rng
+---
+exit code: 1
+error: Unexpected character '×' (U+00D7) in NCName
+ --> xml_name_non_ascii.rng:1:17
+  |
+1 | <element name="a×b" xmlns="http://relaxng.org/ns/structure/1.0">
+  |                 ^

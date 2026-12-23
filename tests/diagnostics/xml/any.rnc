@@ -1,0 +1,2 @@
+start = any
+any = element * { attribute * { text }*, (text | any)* }

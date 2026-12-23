@@ -1,0 +1,15 @@
+---
+source: tests/diagnostics.rs
+expression: "rng_validate(document.parent().unwrap(),\n&[\"any.rnc\".as_ref(), document.file_name().unwrap()],)"
+input_file: tests/diagnostics/xml/end_tag_mismatched.xml
+---
+exit code: 2
+Validating "end_tag_mismatched.xml"
+error: end tag does not match the start tag
+ --> end_tag_mismatched.xml:5:5
+  |
+2 |   <b>
+  |    - start tag
+...
+5 |   </c>
+  |     ^

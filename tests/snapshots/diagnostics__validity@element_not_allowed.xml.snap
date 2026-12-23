@@ -1,0 +1,14 @@
+---
+source: tests/diagnostics.rs
+expression: "rng_validate(document.parent().unwrap(),\n&[schema.file_name().unwrap(), document.file_name().unwrap()],)"
+input_file: tests/diagnostics/validity/element_not_allowed.xml
+---
+exit code: 2
+Validating "element_not_allowed.xml"
+error: element-start not expected here
+ --> element_not_allowed.xml:3:4
+  |
+3 |   <stpe>s</stpe>
+  |    ^^^^ Not allowed
+  |
+  = help: Expected Element step

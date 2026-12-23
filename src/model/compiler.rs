@@ -1422,6 +1422,8 @@ impl<FS: Files> Compiler<FS> {
         // replace any definitions for which the including file provides an override
         if let Some(ref overrides) = inc.content {
             let mut override_ctx = inc_ctx.new_inc_overrides();
+            // TODO: don't wrap these errors in IncludeError: the overrides are in the including
+            //       file, not the included one
             self.compile_include_overrides(&mut override_ctx, overrides)
                 .map_err(|e| RelaxError::IncludeError(span, Box::new(e)))?;
         }
@@ -1739,6 +1741,7 @@ impl<FS: Files> Compiler<FS> {
                 .compile_pattern(&mut inc_ctx, pat)
                 .map_err(|e| RelaxError::IncludeError(span, Box::new(e))),
             types::PatternOrGrammar::Grammar(types::GrammarPattern { span: _, content }) => {
+                // TODO: wrap errors from here on in IncludeError, as for the other kinds of pattern
                 let mut child_ctx = inc_ctx.new_grammar();
                 for g in content {
                     self.compile_grammar_content_item(&mut child_ctx, g)?;

@@ -11,13 +11,11 @@ use document::{SCHEMA, make_document};
 struct InMemoryFiles(HashMap<String, String>);
 
 impl Files for InMemoryFiles {
-    fn load(&self, path: &Path) -> Result<String, relaxng::model::RelaxError> {
-        self.0.get(path.to_str().unwrap()).cloned().ok_or_else(|| {
-            relaxng::model::RelaxError::Io(
-                path.to_path_buf(),
-                std::io::Error::from(std::io::ErrorKind::NotFound),
-            )
-        })
+    fn load(&self, path: &Path) -> std::io::Result<String> {
+        self.0
+            .get(path.to_str().unwrap())
+            .cloned()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
     }
 }
 

@@ -978,7 +978,7 @@ impl Handler for Events<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{Compiler, Files, RelaxError, Syntax};
+    use crate::model::{Compiler, Files, Syntax};
     use crate::validator::{
         Error, ErrorKind, Expected, ReadError, Rejection, Schema, Validator, Violation,
         validate_reader, validate_reader_with_capacity, validate_slice,
@@ -1105,14 +1105,11 @@ mod tests {
         fn correct(schema: &str) -> Fixture {
             struct FS(String);
             impl Files for FS {
-                fn load(&self, name: &Path) -> Result<String, RelaxError> {
+                fn load(&self, name: &Path) -> io::Result<String> {
                     let t = match name.to_str().unwrap() {
                         "main.rnc" => self.0.clone(),
                         _ => {
-                            return Err(RelaxError::Io(
-                                name.to_path_buf(),
-                                io::Error::from(io::ErrorKind::NotFound),
-                            ));
+                            return Err(io::Error::from(io::ErrorKind::NotFound));
                         }
                     };
                     Ok(t)
@@ -1157,14 +1154,11 @@ mod tests {
     fn check_simple(schema: &str, doc: &str) -> Result<(), String> {
         struct FS(String);
         impl Files for FS {
-            fn load(&self, name: &Path) -> Result<String, RelaxError> {
+            fn load(&self, name: &Path) -> io::Result<String> {
                 let t = match name.to_str().unwrap() {
                     "main.rnc" => self.0.clone(),
                     _ => {
-                        return Err(RelaxError::Io(
-                            name.to_path_buf(),
-                            io::Error::from(io::ErrorKind::NotFound),
-                        ));
+                        return Err(io::Error::from(io::ErrorKind::NotFound));
                     }
                 };
                 Ok(t)

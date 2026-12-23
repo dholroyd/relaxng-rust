@@ -1221,9 +1221,9 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "xml-syntax-reader"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1b95383cfaee2a4291359db4b37706355acf2261279c51e89ea115ca936b016"
+checksum = "556a1294cff1eb621f936ca648596b2127843f07bad2fa40dab43cfcf0ea9e4b"
 dependencies = [
  "memchr",
 ]

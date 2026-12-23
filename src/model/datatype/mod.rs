@@ -149,6 +149,32 @@ pub enum Errors {
     Xsd(xsd::XsdDatatypeError),
 }
 
+impl Errors {
+    pub(crate) fn span(&self) -> SourceSpan {
+        match self {
+            Errors::UnsupportedDatatypeLibrary { span, .. }
+            | Errors::Relax(
+                relax::Error::ParamNotAllowed { span, .. }
+                | relax::Error::DatataypeNameUnknown { span, .. },
+            )
+            | Errors::Xsd(
+                xsd::XsdDatatypeError::UnsupportedDatatype { span, .. }
+                | xsd::XsdDatatypeError::InvalidValueOfType { span, .. }
+                | xsd::XsdDatatypeError::Facet {
+                    facet:
+                        xsd::FacetError::ConflictingFacet { span, .. }
+                        | xsd::FacetError::InvalidInt(span, _)
+                        | xsd::FacetError::InvalidFloat(span, _)
+                        | xsd::FacetError::InvalidPattern(span, _)
+                        | xsd::FacetError::InvalidFacet(span, _)
+                        | xsd::FacetError::InvalidValue(span, _),
+                    ..
+                },
+            ) => *span,
+        }
+    }
+}
+
 impl std::fmt::Display for Errors {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

@@ -272,12 +272,6 @@ pub fn schema_error(err: &RelaxError) -> Diagnostic<SourceSpan> {
             };
             d.label(*span, Some("as included here".to_string()), kind)
         }
-        RelaxError::Io(..) | RelaxError::SchemaTooLarge(..) => d,
-        RelaxError::Parse(span, _)
-        | RelaxError::XmlParse(span, _)
-        | RelaxError::Input(span, _)
-        | RelaxError::UndefinedNamespacePrefix { span, .. }
-        | RelaxError::ReservedBinding { span, .. } => d.at(*span),
         RelaxError::ExceptNeedsParentheses(span) => {
             d.primary(*span, "Applies to a \"-\" expression")
         }
@@ -361,6 +355,10 @@ pub fn schema_error(err: &RelaxError) -> Diagnostic<SourceSpan> {
         } => d
             .primary(*duplicate, "duplicate")
             .secondary(*original, "first given here"),
+        _ => match err.span() {
+            Some(span) => d.at(span),
+            None => d,
+        },
     }
 }
 

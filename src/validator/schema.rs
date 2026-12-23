@@ -674,10 +674,17 @@ impl PatternStore<'_> {
 // Schema builder (compile-time)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+enum RefState {
+    /// Still being compiled, with the slot reserved for it if it has been referenced meanwhile.
+    InProgress(Option<PatId>),
+    Done(PatId),
+}
+
 /// Build-time state for compiling a relaxng-model schema into the internal
-/// pattern representation.  Uses `Vec<Option<Pat>>` so that recursive `Ref`
-/// patterns can reserve a slot (`None`) before the referenced definition has
-/// been compiled.  After compilation, `finalize()` converts to `Vec<Pat>`.
+/// pattern representation.  Uses `Vec<Option<Pat>>` so that a `Ref` back to a
+/// definition still being compiled can reserve a slot (`None`) for it.  After
+/// compilation, `finalize()` converts to `Vec<Pat>`.
 ///
 /// Composite patterns are built with default flags, since an operand may be a slot not yet
 /// filled; `finalize()` computes them all once every slot is resolved.
@@ -687,10 +694,10 @@ struct SchemaBuilder {
     names: Interner<NameClass>,
     datatypes: Interner<datatype::Datatypes>,
     datatype_values: Interner<datatype::DatatypeValues>,
-    refs: HashMap<PatRef, PatId>,
+    refs: HashMap<PatRef, RefState>,
     span_map: HashMap<u16, Vec<codemap::Span>>,
     /// Deferred `(placeholder, target)` pairs where the target was still an
-    /// unresolved slot at the time `resolve_ref` was called (mutual recursion).
+    /// unresolved slot at the time `resolve_slot` was called (mutual recursion).
     deferred: Vec<(PatId, PatId)>,
     /// Set to true if the pattern limit (2^16) was exceeded during compilation.
     overflowed: bool,
@@ -747,7 +754,7 @@ impl SchemaBuilder {
         match (self.try_patt(left), self.try_patt(right)) {
             (Some(Pat::NotAllowed), _) => right,
             (_, Some(Pat::NotAllowed)) => left,
-            (Some(_), Some(_)) if left == right => left,
+            _ if left == right => left,
             _ => self.push(Pat::Choice(left, right, PatFlags::default())),
         }
     }
@@ -836,42 +843,76 @@ impl SchemaBuilder {
         self.push(Pat::List(p))
     }
 
-    fn get_ref(&self, id: &PatRef) -> Option<PatId> {
-        self.refs.get(id).copied()
+    /// The pattern `define` compiles to, if known, reserving a slot if it is still being compiled.
+    /// Returns `None` if this is the first reference, and the caller must compile the definition
+    /// and pass the result to [`Self::finish_ref`].
+    fn begin_ref(&mut self, define: PatRef) -> Option<PatId> {
+        match self.refs.get(&define) {
+            None => {
+                self.refs.insert(define, RefState::InProgress(None));
+                None
+            }
+            Some(RefState::Done(id) | RefState::InProgress(Some(id))) => Some(*id),
+            Some(RefState::InProgress(None)) => {
+                let slot = self.reserve_slot();
+                self.refs.insert(define, RefState::InProgress(Some(slot)));
+                Some(slot)
+            }
+        }
     }
 
-    fn reserve_slot(&mut self, define_id: PatRef, _name: &str) -> PatId {
+    fn finish_ref(&mut self, define: PatRef, body: PatId) -> PatId {
+        let id = match self.refs.get(&define) {
+            Some(RefState::InProgress(Some(slot))) => self.resolve_slot(*slot, body),
+            _ => body,
+        };
+        self.refs.insert(define, RefState::Done(id));
+        id
+    }
+
+    fn reserve_slot(&mut self) -> PatId {
         if self.patterns.len() > 0xffff {
             self.overflowed = true;
-            return *self.memo.get(&Pat::NotAllowed).unwrap_or(&PatId(0));
+            return PAT_NOT_ALLOWED;
         }
-        let pat_id = PatId(self.patterns.len() as u16);
+        let slot = PatId(self.patterns.len() as u16);
         self.patterns.push(None);
-        self.refs.insert(define_id, pat_id);
-        pat_id
+        slot
     }
 
-    fn resolve_ref(&mut self, placeholder_id: PatId, id: PatId, name: &str) {
-        if placeholder_id == id {
-            return;
+    /// Fills `slot` with the pattern `body`, and returns the id to use for it from now on.
+    fn resolve_slot(&mut self, slot: PatId, body: PatId) -> PatId {
+        if self.overflowed || slot == body {
+            return body;
         }
-        match &self.patterns[placeholder_id.0 as usize] {
-            None => (),
-            Some(p) => panic!(
-                "expected reserved slot but got {:?}, with id {} while trying to resolve it to {}, for definition {:?}",
-                p, placeholder_id.0, id.0, name
-            ),
+        assert!(
+            self.patterns[slot.0 as usize].is_none(),
+            "slot {} already resolved",
+            slot.0
+        );
+        let Some(pat) = self.patterns[body.0 as usize] else {
+            // The body is itself an unresolved slot; defer resolution until finalize().
+            self.deferred.push((slot, body));
+            return body;
+        };
+        self.patterns[slot.0 as usize] = Some(pat);
+        let is_last = body.0 as usize + 1 == self.patterns.len();
+        if body.0 < slot.0 || !is_last {
+            return body;
         }
-        match self.patterns[id.0 as usize] {
-            Some(target) => {
-                self.patterns[placeholder_id.0 as usize] = Some(target);
+        // Operands precede the patterns that use them, so nothing in the table refers to the
+        // last entry yet and it can move into the slot.
+        self.patterns.pop();
+        self.memo.insert(pat, slot);
+        if let Some(spans) = self.span_map.remove(&body.0) {
+            self.span_map.insert(slot.0, spans);
+        }
+        for state in self.refs.values_mut() {
+            if matches!(state, RefState::Done(id) if *id == body) {
+                *state = RefState::Done(slot);
             }
-            None => {
-                // Target is still an unresolved placeholder (mutual recursion);
-                // defer resolution until finalize().
-                self.deferred.push((placeholder_id, id));
-            }
         }
+        slot
     }
 
     fn finalize(mut self, start: PatId) -> Schema {
@@ -1067,19 +1108,14 @@ fn compile_pattern(s: &mut SchemaBuilder, defs: &model::Model, p: &model::Patter
             id
         }
         model::Pattern::Ref(whence, name, r) => {
-            let define_id = *r;
-            if let Some(id) = s.get_ref(&define_id) {
-                id
-            } else {
-                let placeholder_id = s.reserve_slot(define_id, name);
-                if let Some(thing) = defs.get(*r) {
-                    let id = compile_pattern(s, defs, thing.pattern());
-                    s.resolve_ref(placeholder_id, id, name);
-                    placeholder_id
-                } else {
-                    panic!("Somehow definition for {name:#?} is missing, used in {whence:?}")
-                }
+            if let Some(id) = s.begin_ref(*r) {
+                return id;
             }
+            let Some(thing) = defs.get(*r) else {
+                panic!("Somehow definition for {name:#?} is missing, used in {whence:?}")
+            };
+            let body = compile_pattern(s, defs, thing.pattern());
+            s.finish_ref(*r, body)
         }
         model::Pattern::DatatypeValue { datatype, span } => {
             let id = s.datatype_value(datatype.clone());

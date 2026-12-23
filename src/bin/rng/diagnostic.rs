@@ -1,10 +1,11 @@
 use crate::reason;
-use crate::source_text::SourceText;
+use crate::source_text::{SourceText, Window};
 use annotate_snippets::{AnnotationKind, Group, Level, Snippet};
 use relaxng::model::datatype::{Errors, relax, xsd};
 use relaxng::model::{AnnotationNameError, RelaxError};
 use relaxng::source::{SourceFile, SourceSpan, Sources, Span};
 use relaxng::validator::{Error, ErrorKind, Expected, Limit, Unsupported, Violation, XmlError};
+use std::io::{self, Cursor, Read, Seek};
 
 /// `S` is how it gives locations: [`SourceSpan`] in a schema, or [`Span`] in a document.
 pub struct Diagnostic<S> {
@@ -56,16 +57,18 @@ impl<S: Copy> Diagnostic<S> {
     }
 
     /// Formats this for a terminal, with `locate` giving the text that each location is in.
-    fn render<'a>(&'a self, locate: impl Fn(S) -> (&'a SourceText<'a>, Span)) -> String {
-        let mut files: Vec<&SourceText<'_>> = vec![];
+    fn render<'a, R: Read + Seek + 'a>(
+        &self,
+        locate: impl Fn(S) -> (&'a SourceText<R>, Span),
+    ) -> io::Result<String> {
+        let mut files: Vec<&SourceText<R>> = vec![];
         for label in &self.labels {
             let (file, _) = locate(label.span);
             if !files.iter().any(|f| std::ptr::eq(*f, file)) {
                 files.push(file);
             }
         }
-        let mut snippets = vec![];
-        let mut corrections = vec![];
+        let mut windows = vec![];
         for file in files {
             let (spans, labels): (Vec<Span>, Vec<&Label<S>>) = self
                 .labels
@@ -75,41 +78,56 @@ impl<S: Copy> Diagnostic<S> {
                     std::ptr::eq(f, file).then_some((span, label))
                 })
                 .unzip();
-            let window = file.window(spans.into_iter());
-            if window.cut_chars > 0 {
-                // The renderer gives the column within the window, of the first primary label
-                let (_, start) = std::iter::zip(&labels, &window.ranges)
-                    .map(|(l, range)| (!matches!(l.kind, AnnotationKind::Primary), range.start))
-                    .min()
-                    .expect("a file is only shown for its labels");
-                let column = window.text[..start].chars().count() + 1;
-                let position = |column| format!("{}:{}:{column}\n", file.name(), window.first_line);
-                corrections.push((position(column), position(window.cut_chars + column)));
+            for window in file.windows(&spans)? {
+                windows.push((file.name(), window, labels.clone()));
             }
-            let annotations = window
-                .ranges
-                .into_iter()
-                .zip(labels)
-                .map(|(range, label)| label.kind.span(range).label(label.text.as_deref()));
-            snippets.push(
-                Snippet::source(window.text)
-                    .path(file.name())
-                    .line_start(window.first_line)
-                    .annotations(annotations),
-            );
         }
+        let snippets = windows.iter().map(|(name, window, labels)| {
+            let annotations = window.spans.iter().map(|(i, range)| {
+                let label = labels[*i];
+                label.kind.span(range.clone()).label(label.text.as_deref())
+            });
+            Snippet::source(window.text.as_str())
+                .path(*name)
+                .line_start(window.first_line)
+                .annotations(annotations)
+        });
         let group: Group<'_> = self
             .level
             .clone()
             .primary_title(self.message.as_str())
             .elements(snippets)
             .elements(self.help.as_deref().map(|help| Level::HELP.message(help)));
-        let mut rendered = annotate_snippets::Renderer::styled().render(&[group]);
-        for (from, to) in corrections {
-            rendered = rendered.replacen(&from, &to, 1);
-        }
-        rendered
+        let rendered = annotate_snippets::Renderer::styled().render(&[group]);
+        Ok(correct_columns(
+            rendered,
+            windows.iter().map(|(_, window, _)| window),
+        ))
     }
+}
+
+/// Fixes the position given above each snippet, in which the renderer doesn't know about any text
+/// that was cut from the start of the line.
+fn correct_columns<'a>(rendered: String, mut windows: impl Iterator<Item = &'a Window>) -> String {
+    let mut out = String::with_capacity(rendered.len());
+    for line in rendered.split_inclusive('\n') {
+        let plain = anstream::adapter::strip_str(line).to_string();
+        let is_position = ["--> ", "::: "]
+            .iter()
+            .any(|arrow| plain.trim_start().starts_with(arrow));
+        if is_position
+            && let Some(window) = windows.next()
+            && window.cut_chars > 0
+            && let Some((rest, column)) = line.trim_end().rsplit_once(':')
+            && rest.ends_with(&format!(":{}", window.first_line))
+            && let Ok(column) = column.parse::<usize>()
+        {
+            out.push_str(&format!("{rest}:{}\n", window.cut_chars + column));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 /// Prints to stderr, without the styling if it isn't wanted there.
@@ -120,20 +138,20 @@ fn print(rendered: &str) {
 /// Prints diagnostics about a schema.
 pub struct SchemaReporter<'a> {
     sources: &'a Sources,
-    files: Vec<(&'a SourceFile, SourceText<'a>)>,
+    files: Vec<(&'a SourceFile, SourceText<Cursor<&'a str>>)>,
 }
 
 impl<'a> SchemaReporter<'a> {
     pub fn new(sources: &'a Sources) -> SchemaReporter<'a> {
         let files = sources
             .files()
-            .map(|f| (f, SourceText::new(f.name(), f.text())))
+            .map(|f| (f, SourceText::new(f.name(), Cursor::new(f.text()))))
             .collect();
         SchemaReporter { sources, files }
     }
 
     pub fn emit(&self, diagnostic: &Diagnostic<SourceSpan>) {
-        print(&diagnostic.render(|span| {
+        let rendered = diagnostic.render(|span| {
             let (file, span) = self.sources.locate(span);
             let (_, text) = self
                 .files
@@ -141,13 +159,18 @@ impl<'a> SchemaReporter<'a> {
                 .find(|(f, _)| std::ptr::eq(*f, file))
                 .expect("span from another schema");
             (text, span)
-        }));
+        });
+        print(&rendered.expect("reading from memory"));
     }
 }
 
-/// Prints an error found in `document`.
-pub fn emit_document_error(document: &SourceText<'_>, err: &Error<'_>) {
-    print(&document_error(err).render(|span| (document, span)));
+/// Prints an error found in `document`, which fails if that can't be read.
+pub fn emit_document_error<R: Read + Seek>(
+    document: &SourceText<R>,
+    err: &Error<'_>,
+) -> io::Result<()> {
+    print(&document_error(err).render(|span| (document, span))?);
+    Ok(())
 }
 
 fn document_error(err: &Error<'_>) -> Diagnostic<Span> {
@@ -385,8 +408,8 @@ mod tests {
     use super::*;
 
     fn rendered(source: &[u8], d: &Diagnostic<Span>) -> String {
-        let document = SourceText::from_bytes("doc.xml", source);
-        let styled = d.render(|span| (&document, span));
+        let document = SourceText::new("doc.xml", Cursor::new(source));
+        let styled = d.render(|span| (&document, span)).unwrap();
         anstream::adapter::strip_str(&styled).to_string()
     }
 
@@ -433,5 +456,18 @@ error: oops
             .at(Span::new(5003, 5004));
         let got = rendered(source.as_bytes(), &d);
         assert!(got.contains("doc.xml:1:5004\n"), "{got}");
+    }
+
+    #[test]
+    fn distant_labels_on_a_line_are_shown_separately() {
+        let x = "x".repeat(5000);
+        let source = format!("{x}<a>{x}</b>{x}");
+        let d = Diagnostic::error("oops")
+            .at(Span::new(10003, 10007))
+            .secondary(Span::new(5000, 5003), "start tag");
+        let got = rendered(source.as_bytes(), &d);
+        let positions: Vec<_> = got.lines().filter(|l| l.contains("doc.xml")).collect();
+        assert_eq!(positions, [" --> doc.xml:1:10004", " ::: doc.xml:1:5001"]);
+        assert!(got.lines().all(|l| l.chars().count() < 160), "{got}");
     }
 }

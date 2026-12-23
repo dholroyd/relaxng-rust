@@ -1,0 +1,21 @@
+---
+source: tests/diagnostics.rs
+expression: "rng_validate(schema.parent().unwrap(), &[name])"
+input_file: tests/diagnostics/schema/include_nested_error.rnc
+---
+exit code: 1
+error: Unsupported datatype "nope" for XML Schema datatype library
+ --> included/undefined_datatype.rnc:1:25
+  |
+1 | start = element a { xsd:nope }
+  |                         ^^^^
+  |
+ ::: included/includes_error.rnc:1:9
+  |
+1 | include "undefined_datatype.rnc"
+  |         ------------------------ as included here
+  |
+ ::: include_nested_error.rnc:1:9
+  |
+1 | include "included/includes_error.rnc"
+  |         ----------------------------- as included here

@@ -1,0 +1,11 @@
+---
+source: tests/diagnostics.rs
+expression: "rng_validate(schema.parent().unwrap(), &[name])"
+input_file: tests/diagnostics/schema/undefined_reference.rnc
+---
+exit code: 1
+error: Undefined: "missing"
+ --> undefined_reference.rnc:1:9
+  |
+1 | start = missing
+  |         ^^^^^^^ name is referenced here, but is not defined

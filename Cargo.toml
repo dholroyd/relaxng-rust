@@ -45,6 +45,7 @@ anstream = { version = "1.0", optional = true }
 assert_matches = "1.4.0"
 criterion = "0.8"
 gungraun = "0.20"
+insta = { version = "1.49", features = ["glob"] }
 libtest-mimic = "0.8.1"
 tempfile = "3"
 
@@ -56,6 +57,10 @@ required-features = ["tool"]
 name = "spectest"
 harness = false
 required-features = ["validator"]
+
+[[test]]
+name = "diagnostics"
+required-features = ["tool"]
 
 [[test]]
 name = "exemplifier"

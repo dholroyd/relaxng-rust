@@ -1,0 +1,14 @@
+---
+source: tests/diagnostics.rs
+expression: "rng_validate(document.parent().unwrap(),\n&[\"any.rnc\".as_ref(), document.file_name().unwrap()],)"
+input_file: tests/diagnostics/xml/entity_declared.xml
+---
+exit code: 3
+Validating "entity_declared.xml"
+error: The entity &e; is not one of those supported
+ --> entity_declared.xml:2:5
+  |
+2 | <a>&e;</a>
+  |     ^ unsupported
+  |
+  = help: Only the predefined entities (&lt; &gt; &amp; &apos; &quot;) are supported (entities declared in a DTD are unsupported)

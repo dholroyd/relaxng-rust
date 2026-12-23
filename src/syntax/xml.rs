@@ -1596,13 +1596,11 @@ mod tests {
     }
 
     /// Parses `xml` as a pattern, expecting it to fail with an `UnexpectedChar` error, and returns
-    /// the source text the error's span covers, along with the error's message.
-    fn unexpected_char(xml: &str) -> (&str, String) {
+    /// the source text the error's span covers.
+    fn unexpected_char(xml: &str) -> &str {
         let doc = roxmltree::Document::parse(xml).expect("Parsing XML");
         match super::pattern(doc.root_element()) {
-            Err(ref e @ super::Error::UnexpectedChar { ref span, .. }) => {
-                (&xml[span.clone()], e.to_string())
-            }
+            Err(super::Error::UnexpectedChar { span, .. }) => &xml[span],
             other => panic!("Expected an UnexpectedChar error, got {other:?}"),
         }
     }
@@ -1613,87 +1611,41 @@ mod tests {
     fn ncname_error_spans_whole_multibyte_start_char() {
         // U+0E35 is a combining mark, so a NameChar but not a NameStartChar
         let xml = format!("<element {RNG} name=\"\u{e35}\"><empty/></element>");
-        assert_eq!(
-            unexpected_char(&xml),
-            (
-                "\u{e35}",
-                r"Unexpected character '\u{e35}' at start of NCName".to_string()
-            )
-        );
+        assert_eq!(unexpected_char(&xml), "\u{e35}");
     }
 
     #[test]
     fn ncname_error_spans_whole_multibyte_later_char() {
         // U+0E00 is unassigned, so not a NameChar, and not printable either
         let xml = format!("<element {RNG} name=\"a\u{e00}\"><empty/></element>");
-        assert_eq!(
-            unexpected_char(&xml),
-            (
-                "\u{e00}",
-                r"Unexpected character '\u{e00}' in NCName".to_string()
-            )
-        );
-    }
-
-    #[test]
-    fn ncname_error_gives_code_point_of_printable_non_ascii() {
-        // U+00D7 MULTIPLICATION SIGN is not a NameChar
-        let xml = format!("<element {RNG} name=\"a\u{d7}b\"><empty/></element>");
-        assert_eq!(
-            unexpected_char(&xml),
-            (
-                "\u{d7}",
-                "Unexpected character '\u{d7}' (U+00D7) in NCName".to_string()
-            )
-        );
+        assert_eq!(unexpected_char(&xml), "\u{e00}");
     }
 
     #[test]
     fn ncname_error_span_allows_for_leading_whitespace() {
         let xml = format!("<element {RNG} name=\" \u{e35}\"><empty/></element>");
-        assert_eq!(unexpected_char(&xml).0, "\u{e35}");
+        assert_eq!(unexpected_char(&xml), "\u{e35}");
         let xml = format!("<element {RNG} name=\"   a@b\"><empty/></element>");
-        assert_eq!(
-            unexpected_char(&xml),
-            ("@", "Unexpected character '@' in NCName".to_string())
-        );
-    }
-
-    #[test]
-    fn ncname_error_quotes_whitespace_as_escape() {
-        let xml = format!("<element {RNG}><name>a\tb</name><empty/></element>");
-        assert_eq!(
-            unexpected_char(&xml),
-            ("\t", r"Unexpected character '\t' in NCName".to_string())
-        );
+        assert_eq!(unexpected_char(&xml), "@");
     }
 
     #[test]
     fn ncname_error_span_in_prefixed_name() {
         let xml =
             format!("<element {RNG} xmlns:p=\"urn:p\" name=\"p:a\u{e00}\"><empty/></element>");
-        assert_eq!(unexpected_char(&xml).0, "\u{e00}");
+        assert_eq!(unexpected_char(&xml), "\u{e00}");
     }
 
     #[test]
     fn qname_rejects_space_after_colon() {
         let xml = format!("<element {RNG} xmlns:p=\"urn:p\" name=\"p: b\"><empty/></element>");
-        assert_eq!(
-            unexpected_char(&xml),
-            (
-                " ",
-                r"Unexpected character ' ' at start of NCName".to_string()
-            )
-        );
+        assert_eq!(unexpected_char(&xml), " ");
     }
 
     #[test]
     fn qname_rejects_space_before_colon() {
         let xml = format!("<element {RNG} xmlns:p=\"urn:p\" name=\"p :b\"><empty/></element>");
-        assert_eq!(
-            unexpected_char(&xml),
-            (" ", r"Unexpected character ' ' in NCName".to_string())
-        );
+        assert_eq!(unexpected_char(&xml), " ");
     }
 
     #[test]
@@ -1701,15 +1653,15 @@ mod tests {
         let xml = format!(
             "<element {RNG} xmlns:p=\"urn:p\" name=\"e\"><attribute name=\"p: b\"/></element>"
         );
-        assert_eq!(unexpected_char(&xml).0, " ");
+        assert_eq!(unexpected_char(&xml), " ");
     }
 
     #[test]
     fn qname_rejects_internal_space_in_name_element() {
         let xml = format!("<element {RNG} xmlns:p=\"urn:p\"><name>p\t:b</name><empty/></element>");
-        assert_eq!(unexpected_char(&xml).0, "\t");
+        assert_eq!(unexpected_char(&xml), "\t");
         let xml = format!("<element {RNG} xmlns:p=\"urn:p\"><name>p:\nb</name><empty/></element>");
-        assert_eq!(unexpected_char(&xml).0, "\n");
+        assert_eq!(unexpected_char(&xml), "\n");
     }
 
     #[test]
@@ -1735,55 +1687,37 @@ mod tests {
     #[test]
     fn qname_rejects_invalid_prefix_as_ncname() {
         let xml = format!("<element {RNG} name=\"1x:b\"><empty/></element>");
-        assert_eq!(
-            unexpected_char(&xml),
-            (
-                "1",
-                "Unexpected character '1' at start of NCName".to_string()
-            )
-        );
+        assert_eq!(unexpected_char(&xml), "1");
     }
 
     #[test]
     fn ncname_error_span_in_name_element() {
         let xml = format!("<element {RNG}><name>a\u{e00}</name><empty/></element>");
-        assert_eq!(unexpected_char(&xml).0, "\u{e00}");
+        assert_eq!(unexpected_char(&xml), "\u{e00}");
     }
 
     #[test]
     fn ncname_error_spans_whole_value_after_char_reference() {
         // the decoded value is shorter than the source text, so offsets within it would land
-        // inside one of the source's 'é' characters; the message still says which character
+        // inside one of the source's 'é' characters
         let xml = format!("<element {RNG} name=\"&#x101;ééééé@\"><empty/></element>");
-        assert_eq!(
-            unexpected_char(&xml),
-            (
-                "&#x101;ééééé@",
-                "Unexpected character '@' in NCName".to_string()
-            )
-        );
+        assert_eq!(unexpected_char(&xml), "&#x101;ééééé@");
         let xml =
             format!("<element {RNG} xmlns:p=\"urn:p\" name=\"&#x70;:ééééé@\"><empty/></element>");
-        assert_eq!(unexpected_char(&xml).0, "&#x70;:ééééé@");
+        assert_eq!(unexpected_char(&xml), "&#x70;:ééééé@");
     }
 
     #[test]
     fn ncname_error_spans_whole_name_element_with_cdata() {
         let xml = format!("<element {RNG}><name><![CDATA[a\u{e00}]]></name><empty/></element>");
-        assert_eq!(unexpected_char(&xml).0, "<![CDATA[a\u{e00}]]>");
+        assert_eq!(unexpected_char(&xml), "<![CDATA[a\u{e00}]]>");
     }
 
     #[test]
     fn identifier_error_spans_whole_multibyte_char() {
         let xml = format!("<grammar {RNG}><start><ref name=\"\u{e35}\"/></start></grammar>");
-        assert_eq!(
-            unexpected_char(&xml),
-            (
-                "\u{e35}",
-                r"Unexpected character '\u{e35}' at start of identifier".to_string()
-            )
-        );
+        assert_eq!(unexpected_char(&xml), "\u{e35}");
         let xml = format!("<grammar {RNG}><start><ref name=\" a\u{e00}\"/></start></grammar>");
-        assert_eq!(unexpected_char(&xml).0, "\u{e00}");
+        assert_eq!(unexpected_char(&xml), "\u{e00}");
     }
 }

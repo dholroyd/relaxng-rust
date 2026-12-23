@@ -993,7 +993,6 @@ mod tests {
         span: Range<u64>,
         /// `Debug` of the [`ErrorKind`]
         kind: String,
-        message: String,
         /// The element and any attribute that the error is about, as `{namespace}prefix:name` and
         /// the offset of the name
         about: Vec<(String, u64)>,
@@ -1023,7 +1022,6 @@ mod tests {
                 about,
                 span: err.span().into(),
                 kind: format!("{:?}", err.kind()),
-                message: err.to_string(),
                 expected: expected
                     .iter()
                     .filter_map(|e| match e {
@@ -1217,7 +1215,7 @@ mod tests {
     fn child_element_error(errs: &[Reported]) -> &Reported {
         match errs
             .iter()
-            .find(|e| e.message == "element-start not expected here")
+            .find(|e| e.kind == "Schema(NotAllowed(NotAllowed { event: StartElement, .. }))")
         {
             Some(e) => e,
             None => panic!("expected an error on a child element, got {errs:?}"),
@@ -1339,7 +1337,7 @@ mod tests {
             "expected only the missing-attribute error, got {errs:?}"
         );
         assert_eq!(
-            errs[0].message, "element-end not expected here",
+            errs[0].kind, "Schema(NotAllowed(NotAllowed { event: StartTagEnd, .. }))",
             "got {errs:?}"
         );
     }
@@ -1432,7 +1430,7 @@ mod tests {
         );
         assert!(
             errs.iter()
-                .any(|e| e.message == "element-start not expected here"),
+                .any(|e| e.kind == "Schema(NotAllowed(NotAllowed { event: StartElement, .. }))"),
             "expected the second, schema-illegal <a> to be rejected outright, got {errs:?}"
         );
     }
@@ -1454,7 +1452,10 @@ mod tests {
             r#"<root><a></a><c/></root>"#,
         );
         assert_eq!(errs.len(), 1, "got {errs:?}");
-        assert_eq!(errs[0].message, "element-end not expected here");
+        assert_eq!(
+            errs[0].kind,
+            "Schema(NotAllowed(NotAllowed { event: EndElement, .. }))"
+        );
         assert_eq!(errs[0].expected, ["b"]);
     }
 
@@ -2383,18 +2384,18 @@ mod tests {
         // `element a { text }*` would accept these as content, were they inside an element
         let f = Fixture::correct("start = element a { empty }");
         for (doc, expected) in [
-            ("<a/><a/>", "element"),
-            ("x<a/>", "text"),
-            ("<a/>x", "text"),
-            ("<a/>&amp;", "reference"),
-            ("<a/>&#32;", "reference"),
-            ("<a/><![CDATA[]]>", "CDATA section"),
+            ("<a/><a/>", "Element"),
+            ("x<a/>", "Text"),
+            ("<a/>x", "Text"),
+            ("<a/>&amp;", "Reference"),
+            ("<a/>&#32;", "Reference"),
+            ("<a/><![CDATA[]]>", "CdataSection"),
         ] {
             let mut v = Case::new(&f.schema);
             let err = v.validate_all(doc.as_bytes()).unwrap_err().remove(0);
             assert_eq!(
-                err.message,
-                format!("{expected} not allowed outside the root element"),
+                err.kind,
+                format!("Xml(OutsideRootElement {{ construct: {expected} }})"),
                 "{doc:?}"
             );
         }
@@ -2455,12 +2456,6 @@ mod tests {
                 "{doc:?}"
             );
         }
-        let mut v = Case::new(&f.schema);
-        let err = v
-            .validate_all(b"<?xml version='9.9'?><a/>")
-            .unwrap_err()
-            .remove(0);
-        assert_eq!(err.message, "unsupported XML version \"9.9\"");
     }
 
     #[test]

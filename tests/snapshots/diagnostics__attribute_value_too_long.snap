@@ -1,0 +1,11 @@
+---
+source: tests/diagnostics.rs
+expression: "rng_validate(dir, &[\"a.rnc\".as_ref(), \"a.xml\".as_ref()])"
+---
+exit code: 3
+Validating "a.xml"
+error: attribute value too long (limit: 1048576 bytes)
+ --> a.xml:1:4
+  |
+1 | <a b="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...
+  |    ^ value too long

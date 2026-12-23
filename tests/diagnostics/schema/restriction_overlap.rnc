@@ -1,0 +1,4 @@
+element a {
+  attribute b { text },
+  attribute b { text }
+}

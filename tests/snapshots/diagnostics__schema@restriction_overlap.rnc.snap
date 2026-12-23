@@ -1,0 +1,13 @@
+---
+source: tests/diagnostics.rs
+expression: "rng_validate(schema.parent().unwrap(), &[name])"
+input_file: tests/diagnostics/schema/restriction_overlap.rnc
+---
+exit code: 1
+error: Schema restriction violated: overlapping attribute names (section 7.3)
+ --> restriction_overlap.rnc:3:3
+  |
+2 |   attribute b { text },
+  |   -------------------- overlaps with this
+3 |   attribute b { text }
+  |   ^^^^^^^^^^^^^^^^^^^^

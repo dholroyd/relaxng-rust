@@ -1,0 +1,6 @@
+element values {
+  element two { "on" | "off" }*,
+  element many { "a" | "b" | "c" | "d" | "e" | "f" }*,
+  element types { xsd:date | xsd:gYear | xsd:integer { minInclusive = "10" } }*,
+  element lengths { xsd:string { minLength = "5" } | xsd:string { maxLength = "2" } }*
+}

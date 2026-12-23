@@ -11,9 +11,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::File;
 use std::io;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1010,16 +1008,13 @@ impl<'a> Context<'a> {
 }
 
 pub trait Files {
-    fn load(&self, name: &Path) -> Result<String, RelaxError>;
+    /// The text of the schema file at `name`
+    fn load(&self, name: &Path) -> io::Result<String>;
 }
 pub struct FsFiles;
 impl Files for FsFiles {
-    fn load(&self, name: &Path) -> Result<String, RelaxError> {
-        let mut io = File::open(name).map_err(|e| RelaxError::Io(name.to_path_buf(), e))?;
-        let mut data = String::new();
-        io.read_to_string(&mut data)
-            .map_err(|e| RelaxError::Io(name.to_path_buf(), e))?;
-        Ok(data)
+    fn load(&self, name: &Path) -> io::Result<String> {
+        std::fs::read_to_string(name)
     }
 }
 
@@ -1213,7 +1208,10 @@ impl<FS: Files> Compiler<FS> {
         if let Some((f, s)) = self.loaded.get(name) {
             return Ok((f.clone(), s.clone()));
         }
-        let data = self.fs.load(name)?;
+        let data = self
+            .fs
+            .load(name)
+            .map_err(|e| RelaxError::Io(name.to_path_buf(), e))?;
         let file = self
             .sources
             .add(name.to_string_lossy().to_string(), data)
@@ -2250,7 +2248,7 @@ mod tests {
     fn refs() {
         struct FS;
         impl Files for FS {
-            fn load(&self, name: &Path) -> Result<String, RelaxError> {
+            fn load(&self, name: &Path) -> io::Result<String> {
                 let t = match name.to_str().unwrap() {
                     "test.rnc" => {
                         "
@@ -2290,15 +2288,12 @@ mod tests {
     fn include_self_ref() {
         struct FS;
         impl Files for FS {
-            fn load(&self, name: &Path) -> Result<String, RelaxError> {
+            fn load(&self, name: &Path) -> io::Result<String> {
                 let t = match name.to_str().unwrap() {
                     "main.rnc" => "start = grammar { start = blocks  include 'elements.rnc' }",
                     "elements.rnc" => "blocks = element container { blocks? }",
                     _ => {
-                        return Err(RelaxError::Io(
-                            name.to_path_buf(),
-                            io::Error::from(io::ErrorKind::NotFound),
-                        ));
+                        return Err(io::Error::from(io::ErrorKind::NotFound));
                     }
                 };
                 Ok(t.to_string())
@@ -2330,7 +2325,7 @@ mod tests {
     fn unreachable_definition_detected() {
         struct FS;
         impl Files for FS {
-            fn load(&self, name: &Path) -> Result<String, RelaxError> {
+            fn load(&self, name: &Path) -> io::Result<String> {
                 let t = match name.to_str().unwrap() {
                     "test.rnc" => {
                         "
@@ -2354,7 +2349,7 @@ mod tests {
     fn undefined_ref_in_unreachable_nested_definition() {
         struct FS;
         impl Files for FS {
-            fn load(&self, name: &Path) -> Result<String, RelaxError> {
+            fn load(&self, name: &Path) -> io::Result<String> {
                 let t = match name.to_str().unwrap() {
                     "inline.rnc" => {
                         "element top { grammar { start = element r { empty } orphan = missing } }"
@@ -2388,7 +2383,7 @@ mod tests {
         // This mirrors the Atom RFC 4287 pattern: atomDateConstruct = atomCommonAttributes, xsd:dateTime
         struct FS;
         impl Files for FS {
-            fn load(&self, name: &Path) -> Result<String, RelaxError> {
+            fn load(&self, name: &Path) -> io::Result<String> {
                 let t = match name.to_str().unwrap() {
                     "test.rnc" => {
                         "
@@ -2411,7 +2406,7 @@ mod tests {
     fn all_definitions_reachable() {
         struct FS;
         impl Files for FS {
-            fn load(&self, name: &Path) -> Result<String, RelaxError> {
+            fn load(&self, name: &Path) -> io::Result<String> {
                 let t = match name.to_str().unwrap() {
                     "test.rnc" => {
                         "
@@ -2434,7 +2429,7 @@ mod tests {
     /// Schema files held in memory, as (name, text) pairs
     struct MemFiles(Vec<(&'static str, &'static str)>);
     impl Files for MemFiles {
-        fn load(&self, name: &Path) -> Result<String, RelaxError> {
+        fn load(&self, name: &Path) -> io::Result<String> {
             let name = name.to_str().unwrap();
             let (_, text) = self.0.iter().find(|(n, _)| *n == name).expect(name);
             Ok(text.to_string())

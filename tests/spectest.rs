@@ -348,15 +348,10 @@ fn stringify(node: Node) -> String {
 struct FS(HashMap<String, String>);
 
 impl relaxng::model::Files for FS {
-    fn load(&self, name: &Path) -> Result<String, relaxng::model::RelaxError> {
+    fn load(&self, name: &Path) -> io::Result<String> {
         self.0
             .get(name.to_str().unwrap())
-            .ok_or_else(|| {
-                relaxng::model::RelaxError::Io(
-                    name.to_path_buf(),
-                    io::Error::from(io::ErrorKind::NotFound),
-                )
-            })
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
             .map(String::to_string)
     }
 }

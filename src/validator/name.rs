@@ -2,10 +2,11 @@ use foldhash::HashMap;
 
 /// An element or attribute local name, as raw bytes from the document.
 ///
-/// The reader does not check that the name is a valid.  The handler must check
+/// The reader does not check that the name is valid.  The handler must check
 /// that a Name is valid (valid UTF-8 + valid NCName), either by finding the name
 /// in a `NameTable`, which only contains valid names, or by calling
-/// `Name::is_valid()`, and must report an invalid name itself.
+/// `Name::is_valid()`, and must report an invalid name itself.  Names from an
+/// `EventValidator` are always UTF-8, and need not be NCNames.
 #[derive(Clone, Copy)]
 pub(crate) struct Name<'a> {
     bytes: &'a [u8],

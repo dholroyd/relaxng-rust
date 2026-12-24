@@ -32,6 +32,7 @@ pub use schema::{Schema, SchemaError};
 use error::Nodes;
 use event::{Handler, Scope, StartElement};
 use infoset::Failure;
+use nameclass::{InvalidName, NameCheck};
 use schema::*;
 
 /// The most text, in bytes, that is buffered to check against a datatype.
@@ -345,6 +346,7 @@ fn extend_span(run: &mut Option<Span>, piece: Span) {
 /// Validates the events of one document at a time against the schema.
 struct Engine<'s> {
     store: PatternStore<'s>,
+    name_check: NameCheck,
     /// The schema's start pattern, where each document's validation begins.
     start: PatId,
     current_step: PatId,
@@ -373,10 +375,16 @@ struct Engine<'s> {
 }
 
 impl<'s> Engine<'s> {
+    /// An engine for XML text, whose names are not yet checked.
     fn new(compiled: &'s Schema) -> Engine<'s> {
+        Self::with_name_check(compiled, NameCheck::NcName)
+    }
+
+    fn with_name_check(compiled: &'s Schema, name_check: NameCheck) -> Engine<'s> {
         let start = compiled.start();
         Engine {
             store: PatternStore::new(compiled),
+            name_check,
             start,
             current_step: start,
             last_was_start_element: false,
@@ -591,9 +599,8 @@ impl<'s> Engine<'s> {
     /// position the element itself was expected at. `None` means there is no sound state to
     /// continue from and the caller should leave its position untouched.
     ///
-    /// Every name is checked to be a valid NCName here, since the reader does not check them:
-    /// looking it up in the schema's names proves a name valid, as every name in the schema is,
-    /// and any other name is checked explicitly.
+    /// Every name has the engine's [`NameCheck`] applied here, since the reader does not check
+    /// them.
     ///
     /// The outer `Result` fails only if the pattern table overflows, which is fatal.
     fn close_element_start<'e>(
@@ -602,18 +609,21 @@ impl<'s> Engine<'s> {
         element: StartElement<'e, impl Iterator<Item = event::Attribute<'e>>>,
     ) -> Result<Result<PatId, CloseStartError<'e>>, Overflow> {
         let pat_id = self.current_step;
-        let next_pat = match self.store.schema_names().key(&element.name) {
-            Some(key) => self.store.start_tag_open_deriv(pat_id, key)?,
-            None => PAT_NOT_ALLOWED,
+        let key = self
+            .store
+            .schema_names()
+            .key(&element.name, self.name_check);
+        let next_pat = match key {
+            Ok(key) => self.store.start_tag_open_deriv(pat_id, key)?,
+            Err(InvalidName) => PAT_NOT_ALLOWED,
         };
         if matches!(self.store.patt(next_pat), Pat::NotAllowed) {
-            let problem = if !element.name.local_name.is_valid() {
-                Problem::InvalidName(Construct::Element)
-            } else {
-                Problem::NotAllowed {
+            let problem = match key {
+                Ok(_) => Problem::NotAllowed {
                     event: Event::StartElement,
                     expected: pat_id,
-                }
+                },
+                Err(InvalidName) => Problem::InvalidName(Construct::Element),
             };
             let err = Recoverable {
                 span: element.name_span,
@@ -634,15 +644,16 @@ impl<'s> Engine<'s> {
         for attr in element.attributes {
             // The position once the attribute's name has matched, if it has
             let mut named = None;
-            let derived = match self.store.schema_names().key(&attr.name) {
-                Some(key) => {
+            let key = self.store.schema_names().key(&attr.name, self.name_check);
+            let derived = match key {
+                Ok(key) => {
                     let mid = self.store.start_att_deriv(pat, key)?;
                     if !matches!(self.store.patt(mid), Pat::NotAllowed) {
                         named = Some(mid);
                     }
                     self.store.att_value_deriv(mid, &attr.value, ns)?
                 }
-                None => PAT_NOT_ALLOWED,
+                Err(InvalidName) => PAT_NOT_ALLOWED,
             };
             if matches!(self.store.patt(derived), Pat::NotAllowed) {
                 if first_attr_error.is_none() {
@@ -664,13 +675,12 @@ impl<'s> Engine<'s> {
                             Recoverable {
                                 span: attr.name_span,
                                 attribute: Some(attr.qualified_name()),
-                                problem: if attr.name.local_name.is_valid() {
-                                    Problem::NotAllowed {
+                                problem: match key {
+                                    Ok(_) => Problem::NotAllowed {
                                         event: Event::Attribute,
                                         expected: pat_id,
-                                    }
-                                } else {
-                                    Problem::InvalidName(Construct::Attribute)
+                                    },
+                                    Err(InvalidName) => Problem::InvalidName(Construct::Attribute),
                                 },
                             }
                         },

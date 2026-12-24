@@ -2,6 +2,7 @@
 
 use super::name::Name;
 use crate::source::Span;
+use std::borrow::Cow;
 
 /// An element or attribute name with its prefix resolved.
 #[derive(Clone, Copy)]
@@ -40,7 +41,7 @@ pub(crate) struct Attribute<'a> {
     pub(crate) name_span: Span,
     pub(crate) value_span: Span,
     /// The value with entity and character references expanded.
-    pub(crate) value: &'a str,
+    pub(crate) value: Cow<'a, str>,
 }
 
 impl<'a> Attribute<'a> {

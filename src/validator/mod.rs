@@ -1,11 +1,15 @@
 //! Validates XML documents against a compiled schema.
 //!
+//! [`Validator`] reads XML text. For a document in some other form, such as a tree in memory or the
+//! output of another parser, use [`EventValidator`].
+//!
 //! Available only with the `validator` feature, which is enabled by default.
 
 mod coverage;
 mod derivative;
 mod error;
 mod event;
+mod event_validator;
 mod explain;
 mod infoset;
 mod name;
@@ -14,6 +18,7 @@ mod schema;
 
 use crate::source::Span;
 use crate::xml_whitespace::is_all_xml_whitespace;
+use std::borrow::Cow;
 
 pub use coverage::{CoverageReport, TrackablePattern};
 pub use error::{
@@ -21,10 +26,11 @@ pub use error::{
     LengthUnit, Limit, NodeName, NotAllowed, Reason, Rejection, SyntaxError, Unsupported,
     ValueKind, Violation, XmlError,
 };
+pub use event_validator::{Attribute, EventValidator, NamespaceContext, QualifiedName};
 pub use schema::{Schema, SchemaError};
 
 use error::Nodes;
-use event::{Attribute, Handler, QualifiedName, Scope, StartElement};
+use event::{Handler, Scope, StartElement};
 use infoset::Failure;
 use schema::*;
 
@@ -68,7 +74,7 @@ impl std::error::Error for ReadError {
 struct Recoverable<'e> {
     span: Span,
     /// The attribute that this is about, if it is about one.
-    attribute: Option<QualifiedName<'e>>,
+    attribute: Option<event::QualifiedName<'e>>,
     problem: Problem<'e>,
 }
 
@@ -79,7 +85,7 @@ enum Problem<'e> {
     },
     InvalidValue {
         kind: ValueKind,
-        value: &'e str,
+        value: Cow<'e, str>,
         expected: PatId,
     },
     InvalidName(Construct),
@@ -409,7 +415,7 @@ impl<'s> Engine<'s> {
     fn report(
         &mut self,
         err: Recoverable<'_>,
-        element: QualifiedName<'_>,
+        element: event::QualifiedName<'_>,
         ns: &dyn Scope,
         sink: &mut Sink<'_>,
     ) {
@@ -418,8 +424,8 @@ impl<'s> Engine<'s> {
             element: NodeName::new(element),
             attribute: err.attribute.map(NodeName::new),
         };
-        let kind = match err.problem {
-            Problem::NotAllowed { event, expected } => {
+        let kind = match &err.problem {
+            &Problem::NotAllowed { event, expected } => {
                 ErrorKind::Schema(Violation::NotAllowed(NotAllowed {
                     nodes,
                     store,
@@ -435,11 +441,11 @@ impl<'s> Engine<'s> {
                 nodes,
                 store,
                 ns,
-                kind,
+                kind: *kind,
                 value,
-                expected,
+                expected: *expected,
             })),
-            Problem::InvalidName(construct) => ErrorKind::Xml(XmlError::InvalidName { construct }),
+            &Problem::InvalidName(construct) => ErrorKind::Xml(XmlError::InvalidName { construct }),
         };
         reject(&mut self.rejection, kind.rejection());
         sink(Error::new(err.span, kind));
@@ -485,7 +491,7 @@ impl<'s> Engine<'s> {
                 attribute: None,
                 problem: Problem::InvalidValue {
                     kind: ValueKind::Text,
-                    value: &value,
+                    value: Cow::Borrowed(&value),
                     expected: self.current_step,
                 },
             };
@@ -543,7 +549,7 @@ impl<'s> Engine<'s> {
     fn report_text_not_allowed(
         &mut self,
         span: Span,
-        element: QualifiedName<'_>,
+        element: event::QualifiedName<'_>,
         ns: &dyn Scope,
         sink: &mut Sink<'_>,
     ) {
@@ -593,7 +599,7 @@ impl<'s> Engine<'s> {
     fn close_element_start<'e>(
         &mut self,
         ns: &dyn Scope,
-        element: StartElement<'e, impl Iterator<Item = Attribute<'e>>>,
+        element: StartElement<'e, impl Iterator<Item = event::Attribute<'e>>>,
     ) -> Result<Result<PatId, CloseStartError<'e>>, Overflow> {
         let pat_id = self.current_step;
         let next_pat = match self.store.schema_names().key(&element.name) {
@@ -634,7 +640,7 @@ impl<'s> Engine<'s> {
                     if !matches!(self.store.patt(mid), Pat::NotAllowed) {
                         named = Some(mid);
                     }
-                    self.store.att_value_deriv(mid, attr.value, ns)?
+                    self.store.att_value_deriv(mid, &attr.value, ns)?
                 }
                 None => PAT_NOT_ALLOWED,
             };
@@ -712,7 +718,7 @@ impl<'s> Engine<'s> {
     fn handle_start_tag_close<'a>(
         &mut self,
         ns: &dyn Scope,
-        element: StartElement<'a, impl Iterator<Item = Attribute<'a>>>,
+        element: StartElement<'a, impl Iterator<Item = event::Attribute<'a>>>,
         sink: &mut Sink<'_>,
     ) -> Result<(), Overflow> {
         match self.close_element_start(ns, element)? {
@@ -754,7 +760,7 @@ impl<'s> Engine<'s> {
         let problem = if self.store.patt(content).is_text_typed() {
             Problem::InvalidValue {
                 kind: ValueKind::Text,
-                value: "",
+                value: Cow::Borrowed(""),
                 expected: content,
             }
         } else {
@@ -811,7 +817,7 @@ impl<'s> Engine<'s> {
     fn handle_empty_element<'a>(
         &mut self,
         ns: &dyn Scope,
-        element: StartElement<'a, impl Iterator<Item = Attribute<'a>>>,
+        element: StartElement<'a, impl Iterator<Item = event::Attribute<'a>>>,
         sink: &mut Sink<'_>,
     ) -> Result<(), Overflow> {
         let span = element.close_span;
@@ -871,7 +877,7 @@ impl Handler for Events<'_, '_> {
     fn start_element<'a>(
         &mut self,
         ns: &dyn Scope,
-        element: StartElement<'a, impl Iterator<Item = Attribute<'a>>>,
+        element: StartElement<'a, impl Iterator<Item = event::Attribute<'a>>>,
     ) -> Result<(), LimitReached> {
         let Events { engine, sink } = self;
         if engine.skip_depth > 0 {

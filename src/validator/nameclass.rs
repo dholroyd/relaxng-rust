@@ -15,7 +15,7 @@ pub(crate) struct NsId(u32);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum LocalKey {
     Known(NameId),
-    /// A valid NCName that the schema does not mention.
+    /// A name that the schema does not mention.
     Other,
 }
 
@@ -35,10 +35,23 @@ pub(crate) enum NsKey {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct NameKey {
     // Private, so that only `SchemaNames::key` can make one, and every name that reaches a
-    // derivation has been checked to be a valid NCName
+    // derivation has had any `NameCheck` applied
     local: LocalKey,
     ns: NsKey,
 }
+
+/// How to check the local names in a document.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NameCheck {
+    /// Names must be valid NCNames, as in XML.
+    NcName,
+    /// Any name will do, as long as it is UTF-8, which the caller must ensure.
+    None,
+}
+
+/// A local name that fails its [`NameCheck`].
+#[derive(Clone, Copy)]
+pub(crate) struct InvalidName;
 
 /// The local names and namespace URIs that a schema's name classes mention.
 #[derive(Default)]
@@ -63,20 +76,24 @@ impl SchemaNames {
         })
     }
 
-    /// The key for `name`, or `None` if its local name is not a valid NCName, so that no name
-    /// class can match it.
+    /// The key for `name`. Every name in the schema is a valid NCName, so finding `name` among them
+    /// proves it valid, and only other names need `check` applied.
     #[inline]
-    pub(crate) fn key(&self, name: &ExpandedName<'_>) -> Option<NameKey> {
-        let local = match name.local_name.lookup(&self.local_names) {
-            Some(id) => LocalKey::Known(NameId(id)),
-            None if name.local_name.is_valid() => LocalKey::Other,
-            None => return None,
+    pub(crate) fn key(
+        &self,
+        name: &ExpandedName<'_>,
+        check: NameCheck,
+    ) -> Result<NameKey, InvalidName> {
+        let local = match (name.local_name.lookup(&self.local_names), check) {
+            (Some(id), _) => LocalKey::Known(NameId(id)),
+            (None, NameCheck::NcName) if !name.local_name.is_valid() => return Err(InvalidName),
+            (None, _) => LocalKey::Other,
         };
         let ns = match self.find_namespace(name.namespace_uri.unwrap_or("")) {
             Some(id) => NsKey::Known(id),
             None => NsKey::Other,
         };
-        Some(NameKey { local, ns })
+        Ok(NameKey { local, ns })
     }
 }
 

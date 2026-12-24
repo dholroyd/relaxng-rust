@@ -4,6 +4,7 @@ use super::error::XmlError;
 use super::event::{self, Handler, Scope};
 use super::infoset::MAX_ELEMENT_DEPTH;
 use super::name::Name;
+use super::nameclass::NameCheck;
 use super::{
     Construct, Engine, Error, ErrorKind, Events, Limit, LimitReached, Rejection, Schema, Sink,
 };
@@ -143,6 +144,8 @@ impl<'a> Attribute<'a> {
 /// The caller is responsible for checking that the input is well-formed, as this API
 /// only checks for validity vs. the schema, not well-formedness:
 ///  - no element has two attributes with the same name
+///  - names are valid XML names, if they need to be: any other name is still matched against the
+///    schema, where only a wildcard can allow it
 ///  - text holds only the characters XML allows
 ///
 pub struct EventValidator<'s> {
@@ -157,7 +160,7 @@ pub struct EventValidator<'s> {
 impl<'s> EventValidator<'s> {
     pub fn new(schema: &'s Schema) -> EventValidator<'s> {
         EventValidator {
-            engine: Engine::new(schema),
+            engine: Engine::with_name_check(schema, NameCheck::None),
             open: OpenElements::default(),
             in_text: false,
             root_closed: false,

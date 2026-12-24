@@ -1,8 +1,9 @@
 //! The errors that a validator reports.
 
 use super::MAX_TEXT_BUFFER;
+use super::event::{QualifiedName, Scope};
 use super::explain;
-use super::infoset::{self, NamespaceScope, QualifiedName, to_span};
+use super::infoset;
 use super::schema::{MAX_PATTERNS, Pat, PatId, PatternStore};
 use crate::model::NameClass;
 use crate::model::datatype::{DatatypeValues, Datatypes};
@@ -173,7 +174,7 @@ impl<'a> NodeName<'a> {
 
     /// Where the name is, including any prefix. For an element, this is in its start tag.
     pub fn span(&self) -> Span {
-        to_span(self.0.span)
+        self.0.span
     }
 }
 
@@ -337,7 +338,7 @@ impl Collector<'_> {
 pub struct InvalidValue<'a> {
     pub(crate) nodes: Nodes<'a>,
     pub(crate) store: &'a PatternStore<'a>,
-    pub(crate) ns: &'a NamespaceScope<'a>,
+    pub(crate) ns: &'a dyn Scope,
     pub(crate) kind: ValueKind,
     pub(crate) value: &'a str,
     pub(crate) expected: PatId,

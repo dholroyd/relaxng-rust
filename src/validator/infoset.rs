@@ -11,11 +11,9 @@
 //!
 //! Nothing here knows about RELAX NG.
 
-mod name;
-
-pub(crate) use name::{Name, NameTable};
-
 use super::error::{Construct, ErrorKind, Limit, SyntaxError, Unsupported, XmlError};
+use super::event::{Attribute, ExpandedName, Handler, QualifiedName, Scope, StartElement};
+use super::name::Name;
 use crate::source;
 use crate::xml_whitespace::is_all_xml_whitespace;
 use xml_syntax_reader::{Encoding, ParseError, QName, Span, Visitor};
@@ -96,7 +94,7 @@ impl<E> From<Error> for Failure<E> {
     }
 }
 
-pub(crate) fn to_span(span: Span) -> source::Span {
+fn to_span(span: Span) -> source::Span {
     source::Span::new(span.start, span.end)
 }
 
@@ -106,142 +104,6 @@ pub(crate) enum Failure<E> {
     Infoset(Error),
     /// A [`Handler`] callback returned an error.
     Handler(E),
-}
-
-/// An element or attribute name with its prefix resolved.
-#[derive(Clone, Copy)]
-pub(crate) struct ExpandedName<'a> {
-    /// `None` when the name is in no namespace.
-    pub(crate) namespace_uri: Option<&'a str>,
-    pub(crate) local_name: Name<'a>,
-}
-
-/// A name as it appears in the document.
-#[derive(Clone, Copy)]
-pub(crate) struct QualifiedName<'a> {
-    pub(crate) prefix: Option<Name<'a>>,
-    pub(crate) name: ExpandedName<'a>,
-    pub(crate) span: Span,
-}
-
-/// A complete start tag (or empty-element tag), with every attribute's value assembled and every
-/// prefix resolved.
-pub(crate) struct StartElement<'a> {
-    pub(crate) name: ExpandedName<'a>,
-    pub(crate) name_span: Span,
-    /// The span of the `>` or `/>` that closed the tag.
-    pub(crate) close_span: Span,
-    /// True for an empty-element tag (`<a/>`), which is the whole element: no `end_element`
-    /// follows.
-    pub(crate) empty: bool,
-    attrs: &'a [Attr],
-    arena: &'a TagArena,
-    stack: &'a ElementStack,
-}
-
-impl<'a> StartElement<'a> {
-    /// The element's attributes in document order, excluding namespace declarations.
-    pub(crate) fn attributes(&self) -> impl Iterator<Item = Attribute<'a>> {
-        let (arena, stack) = (self.arena, self.stack);
-        self.attrs.iter().map(move |a| Attribute {
-            prefix: a.prefix.map(|r| Name::new(arena.get_name(r))),
-            name: ExpandedName {
-                namespace_uri: stack.namespace_uri(a.namespace),
-                local_name: Name::new(arena.get_name(a.local)),
-            },
-            name_span: a.name_span,
-            value_span: a.value_span,
-            value: arena.get_value(a.value),
-        })
-    }
-}
-
-pub(crate) struct Attribute<'a> {
-    pub(crate) prefix: Option<Name<'a>>,
-    pub(crate) name: ExpandedName<'a>,
-    pub(crate) name_span: Span,
-    pub(crate) value_span: Span,
-    /// The value with entity and character references expanded.
-    pub(crate) value: &'a str,
-}
-
-impl<'a> Attribute<'a> {
-    pub(crate) fn qualified_name(&self) -> QualifiedName<'a> {
-        QualifiedName {
-            prefix: self.prefix,
-            name: self.name,
-            span: self.name_span,
-        }
-    }
-}
-
-/// The namespace declarations in scope at the current point in the document.
-pub(crate) struct NamespaceScope<'a> {
-    stack: &'a ElementStack,
-}
-
-impl<'a> NamespaceScope<'a> {
-    /// The name of the element that this is the scope of.
-    pub(crate) fn element(&self) -> QualifiedName<'a> {
-        self.stack.element_name(self.stack.scopes.len() - 1)
-    }
-
-    /// The name of the parent of [`Self::element`], which must not be the root.
-    pub(crate) fn parent_element(&self) -> QualifiedName<'a> {
-        self.stack.element_name(self.stack.scopes.len() - 2)
-    }
-
-    /// The namespace URI bound to `prefix`, including the predeclared `xml` prefix. The empty
-    /// prefix is never bound; see [`Self::default_namespace`].
-    pub(crate) fn lookup_prefix(&self, prefix: &str) -> Option<&'a str> {
-        if prefix.is_empty() {
-            return None;
-        }
-        self.stack
-            .lookup_prefix(prefix.as_bytes())
-            .and_then(|ns| self.stack.namespace_uri(ns))
-    }
-
-    /// The default namespace URI, or `None` if there is none, including where it has been
-    /// undeclared with `xmlns=""`.
-    pub(crate) fn default_namespace(&self) -> Option<&'a str> {
-        self.stack
-            .default_ns
-            .map(|i| {
-                self.stack.ns_declarations[i as usize]
-                    .namespace_uri
-                    .as_str()
-            })
-            .filter(|uri| !uri.is_empty())
-    }
-}
-
-/// Receives the events of a document.
-///
-/// Character data arrives in pieces through [`Handler::text`]. A run of adjacent pieces,
-/// including any split up by comments or processing instructions, ends with a call to
-/// [`Handler::end_text`] before the next element event, while the namespace scope is still the
-/// one the text appeared in.
-pub(crate) trait Handler {
-    type Error;
-
-    fn start_element(
-        &mut self,
-        ns: &NamespaceScope<'_>,
-        element: &StartElement<'_>,
-    ) -> Result<(), Self::Error>;
-
-    /// The end tag of an element. `span` is that of the end tag's name. Not called for an
-    /// empty-element tag, which [`Self::start_element`] receives whole.
-    fn end_element(&mut self, ns: &NamespaceScope<'_>, span: Span) -> Result<(), Self::Error>;
-
-    /// A piece of character data, already checked to be UTF-8, with references expanded.
-    fn text(&mut self, ns: &NamespaceScope<'_>, text: &str, span: Span) -> Result<(), Self::Error>;
-
-    fn end_text(&mut self, ns: &NamespaceScope<'_>) -> Result<(), Self::Error> {
-        let _ = ns;
-        Ok(())
-    }
 }
 
 /// Parses a document supplied by the caller one buffer at a time, mirroring
@@ -560,7 +422,7 @@ impl ElementStack {
     /// Byte-compare lookup. Stored prefixes are guaranteed valid UTF-8
     /// (validated at `add_namespace`), so a hit implies the input bytes are
     /// also valid UTF-8 by transitivity.
-    fn lookup_prefix(&self, prefix: &[u8]) -> Option<NsRef> {
+    fn find_prefix(&self, prefix: &[u8]) -> Option<NsRef> {
         if prefix == b"xml" {
             return Some(NsRef::Xml);
         }
@@ -588,7 +450,7 @@ impl ElementStack {
                 namespace_uri: self.namespace_uri(scope.namespace),
                 local_name: name(scope.local),
             },
-            span: scope.name_span,
+            span: to_span(scope.name_span),
         }
     }
 
@@ -607,7 +469,7 @@ impl ElementStack {
                 _ => NsRef::None,
             }),
             Some(p) => self
-                .lookup_prefix(p)
+                .find_prefix(p)
                 .ok_or_else(|| undefined_or_invalid_prefix(p, name_span)),
         }
     }
@@ -621,7 +483,7 @@ impl ElementStack {
             // Per XML Namespaces spec, unprefixed attributes have no namespace
             None => Ok(NsRef::None),
             Some(p) => self
-                .lookup_prefix(p)
+                .find_prefix(p)
                 .ok_or_else(|| undefined_or_invalid_prefix(p, name_span)),
         }
     }
@@ -714,9 +576,29 @@ impl ElementStack {
         let start = self.scopes.last().unwrap().ns_decl_start as usize;
         self.ns_declarations.len() - start
     }
+}
 
-    fn scope(&self) -> NamespaceScope<'_> {
-        NamespaceScope { stack: self }
+impl Scope for ElementStack {
+    fn element(&self) -> QualifiedName<'_> {
+        self.element_name(self.scopes.len() - 1)
+    }
+
+    fn parent_element(&self) -> QualifiedName<'_> {
+        self.element_name(self.scopes.len() - 2)
+    }
+
+    fn lookup_prefix(&self, prefix: &str) -> Option<&str> {
+        if prefix.is_empty() {
+            return None;
+        }
+        self.find_prefix(prefix.as_bytes())
+            .and_then(|ns| self.namespace_uri(ns))
+    }
+
+    fn default_namespace(&self) -> Option<&str> {
+        self.default_ns
+            .map(|i| self.ns_declarations[i as usize].namespace_uri.as_str())
+            .filter(|uri| !uri.is_empty())
     }
 }
 
@@ -922,14 +804,14 @@ impl<'s, 'h, H: Handler> Driver<'s, 'h, H> {
         }
         self.state.in_text = false;
         self.handler
-            .end_text(&self.state.stack.scope())
+            .end_text(&self.state.stack)
             .map_err(Failure::Handler)
     }
 
     fn text(&mut self, text: &str, span: Span) -> Result<(), Failure<H::Error>> {
         self.state.in_text = true;
         self.handler
-            .text(&self.state.stack.scope(), text, span)
+            .text(text, to_span(span))
             .map_err(Failure::Handler)
     }
 
@@ -982,15 +864,22 @@ impl<'s, 'h, H: Handler> Driver<'s, 'h, H> {
                 namespace_uri: state.stack.namespace_uri(elem_ns),
                 local_name: Name::new(get_name(&state.stack.names, scope.local)),
             },
-            name_span: scope.name_span,
-            close_span,
+            name_span: to_span(scope.name_span),
+            close_span: to_span(close_span),
             empty,
-            attrs: &state.attrs,
-            arena: &state.arena,
-            stack: &state.stack,
+            attributes: state.attrs.iter().map(|a| Attribute {
+                prefix: a.prefix.map(|r| Name::new(state.arena.get_name(r))),
+                name: ExpandedName {
+                    namespace_uri: state.stack.namespace_uri(a.namespace),
+                    local_name: Name::new(state.arena.get_name(a.local)),
+                },
+                name_span: to_span(a.name_span),
+                value_span: to_span(a.value_span),
+                value: state.arena.get_value(a.value),
+            }),
         };
         self.handler
-            .start_element(&state.stack.scope(), &element)
+            .start_element(&state.stack, element)
             .map_err(Failure::Handler)?;
 
         // Attribute names and values are no longer needed — reset for the next start tag
@@ -1004,7 +893,7 @@ impl<'s, 'h, H: Handler> Driver<'s, 'h, H> {
 
     fn end_element(&mut self, span: Span) -> Result<(), Failure<H::Error>> {
         self.handler
-            .end_element(&self.state.stack.scope(), span)
+            .end_element(&self.state.stack, to_span(span))
             .map_err(Failure::Handler)?;
         self.close_element();
         Ok(())

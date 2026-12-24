@@ -1,7 +1,8 @@
 use crate::model::NameClass;
 use crate::model::datatype;
 
-use crate::validator::infoset::{ExpandedName, NameTable};
+use crate::validator::event::ExpandedName;
+use crate::validator::name::NameTable;
 
 /// Id of a local name the schema mentions.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -49,6 +50,7 @@ pub(crate) struct SchemaNames {
 }
 
 impl SchemaNames {
+    #[inline]
     fn find_namespace(&self, uri: &str) -> Option<NsId> {
         let pos = self.namespaces.iter().position(|u| **u == *uri)?;
         Some(NsId(pos as u32))
@@ -63,6 +65,7 @@ impl SchemaNames {
 
     /// The key for `name`, or `None` if its local name is not a valid NCName, so that no name
     /// class can match it.
+    #[inline]
     pub(crate) fn key(&self, name: &ExpandedName<'_>) -> Option<NameKey> {
         let local = match name.local_name.lookup(&self.local_names) {
             Some(id) => LocalKey::Known(NameId(id)),

@@ -507,6 +507,7 @@ impl PatternStore<'_> {
             p => self.push(Pat::OneOrMore(pattern, p.flags())),
         }
     }
+    #[inline]
     pub(crate) fn patt(&self, id: PatId) -> Pat {
         self.inner.borrow().patterns[id.0 as usize]
     }

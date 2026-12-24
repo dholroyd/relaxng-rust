@@ -7,7 +7,7 @@ edition = "2024"
 description = "RELAX NG schema parsing, validation and example document generation"
 readme = "README.md"
 repository = "https://github.com/dholroyd/relaxng-rust"
-include = ["/src", "/tests", "/benches", "/README.md", "/TOOL.md", "/LICENSE-*"]
+include = ["/src", "/tests", "/benches", "/examples", "/README.md", "/TOOL.md", "/LICENSE-*"]
 
 [features]
 default = ["validator", "exemplifier", "tool"]
@@ -52,6 +52,11 @@ tempfile = "3"
 [[bin]]
 name = "rng"
 required-features = ["tool"]
+
+[[example]]
+name = "validate_roxmltree"
+path = "examples/validate_roxmltree/main.rs"
+required-features = ["validator"]
 
 [[test]]
 name = "spectest"

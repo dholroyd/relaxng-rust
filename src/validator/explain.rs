@@ -1,7 +1,7 @@
 //! Explaining why text content or an attribute value is not valid, for
 //! [`Violation::InvalidValue`](super::Violation::InvalidValue).
 
-use super::infoset::NamespaceScope;
+use super::event::Scope;
 use super::schema::{DatatypeId, DatatypeValueId, Pat, PatId, PatternStore};
 use crate::model::datatype::reason::Reason;
 use crate::xml_whitespace::split_xml_whitespace;
@@ -20,7 +20,7 @@ struct Candidates {
 /// Why `value` matches none of the datatypes the schema allows at `expected`.
 pub(super) fn value_reasons<'a>(
     store: &'a PatternStore<'a>,
-    ns: &'a NamespaceScope<'a>,
+    ns: &'a dyn Scope,
     expected: PatId,
     value: &'a str,
 ) -> Vec<Reason<'a>> {
@@ -29,7 +29,7 @@ pub(super) fn value_reasons<'a>(
 
 struct Explainer<'a> {
     store: &'a PatternStore<'a>,
-    ns: &'a NamespaceScope<'a>,
+    ns: &'a dyn Scope,
 }
 
 impl<'a> Explainer<'a> {

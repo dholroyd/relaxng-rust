@@ -16,6 +16,7 @@ use super::event::{Attribute, ExpandedName, Handler, QualifiedName, Scope, Start
 use super::name::Name;
 use crate::source;
 use crate::xml_whitespace::is_all_xml_whitespace;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use xml_syntax_reader::{Encoding, ParseError, QName, Span, Visitor};
@@ -923,7 +924,7 @@ impl<'s, 'h, H: Handler> Driver<'s, 'h, H> {
                 },
                 name_span: to_span(a.name_span),
                 value_span: to_span(a.value_span),
-                value: state.arena.get_value(a.value),
+                value: Cow::Borrowed(state.arena.get_value(a.value)),
             }),
         };
         self.handler

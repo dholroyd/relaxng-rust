@@ -49,7 +49,9 @@ features, all enabled by default:
    representation of an individual schema file.
  - `relaxng::model` (starting from `relaxng::model::Compiler`) provides an intermediate representation of a RELAX NG
    schema, which might be composed of multiple related schema component files.
- - `relaxng::validator` (feature `validator`) validates instance documents.
+ - `relaxng::validator` (feature `validator`) validates instance documents.  These can be XML text or, through
+   `EventValidator`, a document that something else has parsed or generated: see the
+   [`validate_roxmltree`](examples/validate_roxmltree/main.rs) example.
  - `relaxng::exemplifier` (feature `exemplifier`) generates random example XML documents from a schema, for testing.
  - the `rng` program (feature `tool`, see [TOOL.md](TOOL.md)) is a CLI to validate XML documents against a
    RELAX NG schema, lint schemas and report coverage.

@@ -761,6 +761,8 @@ enum RefState {
 struct SchemaBuilder {
     memo: HashMap<Pat, PatId>,
     patterns: Vec<Option<Pat>>,
+    /// The patterns that match nothing but attributes.
+    only_attributes: HashSet<PatId>,
     names: Interner<NameClass>,
     datatypes: Interner<datatype::Datatypes>,
     datatype_values: Interner<datatype::DatatypeValues>,
@@ -787,6 +789,7 @@ impl SchemaBuilder {
         SchemaBuilder {
             memo,
             patterns,
+            only_attributes: HashSet::from_iter([PAT_EMPTY]),
             names: Interner::default(),
             datatypes: Interner::default(),
             datatype_values: Interner::default(),
@@ -808,6 +811,17 @@ impl SchemaBuilder {
             let id = PatId(self.patterns.len() as u16);
             self.memo.insert(p, id);
             self.patterns.push(Some(p));
+            let only_attributes = match p {
+                Pat::Attribute(..) => true,
+                Pat::Choice(a, b, _) | Pat::Interleave(a, b, _) | Pat::Group(a, b, _) => {
+                    self.only_attributes.contains(&a) && self.only_attributes.contains(&b)
+                }
+                Pat::OneOrMore(a, _) => self.only_attributes.contains(&a),
+                _ => false,
+            };
+            if only_attributes {
+                self.only_attributes.insert(id);
+            }
             id
         }
     }
@@ -973,6 +987,7 @@ impl SchemaBuilder {
         // Operands precede the patterns that use them, so nothing in the table refers to the
         // last entry yet and it can move into the slot.
         self.patterns.pop();
+        self.only_attributes.remove(&body);
         self.memo.insert(pat, slot);
         if let Some(spans) = self.span_map.remove(&body.0) {
             self.span_map.insert(slot.0, spans);
@@ -1110,6 +1125,20 @@ fn compute_flags(patterns: &mut [Pat]) {
 // Schema compilation
 // ---------------------------------------------------------------------------
 
+/// Balanced, as matching an operand makes new patterns for all those above it.
+fn balanced_interleave(s: &mut SchemaBuilder, mut ids: Vec<PatId>) -> PatId {
+    while ids.len() > 1 {
+        ids = ids
+            .chunks(2)
+            .map(|pair| match *pair {
+                [a, b] => s.interleave(a, b),
+                _ => pair[0],
+            })
+            .collect();
+    }
+    ids.pop().unwrap_or(PAT_EMPTY)
+}
+
 fn compile_pattern(s: &mut SchemaBuilder, defs: &model::Model, p: &model::Pattern) -> PatId {
     match p {
         model::Pattern::Choice(v, _) => {
@@ -1122,27 +1151,21 @@ fn compile_pattern(s: &mut SchemaBuilder, defs: &model::Model, p: &model::Patter
             right
         }
         model::Pattern::Interleave(v, _) => {
-            // Balanced, as matching an operand makes new patterns for all those above it
-            let mut ids: Vec<PatId> = v.iter().map(|p| compile_pattern(s, defs, p)).collect();
-            while ids.len() > 1 {
-                ids = ids
-                    .chunks(2)
-                    .map(|pair| match *pair {
-                        [a, b] => s.interleave(a, b),
-                        _ => pair[0],
-                    })
-                    .collect();
-            }
-            ids[0]
+            let ids = v.iter().map(|p| compile_pattern(s, defs, p)).collect();
+            balanced_interleave(s, ids)
         }
         model::Pattern::Group(v, _) => {
-            let mut iter = v.iter().rev();
-            let mut right = compile_pattern(s, defs, iter.next().unwrap());
-            for left in iter {
-                let l = compile_pattern(s, defs, left);
-                right = s.group(l, right);
+            // Attributes have no order, so can be interleaved to benefit from the balancing
+            let ids: Vec<PatId> = v.iter().map(|p| compile_pattern(s, defs, p)).collect();
+            let (attributes, content): (Vec<PatId>, Vec<PatId>) = ids
+                .into_iter()
+                .partition(|id| s.only_attributes.contains(id));
+            let mut right = s.empty();
+            for left in content.into_iter().rev() {
+                right = s.group(left, right);
             }
-            right
+            let attributes = balanced_interleave(s, attributes);
+            s.group(attributes, right)
         }
         model::Pattern::Mixed(p, _) => {
             let inner = compile_pattern(s, defs, p);

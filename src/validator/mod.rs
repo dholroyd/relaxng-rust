@@ -385,11 +385,7 @@ impl<'s> Engine<'s> {
 
     /// Resets the per-document state that must match a fresh parse.
     fn reset(&mut self) {
-        // A full table would fail every later document that needs a new pattern, so start
-        // afresh.  Nothing holds a derived `PatId` between documents.
-        if self.store.is_full() {
-            self.store.discard_derived_patterns();
-        }
+        self.store.start_document();
         self.current_step = self.start;
         self.last_was_start_element = false;
         self.text_typed = false;
@@ -400,6 +396,29 @@ impl<'s> Engine<'s> {
         self.text_buffer_span = None;
         self.skip_depth = 0;
         self.rejection = None;
+    }
+
+    /// Runs `step`, which handles an event or part of one.  If it needs a new pattern when the
+    /// pattern table is full, makes room if possible and runs `step` once more, from the start.
+    ///
+    /// So `step` must finish deriving patterns before it reports an error or changes any field.
+    /// Making room invalidates the id of every derived pattern except `current_step`, which it
+    /// updates, so neither `step` nor its caller may use any other from before.
+    fn with_room<T>(
+        &mut self,
+        mut step: impl FnMut(&mut Self) -> Result<T, Overflow>,
+    ) -> Result<T, Overflow> {
+        let mut retrying = false;
+        loop {
+            // Called from only one place so that it can be inlined
+            match step(self) {
+                Err(Overflow) if !retrying => {
+                    self.current_step = self.store.compact(self.current_step)?;
+                    retrying = true;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Passes an error that validation recovers from to the sink, with the element it was found in
@@ -471,15 +490,17 @@ impl<'s> Engine<'s> {
         if self.text_buffer.is_empty() {
             return Ok(());
         }
-        let next_id = self
-            .store
-            .text_node_deriv(self.current_step, &self.text_buffer, ns)?;
+        let (next_id, invalid) = self.with_room(|engine| {
+            let store = &mut engine.store;
+            let next_id = store.text_node_deriv(engine.current_step, &engine.text_buffer, ns)?;
+            let invalid = matches!(store.patt(next_id), Pat::NotAllowed)
+                || (is_all_xml_whitespace(engine.text_buffer.as_bytes()) && {
+                    let closed = store.end_tag_deriv(next_id)?;
+                    matches!(store.patt(closed), Pat::NotAllowed)
+                });
+            Ok((next_id, invalid))
+        })?;
         let buf_span = self.text_buffer_span.take();
-        let invalid = matches!(self.store.patt(next_id), Pat::NotAllowed)
-            || (is_all_xml_whitespace(self.text_buffer.as_bytes()) && {
-                let closed = self.store.end_tag_deriv(next_id)?;
-                matches!(self.store.patt(closed), Pat::NotAllowed)
-            });
         if invalid {
             let value = std::mem::take(&mut self.text_buffer);
             let err = Recoverable {
@@ -493,7 +514,8 @@ impl<'s> Engine<'s> {
             };
             self.report(err, ns.element(), ns, sink);
             // If even that finds no sound position, carry on as though the text were absent.
-            let forced = self.store.force_text_deriv(self.current_step)?;
+            let forced =
+                self.with_room(|engine| engine.store.force_text_deriv(engine.current_step))?;
             if !matches!(self.store.patt(forced), Pat::NotAllowed) {
                 self.current_step = forced;
             }
@@ -534,7 +556,8 @@ impl<'s> Engine<'s> {
     /// returning whether that was allowed.  If not, the current pattern is left as it was, as
     /// though the text were absent.
     fn match_untyped_text(&mut self) -> Result<bool, Overflow> {
-        let next_id = self.store.mixed_text_deriv(self.current_step)?;
+        let next_id =
+            self.with_room(|engine| engine.store.mixed_text_deriv(engine.current_step))?;
         if matches!(self.store.patt(next_id), Pat::NotAllowed) {
             return Ok(false);
         }
@@ -893,15 +916,15 @@ impl Handler for Events<'_, '_> {
             .flush_text_before_child(ns, sink)
             .map_err(&too_many)?;
         engine.text_typed = false;
-        if element.empty {
-            engine
-                .handle_empty_element(ns, element, sink)
-                .map_err(too_many)
-        } else {
-            engine
-                .handle_start_tag_close(ns, element, sink)
-                .map_err(too_many)
-        }
+        engine
+            .with_room(|engine| {
+                if element.empty {
+                    engine.handle_empty_element(ns, element, sink)
+                } else {
+                    engine.handle_start_tag_close(ns, element, sink)
+                }
+            })
+            .map_err(too_many)
     }
 
     fn end_element(
@@ -922,7 +945,7 @@ impl Handler for Events<'_, '_> {
         // Back in the parent, which has now had a child element
         engine.text_typed = false;
         engine
-            .handle_end_tag(ns, span, sink)
+            .with_room(|engine| engine.handle_end_tag(ns, span, sink))
             .map_err(too_many_patterns(to_span(span)))
     }
 
@@ -1772,7 +1795,8 @@ mod tests {
     // position in every ancestor.  In this schema the position within each `e` depends on
     // whether the child `e` was preceded by `a` or `b`, so every distinct path from the root
     // yields a new chain, and a full binary tree of modest depth (far below MAX_ELEMENT_DEPTH)
-    // visits enough distinct paths to exhaust the 16-bit pattern table.
+    // visits enough distinct paths to fill the 16-bit pattern table, though it needs few of the
+    // chains at any one time.
     const WIDE_SCHEMA: &str = "
         start = e
         e = element e { ((element a { empty }, e?, element a { empty })
@@ -1800,15 +1824,160 @@ mod tests {
     }
 
     #[test]
+    fn unused_patterns_do_not_exhaust_the_table() {
+        assert_matches!(validate_doc(WIDE_SCHEMA, &wide(14)), Ok(()));
+    }
+
+    #[test]
     fn exhausting_patterns_is_reported() {
+        // Matching some of the `x`s in an `e` leaves a pattern for those that may still follow,
+        // which is needed until that `e` ends.  Each `e` is given a different set of the last
+        // `x`s, so that their patterns have little in common.
+        let xs: Vec<_> = (0..100)
+            .map(|i| format!("element x{i} {{ empty }}?"))
+            .collect();
+        let schema = format!("start = e  e = element e {{ {} & e? }}", xs.join(" & "));
+        let depth = 1000;
+        let mut doc = String::new();
+        for level in 0..depth {
+            doc.push_str("<e>");
+            for bit in (0..10).filter(|bit| level >> bit & 1 == 1) {
+                doc.push_str(&format!("<x{}/>", 90 + bit));
+            }
+        }
+        doc.push_str(&"</e>".repeat(depth));
+
         // The document is valid, so it must not be reported as invalid against the schema.
-        let errors = validate_doc(WIDE_SCHEMA, &wide(16)).unwrap_err();
+        let f = Fixture::correct(&schema);
+        let mut case = Case::new(&f.schema);
+        let errors = case.validate_all(doc.as_bytes()).unwrap_err();
         assert!(
             matches!(&errors[..], [e] if e.kind == "Limit(TooManyPatterns)"),
             "{} errors, first: {:?}",
             errors.len(),
             errors.first()
         );
+        assert_eq!(errors[0].source, "x99");
+
+        // The validator can then be reused for another document
+        assert_matches!(case.validate_all(b"<e><x1/><e/></e>"), Ok(()));
+    }
+
+    /// Validates `doc` with a pattern table that holds at most `limit` patterns, returning the
+    /// errors with their explanations, and the table's `compacted_len`.
+    fn errors_with_limit(schema: &Schema, doc: &str, limit: usize) -> (Vec<String>, usize) {
+        let mut v = Validator::new(schema);
+        v.engine.store.inner.borrow_mut().limit = limit;
+        let mut errors = vec![];
+        // Not `finish` yet, since that resets the validator
+        let _ = v.feed(doc.as_bytes(), |err| {
+            let explanation = match err.kind() {
+                ErrorKind::Schema(Violation::NotAllowed(e)) => format!("{:?}", e.expected()),
+                ErrorKind::Schema(Violation::InvalidValue(e)) => format!("{:?}", e.reasons()),
+                _ => String::new(),
+            };
+            errors.push(format!("{:?} {err}: {explanation}", err.span()));
+        });
+        let compacted_len = v.engine.store.inner.borrow().compacted_len;
+        let outcome = v.finish(b"", |err| panic!("{err}"));
+        assert_eq!(outcome.is_ok(), errors.is_empty(), "{doc} {limit}");
+        (errors, compacted_len)
+    }
+
+    #[test]
+    fn compacting_does_not_change_errors() {
+        // The elements differ in what they allow for the same attribute, text or child, so that
+        // anything remembered about a discarded pattern is wrong for the one that takes its id.
+        // What `g` contains, and then what follows it, narrows down which `g` it was.
+        let schema = r#"
+            start = e
+            e = element e { (a | b | c | d | e | (g1, a) | (g2, b))* }
+            a = element a { attribute n { xsd:int }, attribute m { "1" }?, empty }
+            b = element b { attribute n { "x" }, attribute m { text }?, ("y" | "") }
+            c = element c { attribute n { text }?, list { (xsd:int, xsd:int)* } }
+            d = element d { mixed { a?, b? } }
+            g1 = element g { text, a? }
+            g2 = element g { b?, text }
+        "#;
+        let parts = [
+            "<a n='1'/>",
+            "<a n='x' m='2'/>",
+            "<b n='x' m='2'/>",
+            "<b n='1'>y</b>",
+            "<b n='x'>z</b>",
+            "<c n='x'> </c>",
+            "<c>1 2</c>",
+            "<c>1 x</c>",
+            "<d/>",
+            "<d>s<a n='1'/>t<b n='x'/>u</d>",
+            "<d><b n='x'/>s<a n='1'/></d>",
+            "text",
+            "<g>t</g><a n='1'/>",
+            "<g><b n='x'/>t</g><b n='x'/>",
+            "<g>t<b n='x'/></g><b n='x'/>",
+        ];
+        let f = Fixture::correct(schema);
+        for w in parts.windows(3) {
+            let doc = format!("<e>{0}{1}<e>{2}{0}</e>{1}</e>", w[0], w[1], w[2]);
+            let (expected, _) = errors_with_limit(&f.schema, &doc, super::MAX_PATTERNS);
+            // With every smaller table, so that it fills up at every possible point
+            let mut fitted = false;
+            for limit in f.schema.len().. {
+                let (mut errors, compacted_len) = errors_with_limit(&f.schema, &doc, limit);
+                if errors
+                    .last()
+                    .is_some_and(|e| e.contains("too many patterns"))
+                {
+                    let gave_up = limit - compacted_len < limit / 16;
+                    assert!(!fitted || gave_up, "{doc} fitted with less than {limit}");
+                    errors.pop();
+                    assert!(expected.starts_with(&errors), "{doc} {limit}");
+                } else {
+                    fitted = true;
+                    assert_eq!(errors, expected, "{doc} {limit}");
+                }
+                if compacted_len == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compacting_is_not_repeated_for_little_gain() {
+        let xs: Vec<_> = (0..100)
+            .map(|i| format!("element x{i} {{ empty }}"))
+            .collect();
+        let f = Fixture::correct(&format!("start = {}", xs.join(" | ")));
+        let v = Validator::new(&f.schema);
+        let store = &v.engine.store;
+        // Compacting leaves only the compiled patterns
+        let len = f.schema.len();
+        let enough = (len..).find(|limit| limit - len >= limit / 16).unwrap();
+        for (limit, repeats) in [(enough - 1, false), (enough, true)] {
+            store.inner.borrow_mut().limit = limit;
+            for _document in 0..2 {
+                store.start_document();
+                assert!(store.compact(f.schema.start()).is_ok());
+                assert_eq!(store.compact(f.schema.start()).is_ok(), repeats);
+            }
+        }
+    }
+
+    #[test]
+    fn compacting_keeps_patterns_shared() {
+        let f = Fixture::correct(WIDE_SCHEMA);
+        let mut case = Case::new(&f.schema);
+        case.feed(b"<e><a/><e><b/><e>").unwrap();
+        let store = &case.v.engine.store;
+        store.compact(case.v.engine.current_step).unwrap();
+        let len = store.inner.borrow().patterns.len();
+        assert!(len > f.schema.len());
+        for i in f.schema.len()..len {
+            // Deriving the same pattern again finds this one, rather than adding another
+            let id = super::PatId(i as u16);
+            assert_eq!(store.push(store.patt(id)), Ok(id));
+        }
     }
 
     // A child `e` can match either of two places in its parent, followed by different things,

@@ -453,11 +453,14 @@ impl PatternStore<'_> {
             }
             merged.push(leaf);
         }
-        let mut merged = merged.into_iter();
-        let first = merged.next().expect("a choice has at least one leaf");
-        merged.try_fold(first, |acc, r| {
-            let flags = PatFlags::choice(self.patt(acc).flags(), self.patt(r).flags());
-            self.push(Pat::Choice(acc, r, flags))
+        // Nest to the right, as `compile_pattern` does.  Deriving a compiled choice builds up
+        // the result from its last alternative, so nesting to the left would make new patterns
+        // for all the alternatives so far at every step.
+        let mut merged = merged.into_iter().rev();
+        let last = merged.next().expect("a choice has at least one leaf");
+        merged.try_fold(last, |acc, l| {
+            let flags = PatFlags::choice(self.patt(l).flags(), self.patt(acc).flags());
+            self.push(Pat::Choice(l, acc, flags))
         })
     }
 

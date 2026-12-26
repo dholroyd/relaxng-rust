@@ -1071,13 +1071,18 @@ fn compile_pattern(s: &mut SchemaBuilder, defs: &model::Model, p: &model::Patter
             right
         }
         model::Pattern::Interleave(v, _) => {
-            let mut iter = v.iter().rev();
-            let mut right = compile_pattern(s, defs, iter.next().unwrap());
-            for left in iter {
-                let l = compile_pattern(s, defs, left);
-                right = s.interleave(l, right);
+            // Balanced, as matching an operand makes new patterns for all those above it
+            let mut ids: Vec<PatId> = v.iter().map(|p| compile_pattern(s, defs, p)).collect();
+            while ids.len() > 1 {
+                ids = ids
+                    .chunks(2)
+                    .map(|pair| match *pair {
+                        [a, b] => s.interleave(a, b),
+                        _ => pair[0],
+                    })
+                    .collect();
             }
-            right
+            ids[0]
         }
         model::Pattern::Group(v, _) => {
             let mut iter = v.iter().rev();

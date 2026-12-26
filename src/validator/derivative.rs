@@ -401,6 +401,10 @@ impl PatternStore<'_> {
     }
 
     pub(crate) fn start_att_deriv(&mut self, pid: PatId, name: NameKey) -> Result<PatId, Overflow> {
+        let current = self.patt(pid);
+        if !current.has_attributes() {
+            return Ok(self.not_allowed());
+        }
         {
             let inner = self.inner.borrow();
             if let Some(&cached) = inner.start_att_cache.get(&(pid, name)) {
@@ -408,7 +412,6 @@ impl PatternStore<'_> {
             }
         }
 
-        let current = self.patt(pid);
         let result = match current {
             Pat::Choice(l, r, _) => {
                 let d1 = self.start_att_deriv(l, name)?;
@@ -526,13 +529,16 @@ impl PatternStore<'_> {
     /// function — keep the `Attribute` arm of the two in sync; every other arm must stay
     /// structurally identical.
     pub(crate) fn start_tag_close_deriv(&mut self, pid: PatId) -> Result<PatId, Overflow> {
+        let pat = self.patt(pid);
+        if !pat.has_attributes() {
+            return Ok(pid);
+        }
         {
             let inner = self.inner.borrow();
             if let Some(&cached) = inner.start_tag_close_cache.get(&pid) {
                 return Ok(cached);
             }
         }
-        let pat = self.patt(pid);
         let result = match pat {
             Pat::After(p1, p2, _) => {
                 let a1 = self.start_tag_close_deriv(p1)?;
@@ -589,10 +595,14 @@ impl PatternStore<'_> {
         pid: PatId,
         memo: &mut HashMap<PatId, PatId>,
     ) -> Result<PatId, Overflow> {
+        let pat = self.patt(pid);
+        if !pat.has_attributes() {
+            return Ok(pid);
+        }
         if let Some(&cached) = memo.get(&pid) {
             return Ok(cached);
         }
-        let result = match self.patt(pid) {
+        let result = match pat {
             Pat::After(p1, p2, _) => {
                 let a1 = self.force_start_tag_close_deriv_memo(p1, memo)?;
                 self.after(a1, p2)?

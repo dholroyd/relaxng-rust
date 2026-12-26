@@ -107,9 +107,15 @@ impl PatFlags {
     /// grouping data with elements, so a pattern that may match data anywhere has simple content.
     /// Jing calls such content "text typed".
     const TEXT_TYPED: u8 = 1 << 1;
+    /// The pattern contains an `Attribute`, other than inside an `Element`.
+    const HAS_ATTRIBUTES: u8 = 1 << 2;
 
-    const fn new(nullable: bool, text_typed: bool) -> PatFlags {
-        PatFlags((nullable as u8 * Self::NULLABLE) | (text_typed as u8 * Self::TEXT_TYPED))
+    const fn new(nullable: bool, text_typed: bool, has_attributes: bool) -> PatFlags {
+        PatFlags(
+            (nullable as u8 * Self::NULLABLE)
+                | (text_typed as u8 * Self::TEXT_TYPED)
+                | (has_attributes as u8 * Self::HAS_ATTRIBUTES),
+        )
     }
 
     fn nullable(self) -> bool {
@@ -120,11 +126,16 @@ impl PatFlags {
         self.0 & Self::TEXT_TYPED != 0
     }
 
+    fn has_attributes(self) -> bool {
+        self.0 & Self::HAS_ATTRIBUTES != 0
+    }
+
     /// The flags of `a | b`.
     pub(crate) fn choice(a: PatFlags, b: PatFlags) -> PatFlags {
         PatFlags::new(
             a.nullable() || b.nullable(),
             a.text_typed() || b.text_typed(),
+            a.has_attributes() || b.has_attributes(),
         )
     }
 
@@ -133,13 +144,14 @@ impl PatFlags {
         PatFlags::new(
             a.nullable() && b.nullable(),
             a.text_typed() || b.text_typed(),
+            a.has_attributes() || b.has_attributes(),
         )
     }
 
     /// The flags of `After(a, _)`, which is never nullable since the end tag is still to come,
     /// and whose content is `a`.
     pub(crate) fn after(a: PatFlags) -> PatFlags {
-        PatFlags::new(false, a.text_typed())
+        PatFlags::new(false, a.text_typed(), a.has_attributes())
     }
 }
 
@@ -174,13 +186,12 @@ impl Pat {
             | Pat::Group(_, _, flags)
             | Pat::OneOrMore(_, flags)
             | Pat::After(_, _, flags) => *flags,
-            Pat::Empty | Pat::Text => PatFlags::new(true, false),
+            Pat::Empty | Pat::Text => PatFlags::new(true, false, false),
             // An attribute's value is not part of the element's content, so it is not text typed
-            Pat::NotAllowed | Pat::Attribute(_, _) | Pat::Element(_, _) => {
-                PatFlags::new(false, false)
-            }
+            Pat::Attribute(_, _) => PatFlags::new(false, false, true),
+            Pat::NotAllowed | Pat::Element(_, _) => PatFlags::new(false, false, false),
             Pat::Datatype(_) | Pat::DatatypeValue(_) | Pat::DatatypeExcept(_, _) | Pat::List(_) => {
-                PatFlags::new(false, true)
+                PatFlags::new(false, true, false)
             }
         }
     }
@@ -193,6 +204,10 @@ impl Pat {
     /// [`PatFlags::TEXT_TYPED`].
     pub(crate) fn is_text_typed(&self) -> bool {
         self.flags().text_typed()
+    }
+
+    pub(crate) fn has_attributes(&self) -> bool {
+        self.flags().has_attributes()
     }
 }
 

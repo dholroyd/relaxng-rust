@@ -408,8 +408,11 @@ impl PatternStore<'_> {
     /// Without merging `After`s, a recursive element that can match at two places in its parent,
     /// followed by different things, doubles the number of leaves at each level of nesting, and
     /// validation time grows exponentially with depth.  With it, the top level of a state has at
-    /// most one leaf per distinct element content, and each continuation is bounded in the same
-    /// way, so the cost of each event depends only on the schema.
+    /// most one leaf per distinct element content.
+    ///
+    /// The `After`s within `x | y` are left unmerged until [`Self::merge_exposed`].  Merging them
+    /// here would merge the continuations of those in turn, and so on out to the root, repeating
+    /// the same merges a number of times that grows exponentially with depth.
     pub(crate) fn choice(&self, left: PatId, right: PatId) -> Result<PatId, Overflow> {
         match (self.patt(left), self.patt(right)) {
             (Pat::NotAllowed, _) => return Ok(right),
@@ -426,26 +429,59 @@ impl PatternStore<'_> {
                 ));
             }
         }
-        let mut leaves = Vec::new();
-        {
-            let inner = self.inner.borrow();
-            Self::collect_leaves(left, &inner, &mut leaves);
-            Self::collect_leaves(right, &inner, &mut leaves);
+        self.merge_afters(self.distinct_leaves(&[left, right]))
+    }
+
+    /// Normalises, as [`Self::choice`] does, what followed an element that has now ended.
+    pub(crate) fn merge_exposed(&self, continuation: PatId) -> Result<PatId, Overflow> {
+        if self.is_merged(continuation) {
+            Ok(continuation)
+        } else {
+            self.merge_afters(self.distinct_leaves(&[continuation]))
         }
-        let mut seen = HashSet::new();
+    }
+
+    /// Whether all the `After` leaves are known to have different first operands.  This is nearly
+    /// always so, and worth checking without allocating since it is done for every end tag.
+    fn is_merged(&self, mut id: PatId) -> bool {
+        let inner = self.inner.borrow();
+        let mut heads = [PAT_NOT_ALLOWED; 8];
+        let mut len = 0;
+        loop {
+            let (leaf, rest) = match inner.patterns[id.0 as usize] {
+                Pat::Choice(l, r, _) => (l, Some(r)),
+                _ if len == 0 => return true,
+                _ => (id, None),
+            };
+            match inner.patterns[leaf.0 as usize] {
+                Pat::After(p, _, _) => {
+                    if len == heads.len() || heads[..len].contains(&p) {
+                        return false;
+                    }
+                    heads[len] = p;
+                    len += 1;
+                }
+                Pat::Choice(..) => return false,
+                _ => {}
+            }
+            match rest {
+                Some(rest) => id = rest,
+                None => return true,
+            }
+        }
+    }
+
+    fn merge_afters(&self, leaves: Vec<PatId>) -> Result<PatId, Overflow> {
         // The index in `merged` of the `After` leaf with each first operand.
         let mut by_head: HashMap<PatId, usize> = HashMap::new();
         let mut merged: Vec<PatId> = Vec::with_capacity(leaves.len());
         for leaf in leaves {
-            if !seen.insert(leaf) {
-                continue;
-            }
             if let Pat::After(p, k, _) = self.patt(leaf) {
                 if let Some(&i) = by_head.get(&p) {
                     let Pat::After(_, k0, _) = self.patt(merged[i]) else {
                         unreachable!("by_head only indexes After leaves")
                     };
-                    let k = self.choice(k0, k)?;
+                    let k = self.choice_of(self.distinct_leaves(&[k0, k]))?;
                     merged[i] = self.after(p, k)?;
                     continue;
                 }
@@ -453,15 +489,30 @@ impl PatternStore<'_> {
             }
             merged.push(leaf);
         }
+        self.choice_of(merged)
+    }
+
+    fn choice_of(&self, leaves: Vec<PatId>) -> Result<PatId, Overflow> {
         // Nest to the right, as `compile_pattern` does.  Deriving a compiled choice builds up
         // the result from its last alternative, so nesting to the left would make new patterns
         // for all the alternatives so far at every step.
-        let mut merged = merged.into_iter().rev();
-        let last = merged.next().expect("a choice has at least one leaf");
-        merged.try_fold(last, |acc, l| {
+        let mut leaves = leaves.into_iter().rev();
+        let last = leaves.next().expect("a choice has at least one leaf");
+        leaves.try_fold(last, |acc, l| {
             let flags = PatFlags::choice(self.patt(l).flags(), self.patt(acc).flags());
             self.push(Pat::Choice(l, acc, flags))
         })
+    }
+
+    fn distinct_leaves(&self, choices: &[PatId]) -> Vec<PatId> {
+        let inner = self.inner.borrow();
+        let mut leaves = Vec::new();
+        for id in choices {
+            Self::collect_leaves(*id, &inner, &mut leaves);
+        }
+        let mut seen = HashSet::new();
+        leaves.retain(|leaf| seen.insert(*leaf));
+        leaves
     }
 
     // Traverses a Choice tree and appends every leaf PatId to `out`, left to right.

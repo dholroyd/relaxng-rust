@@ -707,7 +707,7 @@ impl PatternStore<'_> {
             }
             Pat::After(p1, p2, _) => {
                 if self.patt(p1).is_nullable() {
-                    p2
+                    self.merge_exposed(p2)?
                 } else {
                     self.not_allowed()
                 }
@@ -734,7 +734,7 @@ impl PatternStore<'_> {
                 let c2 = self.force_end_tag_deriv(p2)?;
                 self.choice(c1, c2)?
             }
-            Pat::After(_, p2, _) => p2,
+            Pat::After(_, p2, _) => self.merge_exposed(p2)?,
             _ => self.not_allowed(),
         })
     }

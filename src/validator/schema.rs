@@ -107,9 +107,15 @@ impl PatFlags {
     /// grouping data with elements, so a pattern that may match data anywhere has simple content.
     /// Jing calls such content "text typed".
     const TEXT_TYPED: u8 = 1 << 1;
+    /// The pattern contains an `Attribute`, other than inside an `Element`.
+    const HAS_ATTRIBUTES: u8 = 1 << 2;
 
-    const fn new(nullable: bool, text_typed: bool) -> PatFlags {
-        PatFlags((nullable as u8 * Self::NULLABLE) | (text_typed as u8 * Self::TEXT_TYPED))
+    const fn new(nullable: bool, text_typed: bool, has_attributes: bool) -> PatFlags {
+        PatFlags(
+            (nullable as u8 * Self::NULLABLE)
+                | (text_typed as u8 * Self::TEXT_TYPED)
+                | (has_attributes as u8 * Self::HAS_ATTRIBUTES),
+        )
     }
 
     fn nullable(self) -> bool {
@@ -120,11 +126,16 @@ impl PatFlags {
         self.0 & Self::TEXT_TYPED != 0
     }
 
+    fn has_attributes(self) -> bool {
+        self.0 & Self::HAS_ATTRIBUTES != 0
+    }
+
     /// The flags of `a | b`.
     pub(crate) fn choice(a: PatFlags, b: PatFlags) -> PatFlags {
         PatFlags::new(
             a.nullable() || b.nullable(),
             a.text_typed() || b.text_typed(),
+            a.has_attributes() || b.has_attributes(),
         )
     }
 
@@ -133,13 +144,14 @@ impl PatFlags {
         PatFlags::new(
             a.nullable() && b.nullable(),
             a.text_typed() || b.text_typed(),
+            a.has_attributes() || b.has_attributes(),
         )
     }
 
     /// The flags of `After(a, _)`, which is never nullable since the end tag is still to come,
     /// and whose content is `a`.
     pub(crate) fn after(a: PatFlags) -> PatFlags {
-        PatFlags::new(false, a.text_typed())
+        PatFlags::new(false, a.text_typed(), a.has_attributes())
     }
 }
 
@@ -174,13 +186,12 @@ impl Pat {
             | Pat::Group(_, _, flags)
             | Pat::OneOrMore(_, flags)
             | Pat::After(_, _, flags) => *flags,
-            Pat::Empty | Pat::Text => PatFlags::new(true, false),
+            Pat::Empty | Pat::Text => PatFlags::new(true, false, false),
             // An attribute's value is not part of the element's content, so it is not text typed
-            Pat::NotAllowed | Pat::Attribute(_, _) | Pat::Element(_, _) => {
-                PatFlags::new(false, false)
-            }
+            Pat::Attribute(_, _) => PatFlags::new(false, false, true),
+            Pat::NotAllowed | Pat::Element(_, _) => PatFlags::new(false, false, false),
             Pat::Datatype(_) | Pat::DatatypeValue(_) | Pat::DatatypeExcept(_, _) | Pat::List(_) => {
-                PatFlags::new(false, true)
+                PatFlags::new(false, true, false)
             }
         }
     }
@@ -193,6 +204,10 @@ impl Pat {
     /// [`PatFlags::TEXT_TYPED`].
     pub(crate) fn is_text_typed(&self) -> bool {
         self.flags().text_typed()
+    }
+
+    pub(crate) fn has_attributes(&self) -> bool {
+        self.flags().has_attributes()
     }
 
     /// This pattern with each operand replaced by the result of applying `f` to it.
@@ -514,11 +529,14 @@ impl PatternStore<'_> {
             }
             merged.push(leaf);
         }
-        let mut merged = merged.into_iter();
-        let first = merged.next().expect("a choice has at least one leaf");
-        merged.try_fold(first, |acc, r| {
-            let flags = PatFlags::choice(self.patt(acc).flags(), self.patt(r).flags());
-            self.push(Pat::Choice(acc, r, flags))
+        // Nest to the right, as `compile_pattern` does.  Deriving a compiled choice builds up
+        // the result from its last alternative, so nesting to the left would make new patterns
+        // for all the alternatives so far at every step.
+        let mut merged = merged.into_iter().rev();
+        let last = merged.next().expect("a choice has at least one leaf");
+        merged.try_fold(last, |acc, l| {
+            let flags = PatFlags::choice(self.patt(l).flags(), self.patt(acc).flags());
+            self.push(Pat::Choice(l, acc, flags))
         })
     }
 
@@ -1129,13 +1147,18 @@ fn compile_pattern(s: &mut SchemaBuilder, defs: &model::Model, p: &model::Patter
             right
         }
         model::Pattern::Interleave(v, _) => {
-            let mut iter = v.iter().rev();
-            let mut right = compile_pattern(s, defs, iter.next().unwrap());
-            for left in iter {
-                let l = compile_pattern(s, defs, left);
-                right = s.interleave(l, right);
+            // Balanced, as matching an operand makes new patterns for all those above it
+            let mut ids: Vec<PatId> = v.iter().map(|p| compile_pattern(s, defs, p)).collect();
+            while ids.len() > 1 {
+                ids = ids
+                    .chunks(2)
+                    .map(|pair| match *pair {
+                        [a, b] => s.interleave(a, b),
+                        _ => pair[0],
+                    })
+                    .collect();
             }
-            right
+            ids[0]
         }
         model::Pattern::Group(v, _) => {
             let mut iter = v.iter().rev();

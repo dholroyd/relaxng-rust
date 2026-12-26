@@ -2975,6 +2975,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn has_attributes_flag() {
+        use crate::validator::schema::{PAT_EMPTY, Pat, PatternStore};
+        let cases = [
+            ("attribute a { text }", true),
+            ("attribute a { text }?, element y { empty }", true),
+            ("element y { empty } | (text & attribute a { text })", true),
+            ("attribute * { text }+", true),
+            ("empty", false),
+            ("text", false),
+            ("xsd:int", false),
+            // An attribute of a child element is not the element's own
+            ("(text | element y { attribute a { text } })*", false),
+        ];
+        for (content, expected) in cases {
+            let f = Fixture::correct(&format!("start = element x {{ {content} }}"));
+            let store = PatternStore::new(&f.schema);
+            let Pat::Element(_, c) = store.patt(f.schema.start()) else {
+                panic!("start should be an element, for {content}");
+            };
+            assert_eq!(store.patt(c).has_attributes(), expected, "{content}");
+            let after = store.after(c, PAT_EMPTY).unwrap();
+            assert_eq!(
+                store.patt(after).has_attributes(),
+                expected,
+                "After of {content}"
+            );
+        }
+    }
+
     /// The errors from validating `xml` against `schema`, rendered for comparison.
     fn text_errors(schema: &str, xml: &str) -> Vec<String> {
         let f = Fixture::correct(schema);

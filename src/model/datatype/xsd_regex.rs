@@ -223,14 +223,15 @@ mod tests {
     #[test]
     fn passthrough() {
         // Common XSD patterns that should work unchanged
-        for pat in &[
-            "[^:]*",
-            ".+/.+",
-            "[A-Za-z]{1,8}(-[A-Za-z0-9]{1,8})*",
-            ".+@.+",
+        for (pat, good, bad) in [
+            ("[^:]*", "test", "a:b"),
+            (".+/.+", "text/plain", "text"),
+            ("[A-Za-z]{1,8}(-[A-Za-z0-9]{1,8})*", "en-GB", "en_GB"),
+            (".+@.+", "a@b", "ab"),
         ] {
             let re = compile(pat);
-            assert!(re.is_match("test") || true); // just verify it compiles
+            assert!(re.is_match(good), "{pat:?} should match {good:?}");
+            assert!(!re.is_match(bad), "{pat:?} should not match {bad:?}");
         }
     }
 

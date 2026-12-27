@@ -230,10 +230,19 @@ fn count_chars(utf8: &[u8]) -> usize {
 /// with `?`. Unlike [`String::from_utf8_lossy`], whose replacement character is longer than the
 /// byte it replaces, this keeps every byte offset the same, so that error spans still fall on
 /// the text they were found in.
+///
+/// Characters that could disturb a terminal, but that annotate-snippets doesn't replace, are also
+/// replaced with something of the same length.
 fn offset_preserving_lossy(source: &[u8]) -> String {
     let mut text = String::with_capacity(source.len());
     for chunk in source.utf8_chunks() {
-        text.push_str(chunk.valid());
+        // TODO: remove this once annotate-snippets replaces C1 controls, U+200E and U+200F
+        //       https://github.com/rust-lang/annotate-snippets-rs/issues/521
+        text.extend(chunk.valid().chars().map(|c| match c {
+            '\u{80}'..='\u{9f}' => '\u{bf}',
+            '\u{200e}' | '\u{200f}' => char::REPLACEMENT_CHARACTER,
+            c => c,
+        }));
         text.extend(std::iter::repeat_n('?', chunk.invalid().len()));
     }
     text

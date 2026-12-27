@@ -283,16 +283,19 @@ fn quote(text: &str) -> String {
     format!("\"{}\"", shorten(text))
 }
 
-/// `text`, cut short after [`MAX_SHOWN_CHARS`] characters, and with characters that would
-/// disturb a one-line message on a terminal (control characters, and those that reorder
-/// bidirectional text) escaped
+/// `text`, cut short after [`MAX_SHOWN_CHARS`] characters, and [escaped](escape)
 fn shorten(text: &str) -> String {
+    match text.char_indices().nth(MAX_SHOWN_CHARS) {
+        Some((end, _)) => escape(&text[..end]) + "…",
+        None => escape(text),
+    }
+}
+
+/// `text`, with characters that would disturb a one-line message on a terminal (control
+/// characters, and those that reorder bidirectional text) escaped
+pub fn escape(text: &str) -> String {
     let mut s = String::new();
-    for (i, c) in text.chars().enumerate() {
-        if i == MAX_SHOWN_CHARS {
-            s.push('…');
-            break;
-        }
+    for c in text.chars() {
         match c {
             '\n' => s.push_str("\\n"),
             '\r' => s.push_str("\\r"),

@@ -124,6 +124,7 @@ fn error_sink(xml: &Path) -> impl FnMut(Error<'_>) + '_ {
             .as_ref()
             .is_some_and(|document| diagnostic::emit_document_error(document, &err).is_ok());
         if !shown {
+            let err = reason::escape(&err.to_string());
             eprintln!("Validation error in {xml:?}: {err}");
         }
     }

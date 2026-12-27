@@ -1275,6 +1275,7 @@ mod tests {
         f.valid(r#"<root xmlns:p="urn:other"><v xmlns:p="urn:a">p:x</v></root>"#);
         f.invalid(r#"<root xmlns:p="urn:a"><v xmlns:p="urn:other">p:x</v></root>"#);
         f.invalid(r#"<root xmlns:p="urn:other"><v xmlns:p="urn:a">p:x</v><v>p:x</v></root>"#);
+        f.valid(r#"<root xmlns:p="urn:a"><item xmlns:p="urn:other">p:y</item><v>p:x</v></root>"#);
         // Unprefixed names take the default namespace in scope
         f.valid(r#"<root><v xmlns="urn:a">x</v></root>"#);
         f.invalid(r#"<root><v xmlns="urn:a">x</v><v>x</v></root>"#);

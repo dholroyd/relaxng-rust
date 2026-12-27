@@ -1,0 +1,6 @@
+---
+source: tests/diagnostics.rs
+expression: "String::from_utf8(output.stderr).unwrap()"
+---
+Validating "/dev/stdin"
+Validation error in "/dev/stdin": The prefix "p\u{1b}[31m\u{9b}31m" is not defined

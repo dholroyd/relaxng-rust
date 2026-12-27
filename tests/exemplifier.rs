@@ -165,3 +165,35 @@ fn no_duplicate_attrs_coverage_repeated() {
         assert_valid(generator.model(), &doc);
     }
 }
+
+fn assert_all_valid(rnc: &str) {
+    for pretty in [false, true] {
+        let generator = Generator::new(compile(rnc), 20).pretty(pretty);
+        for seed in 0..64 {
+            assert_valid(generator.model(), &generator.generate_with_seed(seed));
+        }
+        for doc in generator.coverage_tour() {
+            assert_valid(generator.model(), &doc);
+        }
+    }
+}
+
+#[test]
+fn attribute_in_root_namespace() {
+    assert_all_valid(
+        r#"namespace x = "urn:x"
+        start = element x:root { attribute x:k { text }, attribute k { text } }"#,
+    );
+}
+
+#[test]
+fn element_without_namespace_in_namespaced_root() {
+    assert_all_valid(
+        r#"namespace x = "urn:x"
+        namespace y = "urn:y"
+        start = element x:root {
+            element a { element x:b { element y:c { element d { empty } } } },
+            element x:e { empty }
+        }"#,
+    );
+}

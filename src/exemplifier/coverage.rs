@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use crate::exemplifier::analysis::Analysis;
 use crate::exemplifier::datatypes::generate_datatype_value;
 use crate::exemplifier::document::{Output, XmlAttr, XmlElement};
-use crate::exemplifier::names::{NameContext, Vocabulary};
+use crate::exemplifier::names::{NameContext, Vocabulary, invent_name, vocab_candidates};
 
 /// A generator that follows a pre-determined sequence of branch choices,
 /// using minimum-cost defaults for any decisions not in the tape.
@@ -420,29 +420,23 @@ fn pick_name_det(
     ctx: NameContext,
 ) -> (String, String) {
     use crate::model::NameClass;
-    let pool = match ctx {
-        NameContext::Element => &vocab.element_names,
-        NameContext::Attribute => &vocab.attr_names,
-    };
     match nc {
         NameClass::Named {
             namespace_uri,
             name,
         } => (name.clone(), namespace_uri.clone()),
-        NameClass::NsName { namespace_uri, .. } => {
-            let candidates: Vec<&(String, String)> =
-                pool.iter().filter(|(_, ns)| ns == namespace_uri).collect();
+        NameClass::NsName { .. } | NameClass::AnyName { .. } => {
+            let candidates = vocab_candidates(nc, vocab, ctx);
             if !candidates.is_empty() {
                 return candidates[idx % candidates.len()].clone();
             }
-            (gen_ncname_det(idx), namespace_uri.clone())
-        }
-        NameClass::AnyName { .. } => {
-            if !pool.is_empty() {
-                return pool[idx % pool.len()].clone();
-            }
-            let names = ["elem", "item", "node", "value"];
-            (names[idx % names.len()].to_string(), String::new())
+            let local = if let NameClass::NsName { .. } = nc {
+                gen_ncname_det(idx)
+            } else {
+                let names = ["elem", "item", "node", "value"];
+                names[idx % names.len()].to_string()
+            };
+            invent_name(nc, &local)
         }
         NameClass::Alt { a, .. } => pick_name_det(a, idx, vocab, ctx),
     }

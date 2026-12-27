@@ -112,6 +112,9 @@ fn vocab_pool<'a>(vocab: &'a Vocabulary, ctx: NameContext) -> &'a [(String, Stri
 /// Fallback pool used only when the schema declares no named elements/attributes.
 const ANY_NAME_POOL: &[&str] = &["a", "b", "item", "value", "node", "data", "elem", "x"];
 
+/// Used for invented names when the schema excludes names in no namespace.
+const FOREIGN_NAMESPACE: &str = "urn:example:foreign";
+
 /// Resolve a `NameClass` to a concrete `(local_name, namespace_uri)` pair.
 ///
 /// For `Named` classes the result is fixed.  For `AnyName` and `NsName` the
@@ -130,64 +133,17 @@ pub fn pick_name(
             name,
         } => Ok((name.clone(), namespace_uri.clone())),
 
-        NameClass::NsName {
-            namespace_uri,
-            except,
-        } => {
-            let candidates: Vec<(String, String)> = vocab_pool(vocab, ctx)
-                .iter()
-                .filter(|(_, ns)| ns == namespace_uri)
-                .filter(|(n, ns)| {
-                    except
-                        .as_ref()
-                        .map_or(true, |e| !name_class_matches(e, n, ns))
-                })
-                .cloned()
-                .collect();
-
-            if !candidates.is_empty() {
-                if let Ok(chosen) = u.choose(&candidates) {
-                    return Ok(chosen.clone());
-                }
+        NameClass::NsName { .. } | NameClass::AnyName { .. } => {
+            let candidates = vocab_candidates(nc, vocab, ctx);
+            if let Ok(chosen) = u.choose(&candidates) {
+                return Ok((*chosen).clone());
             }
-            // Fallback: generate a random NCName in this namespace.
-            let candidate = gen_ncname(u)?;
-            if let Some(exc) = except {
-                if name_class_matches(exc, &candidate, namespace_uri) {
-                    return Ok((format!("{}_gen", candidate), namespace_uri.clone()));
-                }
-            }
-            Ok((candidate, namespace_uri.clone()))
-        }
-
-        NameClass::AnyName { except } => {
-            let candidates: Vec<(String, String)> = vocab_pool(vocab, ctx)
-                .iter()
-                .filter(|(n, ns)| {
-                    except
-                        .as_ref()
-                        .map_or(true, |e| !name_class_matches(e, n, ns))
-                })
-                .cloned()
-                .collect();
-
-            if !candidates.is_empty() {
-                if let Ok(chosen) = u.choose(&candidates) {
-                    return Ok(chosen.clone());
-                }
-            }
-            // Fallback: generic pool when the schema has no named elements/attributes.
-            let name = if let Ok(n) = u.choose(ANY_NAME_POOL) {
-                n.to_string()
+            let local = if let NameClass::NsName { .. } = nc {
+                gen_ncname(u)?
             } else {
-                "elem".to_string()
+                u.choose(ANY_NAME_POOL).unwrap_or(&"elem").to_string()
             };
-            if let Some(exc) = except {
-                if name_class_matches(exc, &name, "") {
-                    return Ok((format!("{}_gen", name), String::new()));
-                }
-            }
-            Ok((name, String::new()))
+            Ok(invent_name(nc, &local))
         }
 
         NameClass::Alt { a, b } => {
@@ -198,6 +154,57 @@ pub fn pick_name(
                 pick_name(b, u, vocab, ctx)
             }
         }
+    }
+}
+
+/// The names declared in the schema that `nc` allows.
+pub(crate) fn vocab_candidates<'a>(
+    nc: &NameClass,
+    vocab: &'a Vocabulary,
+    ctx: NameContext,
+) -> Vec<&'a (String, String)> {
+    vocab_pool(vocab, ctx)
+        .iter()
+        .filter(|(local, ns)| name_class_matches(nc, local, ns))
+        .collect()
+}
+
+/// Make a name that `nc` allows, based on `local`, for when the schema declares no suitable name.
+pub(crate) fn invent_name(nc: &NameClass, local: &str) -> (String, String) {
+    let ns = match nc {
+        NameClass::Named {
+            namespace_uri,
+            name,
+        } => return (name.clone(), namespace_uri.clone()),
+        NameClass::Alt { a, .. } => return invent_name(a, local),
+        NameClass::NsName { namespace_uri, .. } => namespace_uri.clone(),
+        NameClass::AnyName { except: None } => String::new(),
+        NameClass::AnyName {
+            except: Some(except),
+        } => std::iter::once(String::new())
+            .chain(numbered(FOREIGN_NAMESPACE))
+            .find(|ns| !has_ns_name(except, ns))
+            .expect("numbered() is infinite"),
+    };
+    // Only finitely many names in `ns` can be excluded, as an except within `ns:*` can't have
+    // wildcards, and one within `*` has none for this `ns`.
+    let local = numbered(local)
+        .find(|local| name_class_matches(nc, local, &ns))
+        .expect("numbered() is infinite");
+    (local, ns)
+}
+
+/// `base`, `base1`, `base2`, ...
+fn numbered(base: &str) -> impl Iterator<Item = String> {
+    std::iter::once(base.to_string()).chain((1u64..).map(move |i| format!("{base}{i}")))
+}
+
+/// Does `nc` have a wildcard for `ns`?
+fn has_ns_name(nc: &NameClass, ns: &str) -> bool {
+    match nc {
+        NameClass::NsName { namespace_uri, .. } => namespace_uri == ns,
+        NameClass::Alt { a, b } => has_ns_name(a, ns) || has_ns_name(b, ns),
+        NameClass::Named { .. } | NameClass::AnyName { .. } => false,
     }
 }
 
@@ -217,7 +224,7 @@ pub(crate) fn gen_ncname(u: &mut Unstructured) -> Result<String, arbitrary::Erro
     Ok(name)
 }
 
-/// Check if a name matches a NameClass (used for `except` handling).
+/// Check if a name matches a NameClass.
 fn name_class_matches(nc: &NameClass, local: &str, ns: &str) -> bool {
     match nc {
         NameClass::Named {

@@ -197,3 +197,46 @@ fn element_without_namespace_in_namespaced_root() {
         }"#,
     );
 }
+
+#[test]
+fn any_name_except_namespaces() {
+    assert_all_valid(
+        r#"namespace local = ""
+        namespace x = "urn:x"
+        start = element x:root {
+            attribute id { text },
+            attribute * - (x:* | local:*) { text }+,
+            element * - (x:* | local:*) { empty }
+        }"#,
+    );
+}
+
+#[test]
+fn any_name_except_invented_namespace() {
+    assert_all_valid(
+        r#"namespace local = ""
+        namespace f = "urn:example:foreign"
+        start = element f:root { element * - (f:* | local:*) { empty } }"#,
+    );
+}
+
+#[test]
+fn any_name_except_names() {
+    assert_all_valid(
+        "start = element elem {
+            element * - (elem | elem1 | a | b | item | value | node | data | x) { empty }
+        }",
+    );
+}
+
+#[test]
+fn ns_name_except_names() {
+    assert_all_valid(
+        r#"namespace x = "urn:x"
+        start = element x:root {
+            attribute x:a { text },
+            attribute x:* - (x:a | x:foo | x:bar | x:baz) { text }+,
+            element x:* - x:root { empty }
+        }"#,
+    );
+}

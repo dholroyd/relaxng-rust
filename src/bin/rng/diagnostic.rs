@@ -68,42 +68,62 @@ impl<S: Copy> Diagnostic<S> {
                 files.push(file);
             }
         }
+        let label_texts: Vec<Option<String>> = self
+            .labels
+            .iter()
+            .map(|label| label.text.as_deref().map(escape_lines))
+            .collect();
         let mut windows = vec![];
         for file in files {
-            let (spans, labels): (Vec<Span>, Vec<&Label<S>>) = self
+            let (spans, labels): (Vec<Span>, Vec<_>) = self
                 .labels
                 .iter()
-                .filter_map(|label| {
+                .zip(&label_texts)
+                .filter_map(|(label, text)| {
                     let (f, span) = locate(label.span);
-                    std::ptr::eq(f, file).then_some((span, label))
+                    std::ptr::eq(f, file).then_some((span, (label.kind, text)))
                 })
                 .unzip();
             for window in file.windows(&spans)? {
-                windows.push((file.name(), window, labels.clone()));
+                windows.push((reason::escape(file.name()), window, labels.clone()));
             }
         }
         let snippets = windows.iter().map(|(name, window, labels)| {
             let annotations = window.spans.iter().map(|(i, range)| {
-                let label = labels[*i];
-                label.kind.span(range.clone()).label(label.text.as_deref())
+                let (kind, text) = labels[*i];
+                kind.span(range.clone()).label(text.as_deref())
             });
             Snippet::source(window.text.as_str())
-                .path(*name)
+                .path(name.as_str())
                 .line_start(window.first_line)
                 .annotations(annotations)
         });
         let group: Group<'_> = self
             .level
             .clone()
-            .primary_title(self.message.as_str())
+            .primary_title(escape_lines(&self.message))
             .elements(snippets)
-            .elements(self.help.as_deref().map(|help| Level::HELP.message(help)));
+            .elements(
+                self.help
+                    .as_deref()
+                    .map(|help| Level::HELP.message(escape_lines(help))),
+            );
         let rendered = annotate_snippets::Renderer::styled().render(&[group]);
         Ok(correct_columns(
             rendered,
             windows.iter().map(|(_, window, _)| window),
         ))
     }
+}
+
+/// Escapes each line of `text`, as annotate-snippets doesn't replace all control characters, and
+/// none at all in labels.
+// TODO: once annotate-snippets normalizes labels and paths, and replaces C1 controls, only use this
+//       for the help, which it leaves to the caller
+//       https://github.com/rust-lang/annotate-snippets-rs/issues/521
+fn escape_lines(text: &str) -> String {
+    let lines: Vec<String> = text.split('\n').map(reason::escape).collect();
+    lines.join("\n")
 }
 
 /// Fixes the position given above each snippet, in which the renderer doesn't know about any text
@@ -409,6 +429,51 @@ mod tests {
         let document = SourceText::new("doc.xml", Cursor::new(source));
         let styled = d.render(|span| (&document, span)).unwrap();
         anstream::adapter::strip_str(&styled).to_string()
+    }
+
+    #[test]
+    fn control_characters_are_replaced() {
+        let bad = "\x1b[31m\u{9b}31m\u{200f}";
+        let source = format!("<a>{bad}<b/></a>");
+        let document = SourceText::new(format!("{bad}.xml"), Cursor::new(source.as_bytes()));
+        let start = source.find("<b/>").unwrap() as u64;
+        let mut d = Diagnostic::error(format!("title {bad}\nline 2"))
+            .primary(Span::new(start, start + 4), format!("label {bad}"));
+        d.help = Some(format!("help {bad}"));
+        let styled = d.render(|span| (&document, span)).unwrap();
+        for raw in ["\x1b[31m", "\u{9b}", "\u{200f}"] {
+            assert!(!styled.contains(raw), "{styled:?}");
+        }
+        assert_eq!(
+            anstream::adapter::strip_str(&styled).to_string(),
+            r"error: title \u{1b}[31m\u{9b}31m\u{200f}
+       line 2
+ --> \u{1b}[31m\u{9b}31m\u{200f}.xml:1:14
+  |
+1 | <a>␛[31m¿31m�<b/></a>
+  |              ^^^^ label \u{1b}[31m\u{9b}31m\u{200f}
+  |
+  = help: help \u{1b}[31m\u{9b}31m\u{200f}"
+        );
+    }
+
+    /// Fails once <https://github.com/rust-lang/annotate-snippets-rs/issues/521> is fixed
+    #[test]
+    fn workarounds_for_annotate_snippets_are_still_needed() {
+        let render = |source: &str, label: &str| {
+            let annotation = AnnotationKind::Primary.span(0..1).label(label);
+            let snippet = Snippet::source(source).annotation(annotation);
+            let group = Level::ERROR.primary_title("oops").element(snippet);
+            annotate_snippets::Renderer::plain().render(&[group])
+        };
+        assert!(
+            render("x", "\x1b").contains('\x1b'),
+            "labels are now normalized: see the TODO on `escape_lines`"
+        );
+        assert!(
+            render("x\u{9b}", "").contains('\u{9b}'),
+            "C1 controls are now replaced: see the TODO in `offset_preserving_lossy`"
+        );
     }
 
     #[test]

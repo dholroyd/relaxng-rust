@@ -18,6 +18,7 @@ pub(crate) use name::{Name, NameTable};
 use super::error::{Construct, ErrorKind, Limit, SyntaxError, Unsupported, XmlError};
 use crate::source;
 use crate::xml_whitespace::is_all_xml_whitespace;
+use std::hash::{BuildHasher, RandomState};
 use xml_syntax_reader::{Encoding, ParseError, QName, Span, Visitor};
 
 const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
@@ -518,6 +519,8 @@ struct Attr {
 struct NsDecl {
     prefix: String,
     namespace_uri: String,
+    /// Hash of `namespace_uri`, by `ElementStack::uri_hasher`.
+    uri_hash: u64,
 }
 
 /// Per-element metadata on the scope stack.
@@ -547,6 +550,9 @@ struct ElementStack {
     ns_declarations: Vec<NsDecl>,
     /// Index into `ns_declarations` of the default namespace declaration in scope.
     default_ns: Option<u32>,
+    /// Hashes namespace URIs.  These come from the document, so this is std's hasher rather than
+    /// foldhash, to resist crafted collisions.
+    uri_hasher: RandomState,
 }
 
 impl ElementStack {
@@ -577,6 +583,18 @@ impl ElementStack {
             NsRef::Xml => Some(XML_NAMESPACE),
             NsRef::Decl(i) => Some(self.ns_declarations[i as usize].namespace_uri.as_str()),
         }
+    }
+
+    /// Whether `a` and `b` are the same namespace.  URIs are compared in full only if their hashes
+    /// match, so that long URIs with a common prefix are cheap to tell apart.
+    fn same_namespace(&self, a: NsRef, b: NsRef) -> bool {
+        if let (NsRef::Decl(a), NsRef::Decl(b)) = (a, b)
+            && self.ns_declarations[a as usize].uri_hash
+                != self.ns_declarations[b as usize].uri_hash
+        {
+            return false;
+        }
+        self.namespace_uri(a) == self.namespace_uri(b)
     }
 
     fn element_name(&self, index: usize) -> QualifiedName<'_> {
@@ -702,9 +720,11 @@ impl ElementStack {
         if prefix.is_empty() {
             self.default_ns = Some(self.ns_declarations.len() as u32);
         }
+        let uri_hash = self.uri_hasher.hash_one(uri.as_str());
         self.ns_declarations.push(NsDecl {
             prefix,
             namespace_uri: uri,
+            uri_hash,
         });
         Ok(())
     }
@@ -965,10 +985,9 @@ impl<'s, 'h, H: Handler> Driver<'s, 'h, H> {
         // differ (the Attributes Unique constraint of Namespaces in XML)
         for (i, attr) in state.attrs.iter().enumerate() {
             let local = state.arena.get_name(attr.local);
-            let ns = state.stack.namespace_uri(attr.namespace);
             if state.attrs[..i].iter().any(|a| {
                 state.arena.get_name(a.local) == local
-                    && state.stack.namespace_uri(a.namespace) == ns
+                    && state.stack.same_namespace(a.namespace, attr.namespace)
             }) {
                 return Err(Error::xml(attr.name_span, XmlError::DuplicateAttribute).into());
             }

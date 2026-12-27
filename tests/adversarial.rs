@@ -261,23 +261,26 @@ limited_tests! {
 
     /// Checking for duplicate attributes compares the namespace URIs of those with the same local
     /// name, and these URIs differ only at the end.
-    // TODO(#159): we compare every pair in full.  Once we don't, this will fail: remove
-    // `should_panic` and use `TIME_LIMIT`.
-    #[should_panic(expected = "took longer than")]
-    fn similar_namespace_uris() within KNOWN_SLOW {
+    fn similar_namespace_uris() within TIME_LIMIT {
         let schema = "
             start = e
             e = element e { attribute * { text }*, e* }
         ";
-        let (namespaces, elements) = (100, 2000);
+        let (namespaces, elements) = (100, 30_000);
         let prefix = "u".repeat(50_000);
-        let mut doc = "<e".to_string();
+        let attributes: String = (0..namespaces).map(|i| format!(r#" n{i}:a="""#)).collect();
+        let child = format!("<e{attributes}/>");
+        // Growing the document as it is built would exceed the memory limit
+        let capacity = namespaces * (prefix.len() + 20) + elements * child.len() + 20;
+        let mut doc = String::with_capacity(capacity);
+        doc.push_str("<e");
         for i in 0..namespaces {
             doc.push_str(&format!(r#" xmlns:n{i}="{prefix}{i:03}""#));
         }
         doc.push('>');
-        let attributes: String = (0..namespaces).map(|i| format!(r#" n{i}:a="""#)).collect();
-        doc.push_str(&format!("<e{attributes}/>").repeat(elements));
+        for _ in 0..elements {
+            doc.push_str(&child);
+        }
         doc.push_str("</e>");
         assert_eq!(errors(schema, &doc), []);
     }

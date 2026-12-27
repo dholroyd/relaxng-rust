@@ -18,6 +18,7 @@ pub(crate) use name::{Name, NameTable};
 use super::error::{Construct, ErrorKind, Limit, SyntaxError, Unsupported, XmlError};
 use crate::source;
 use crate::xml_whitespace::is_all_xml_whitespace;
+use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use xml_syntax_reader::{Encoding, ParseError, QName, Span, Visitor};
 
@@ -521,6 +522,8 @@ struct NsDecl {
     namespace_uri: String,
     /// Hash of `namespace_uri`, by `ElementStack::uri_hasher`.
     uri_hash: u64,
+    /// The declaration of the same prefix that this one hides, restored on pop.
+    hidden: Option<u32>,
 }
 
 /// Per-element metadata on the scope stack.
@@ -550,6 +553,9 @@ struct ElementStack {
     ns_declarations: Vec<NsDecl>,
     /// Index into `ns_declarations` of the default namespace declaration in scope.
     default_ns: Option<u32>,
+    /// Index into `ns_declarations` of the innermost declaration of each prefix.  Uses std's
+    /// hasher for the same reason as `uri_hasher`.
+    ns_index: HashMap<Box<[u8]>, u32>,
     /// Hashes namespace URIs.  These come from the document, so this is std's hasher rather than
     /// foldhash, to resist crafted collisions.
     uri_hasher: RandomState,
@@ -560,6 +566,7 @@ impl ElementStack {
         self.scopes.clear();
         self.names.clear();
         self.ns_declarations.clear();
+        self.ns_index.clear();
         self.default_ns = None;
     }
 
@@ -570,11 +577,7 @@ impl ElementStack {
         if prefix == b"xml" {
             return Some(NsRef::Xml);
         }
-        // Walk declarations in reverse (most recent first)
-        self.ns_declarations
-            .iter()
-            .rposition(|d| d.prefix.as_bytes() == prefix)
-            .map(|i| NsRef::Decl(i as u32))
+        self.ns_index.get(prefix).map(|&i| NsRef::Decl(i))
     }
 
     fn namespace_uri(&self, ns: NsRef) -> Option<&str> {
@@ -685,8 +688,16 @@ impl ElementStack {
         let scope = self.scopes.pop().unwrap();
         let names_start = scope.prefix.unwrap_or(scope.local).0;
         self.names.truncate(names_start as usize);
-        if (scope.ns_decl_start as usize) < self.ns_declarations.len() {
-            self.ns_declarations.truncate(scope.ns_decl_start as usize);
+        let ns_start = scope.ns_decl_start as usize;
+        if ns_start < self.ns_declarations.len() {
+            for decl in self.ns_declarations.drain(ns_start..).rev() {
+                match decl.hidden {
+                    Some(i) => *self.ns_index.get_mut(decl.prefix.as_bytes()).unwrap() = i,
+                    None => {
+                        self.ns_index.remove(decl.prefix.as_bytes());
+                    }
+                }
+            }
             self.default_ns = scope.outer_default_ns;
         }
     }
@@ -717,14 +728,17 @@ impl ElementStack {
                 })?
                 .to_owned()
         };
+        let index = self.ns_declarations.len() as u32;
         if prefix.is_empty() {
-            self.default_ns = Some(self.ns_declarations.len() as u32);
+            self.default_ns = Some(index);
         }
+        let hidden = self.ns_index.insert(prefix.as_bytes().into(), index);
         let uri_hash = self.uri_hasher.hash_one(uri.as_str());
         self.ns_declarations.push(NsDecl {
             prefix,
             namespace_uri: uri,
             uri_hash,
+            hidden,
         });
         Ok(())
     }

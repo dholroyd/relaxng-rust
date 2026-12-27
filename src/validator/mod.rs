@@ -1950,6 +1950,57 @@ mod tests {
     }
 
     #[test]
+    fn attribute_whitespace_is_normalised_before_expanding_references() {
+        let f = Fixture::correct("element e { attribute a { string 'a b' } }");
+        for ws in ["\t", "\n", "\r", "\r\n"] {
+            f.valid(&format!("<e a='a{ws}b'/>"));
+        }
+        f.invalid("<e a='a  b'/>");
+        f.invalid("<e a='a&#9;b'/>");
+        Fixture::correct(r"element e { attribute a { string ' \x{9}\x{A}\x{D}& ' } }")
+            .valid("<e a='\r&#9;&#10;&#xD;&amp;\n'/>");
+    }
+
+    #[test]
+    fn line_ends_are_normalised_in_text_and_cdata() {
+        let f = Fixture::correct(r"element e { string 'a\x{A}b' }");
+        f.valid("<e>a\rb</e>");
+        f.valid("<e>a\r\nb</e>");
+        f.valid("<e><![CDATA[a\r\nb]]></e>");
+        f.invalid("<e>a&#13;b</e>");
+        // Only adjacent literal bytes form a CRLF pair.
+        let two = Fixture::correct(r"element e { string 'a\x{A}\x{A}b' }");
+        two.valid("<e>a\r<!-- gap -->\nb</e>");
+        two.valid("<e>a<![CDATA[\r]]>\nb</e>");
+        two.valid("<e>a\r&#10;b</e>");
+    }
+
+    #[test]
+    fn crlf_split_across_input_buffers_is_one_line_end() {
+        let f =
+            Fixture::correct(r"element e { attribute a { string 'a b' }, string 'x\x{A}y\x{A}z' }");
+        let doc = b"<e a='a\r\nb'>x\r\ny<![CDATA[\r\n]]>z</e>";
+        let mut v = Case::new(&f.schema);
+        for size in 1..=doc.len() {
+            let (result, errors) = push_in_chunks(&mut v, doc, size);
+            assert_eq!(result, Ok(()), "chunk size {size}: {errors}");
+        }
+    }
+
+    #[test]
+    fn normalised_values_keep_their_source_spans() {
+        let f = Fixture::correct("element e { attribute a { string 'bad' }, string 'bad' }");
+        let doc = b"<e a='a\r\nb'>x\r\n</e>";
+        let mut v = Case::new(&f.schema);
+        for split in 0..=doc.len() {
+            let consumed = v.feed(&doc[..split]).unwrap();
+            assert_eq!(v.finish(&doc[consumed..]), Err(Rejection::Invalid));
+            let spans: Vec<_> = v.errors.drain(..).map(|e| e.span).collect();
+            assert_eq!(spans, [6..10, 12..15], "split at {split}");
+        }
+    }
+
+    #[test]
     fn list_splits_only_on_xml_whitespace() {
         let f = Fixture::correct("start = element e1 { list { 'x'+ } }");
         f.valid("<e1>\tx\r\nx x </e1>");

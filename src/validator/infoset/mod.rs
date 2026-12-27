@@ -838,6 +838,8 @@ struct State {
     current_attr_name_span: Span,
     current_attr_value_start: u32,
     current_attr_value_span_start: Option<u64>,
+    /// Offset immediately after a literal CR at the end of the last piece.
+    after_cr: Option<u64>,
     /// Whether text has been passed to the handler since the last `end_text`.
     in_text: bool,
     /// Whether the root element has been closed.
@@ -861,6 +863,7 @@ impl State {
             current_attr_name_span: Span::new(0, 0),
             current_attr_value_start: 0,
             current_attr_value_span_start: None,
+            after_cr: None,
             in_text: false,
             root_closed: false,
             doc_start: 0,
@@ -874,6 +877,7 @@ impl State {
         self.stack.clear();
         self.arena.clear();
         self.attrs.clear();
+        self.after_cr = None;
         self.in_text = false;
         self.root_closed = false;
         self.doc_start = 0;
@@ -933,16 +937,51 @@ impl<'s, 'h, H: Handler> Driver<'s, 'h, H> {
             .map_err(Failure::Handler)
     }
 
-    /// Checks that `bytes` are UTF-8 holding only legal XML characters, and passes them on as
-    /// text.
-    fn text_bytes(
+    /// Normalise literal text, CDATA and attribute values before expanding references
+    /// (XML 1.0 sections 2.11 and 3.3.3). Keep spans in the original input.
+    fn literal(
         &mut self,
         bytes: &[u8],
-        span: Span,
+        mut span: Span,
         within: Construct,
     ) -> Result<(), Failure<H::Error>> {
-        let s = check_utf8_chars(bytes, span, within)?;
-        self.text(s, span)
+        let mut s = check_utf8_chars(bytes, span, within)?;
+        // A buffer boundary can split CRLF. Markup or a reference between the two
+        // characters leaves a gap in the offsets, so they stay separate.
+        if self.state.after_cr == Some(span.start) {
+            s = s.strip_prefix('\n').unwrap_or(s);
+        }
+        self.state.after_cr = s.ends_with('\r').then_some(span.end);
+
+        // Pass unchanged runs through without allocating a copy of the input.
+        let attribute = within == Construct::AttributeValue;
+        loop {
+            let next = if attribute {
+                s.find(['\t', '\n', '\r'])
+            } else {
+                s.find('\r')
+            };
+            let (value, rest) = match next {
+                None => (s, ""),
+                Some(0) => {
+                    let replacement = if attribute { " " } else { "\n" };
+                    (replacement, s.strip_prefix("\r\n").unwrap_or(&s[1..]))
+                }
+                Some(i) => s.split_at(i),
+            };
+            // Even a lone LF consumed after a split CR extends the source span.
+            let piece = Span::new(span.start, span.end - rest.len() as u64);
+            if attribute {
+                self.state.push_attribute_value(value.as_bytes(), piece)?;
+            } else {
+                self.text(value, piece)?;
+            }
+            if rest.is_empty() {
+                return Ok(());
+            }
+            span.start = piece.end;
+            s = rest;
+        }
     }
 
     /// The tag has been read in full: resolve its names and hand it over.
@@ -1113,10 +1152,7 @@ impl<H: Handler> Visitor for Driver<'_, '_, H> {
     }
 
     fn attribute_value(&mut self, value: &[u8], span: Span) -> Result<(), Self::Error> {
-        // Validate UTF-8 at the boundary so the arena's invariant holds:
-        // every byte in an attribute-value range is valid UTF-8.
-        check_utf8_chars::<H::Error>(value, span, Construct::AttributeValue)?;
-        self.state.push_attribute_value(value, span)
+        self.literal(value, span, Construct::AttributeValue)
     }
 
     fn attribute_entity_ref(&mut self, name: &[u8], span: Span) -> Result<(), Self::Error> {
@@ -1217,7 +1253,7 @@ impl<H: Handler> Visitor for Driver<'_, '_, H> {
                 Err(outside_root(Construct::Text, span))
             };
         }
-        self.text_bytes(text, span, Construct::Text)
+        self.literal(text, span, Construct::Text)
     }
 
     fn entity_ref(&mut self, name: &[u8], span: Span) -> Result<(), Self::Error> {
@@ -1246,7 +1282,7 @@ impl<H: Handler> Visitor for Driver<'_, '_, H> {
     }
 
     fn cdata_content(&mut self, text: &[u8], span: Span) -> Result<(), Self::Error> {
-        self.text_bytes(text, span, Construct::CdataSection)
+        self.literal(text, span, Construct::CdataSection)
     }
 
     fn comment_content(&mut self, text: &[u8], span: Span) -> Result<(), Self::Error> {

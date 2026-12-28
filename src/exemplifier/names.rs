@@ -32,7 +32,7 @@ fn collect_vocab(
     model: &Model,
     pattern: &Pattern,
     vocab: &mut Vocabulary,
-    visiting: &mut HashSet<PatRef>,
+    visited: &mut HashSet<PatRef>,
 ) {
     match pattern {
         Pattern::Element(nc, p, _, _) => {
@@ -45,7 +45,7 @@ fn collect_vocab(
                     .element_names
                     .push((name.clone(), namespace_uri.clone()));
             }
-            collect_vocab(model, p, vocab, visiting);
+            collect_vocab(model, p, vocab, visited);
         }
         Pattern::Attribute(nc, p, _, _) => {
             if let NameClass::Named {
@@ -55,37 +55,35 @@ fn collect_vocab(
             {
                 vocab.attr_names.push((name.clone(), namespace_uri.clone()));
             }
-            collect_vocab(model, p, vocab, visiting);
+            collect_vocab(model, p, vocab, visited);
         }
         Pattern::Choice(branches, _) => {
             for b in branches {
-                collect_vocab(model, b, vocab, visiting);
+                collect_vocab(model, b, vocab, visited);
             }
         }
         Pattern::Group(pats, _) | Pattern::Interleave(pats, _) => {
             for p in pats {
-                collect_vocab(model, p, vocab, visiting);
+                collect_vocab(model, p, vocab, visited);
             }
         }
         Pattern::ZeroOrMore(p, _)
         | Pattern::OneOrMore(p, _)
         | Pattern::Optional(p, _)
         | Pattern::Mixed(p, _)
-        | Pattern::List(p, _) => collect_vocab(model, p, vocab, visiting),
+        | Pattern::List(p, _) => collect_vocab(model, p, vocab, visited),
         Pattern::Ref(_, _, pat_ref) => {
             let ptr = *pat_ref;
-            if visiting.contains(&ptr) {
+            if !visited.insert(ptr) {
                 return;
             }
-            visiting.insert(ptr);
             if let Some(rule) = model.get(ptr) {
-                collect_vocab(model, rule.pattern(), vocab, visiting);
+                collect_vocab(model, rule.pattern(), vocab, visited);
             }
-            visiting.remove(&ptr);
         }
         Pattern::DatatypeName {
             except: Some(e), ..
-        } => collect_vocab(model, e, vocab, visiting),
+        } => collect_vocab(model, e, vocab, visited),
         Pattern::Empty(_)
         | Pattern::Text(_)
         | Pattern::NotAllowed(_)

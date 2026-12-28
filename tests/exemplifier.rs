@@ -275,3 +275,15 @@ fn required_content_with_little_fuel() {
         }
     }
 }
+
+#[test]
+fn list_items() {
+    assert_all_valid(
+        r#"start = element root {
+            attribute a { list { ("x" | "y"), ("p" | "q")? } },
+            attribute b { list { xsd:int+ } },
+            element c { list { item, item* } }
+        }
+        item = "a" | xsd:date"#,
+    );
+}

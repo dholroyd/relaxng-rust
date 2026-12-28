@@ -180,19 +180,21 @@ impl<'a> TapeGen<'a> {
             Pattern::Attribute(nc, p, _, _) => {
                 let (local_name, namespace_uri) =
                     pick_name_det(nc, self.pos, self.vocab, NameContext::Attribute);
-                let value = self.text_value(p, fuel, visiting);
+                let mut value = Vec::new();
+                self.text(p, fuel, visiting, &mut value);
                 Output::attr(XmlAttr {
                     namespace_uri,
                     local_name,
-                    value,
+                    value: value.join(" "),
                 })
             }
 
             Pattern::Mixed(p, _) => self.generate(p, fuel, visiting),
 
             Pattern::List(p, _) => {
-                let v = self.text_value(p, fuel, visiting);
-                Output::text(v)
+                let mut items = Vec::new();
+                self.text(p, fuel, visiting, &mut items);
+                Output::text(items.join(" "))
             }
 
             Pattern::Ref(_, _, pat_ref) => {
@@ -219,56 +221,70 @@ impl<'a> TapeGen<'a> {
         }
     }
 
-    fn text_value(
+    /// Generate the content of an attribute, or the items of a list.
+    fn text(
         &mut self,
         pattern: &Pattern,
         fuel: usize,
         visiting: &mut HashSet<PatRef>,
-    ) -> String {
+        out: &mut Vec<String>,
+    ) {
         match pattern {
-            Pattern::Text(_) => gen_short_ascii_det(self.pos),
-            Pattern::DatatypeValue { datatype, .. } => generate_datatype_value(datatype),
-            Pattern::DatatypeName { datatype, .. } => generate_datatype_det(datatype, self.pos),
+            Pattern::Text(_) => out.push(gen_short_ascii_det(self.pos)),
+            Pattern::DatatypeValue { datatype, .. } => out.push(generate_datatype_value(datatype)),
+            Pattern::DatatypeName { datatype, .. } => {
+                out.push(generate_datatype_det(datatype, self.pos))
+            }
             Pattern::Choice(branches, _) => {
                 let feasible: Vec<&Pattern> = branches
                     .iter()
                     .filter(|b| self.analysis.min_fuel(b) <= fuel)
                     .collect();
-                if feasible.is_empty() {
-                    return String::new();
+                if !feasible.is_empty() {
+                    let idx = self.next_decision(0) % feasible.len();
+                    self.text(feasible[idx], fuel, visiting, out);
                 }
-                let idx = self.next_decision(0) % feasible.len();
-                self.text_value(feasible[idx], fuel, visiting)
             }
             Pattern::Optional(p, _) => {
-                let take = self.next_decision(0);
-                if take != 0 {
-                    self.text_value(p, fuel, visiting)
-                } else {
-                    String::new()
+                if self.analysis.min_fuel(p) <= fuel && self.next_decision(0) != 0 {
+                    self.text(p, fuel, visiting, out);
                 }
             }
-            Pattern::Group(pats, _) => pats
-                .iter()
-                .map(|p| self.text_value(p, fuel, visiting))
-                .collect::<Vec<_>>()
-                .join(""),
+            Pattern::ZeroOrMore(p, _) | Pattern::OneOrMore(p, _) => {
+                let min = usize::from(matches!(pattern, Pattern::OneOrMore(..)));
+                let max = match self.analysis.min_fuel(p) {
+                    min_fuel if min_fuel <= fuel => fuel.clamp(min, 4),
+                    _ => min,
+                };
+                for _ in 0..min + self.next_decision(0) % (max - min + 1) {
+                    self.text(p, fuel, visiting, out);
+                }
+            }
+            Pattern::Group(pats, _) | Pattern::Interleave(pats, _) => {
+                for p in pats {
+                    self.text(p, fuel, visiting, out);
+                }
+            }
+            Pattern::Mixed(p, _) => self.text(p, fuel, visiting, out),
+            Pattern::List(p, _) => {
+                let mut items = Vec::new();
+                self.text(p, fuel, visiting, &mut items);
+                out.push(items.join(" "));
+            }
             Pattern::Ref(_, _, pat_ref) => {
                 let ptr = *pat_ref;
-                if visiting.contains(&ptr) || fuel == 0 {
-                    return String::new();
+                if fuel == 0 || !visiting.insert(ptr) {
+                    return;
                 }
-                visiting.insert(ptr);
-                let result = if let Some(rule) = self.model.get(ptr) {
-                    self.text_value(rule.pattern(), fuel.saturating_sub(1), visiting)
-                } else {
-                    String::new()
-                };
+                if let Some(rule) = self.model.get(ptr) {
+                    self.text(rule.pattern(), fuel - 1, visiting, out);
+                }
                 visiting.remove(&ptr);
-                result
             }
-            Pattern::Empty(_) => String::new(),
-            _ => gen_ncname_det(self.pos),
+            Pattern::Empty(_)
+            | Pattern::NotAllowed(_)
+            | Pattern::Element(..)
+            | Pattern::Attribute(..) => {}
         }
     }
 }

@@ -2,9 +2,7 @@ use crate::model::{Model, Pattern};
 use arbitrary::Unstructured;
 
 use crate::exemplifier::analysis::Analysis;
-use crate::exemplifier::datatypes::{
-    gen_ncname, gen_short_ascii, generate_datatype, generate_datatype_value,
-};
+use crate::exemplifier::datatypes::{gen_short_ascii, generate_datatype, generate_datatype_value};
 use crate::exemplifier::names::{NameContext, Vocabulary, pick_name};
 use crate::xml_whitespace::is_all_xml_whitespace;
 
@@ -230,11 +228,12 @@ pub fn generate_pattern(
         Pattern::Attribute(nc, p, _, _) => {
             let (local_name, namespace_uri) = pick_name(nc, u, vocab, NameContext::Attribute)
                 .unwrap_or_else(|_| ("attr".to_string(), String::new()));
-            let value = generate_text_value(model, p, u, fuel, analysis);
+            let mut value = Vec::new();
+            generate_text(model, p, u, fuel, analysis, &mut value);
             Output::attr(XmlAttr {
                 namespace_uri,
                 local_name,
-                value,
+                value: value.join(" "),
             })
         }
 
@@ -250,9 +249,9 @@ pub fn generate_pattern(
         }
 
         Pattern::List(p, _) => {
-            // The content of p should produce text; join multiple items with spaces
-            let inner = generate_text_value(model, p, u, fuel, analysis);
-            Output::text(inner)
+            let mut items = Vec::new();
+            generate_text(model, p, u, fuel, analysis, &mut items);
+            Output::text(items.join(" "))
         }
 
         Pattern::Ref(_, _, pat_ref) => {
@@ -273,18 +272,19 @@ pub fn generate_pattern(
     }
 }
 
-/// Generate a string value for patterns that appear as attribute values or list content.
-fn generate_text_value(
+/// Generate the content of an attribute, or the items of a list.
+fn generate_text(
     model: &Model,
     pattern: &Pattern,
     u: &mut Unstructured,
     fuel: usize,
     analysis: &Analysis,
-) -> String {
+    out: &mut Vec<String>,
+) {
     match pattern {
-        Pattern::Text(_) => gen_short_ascii(u),
-        Pattern::DatatypeValue { datatype, .. } => generate_datatype_value(datatype),
-        Pattern::DatatypeName { datatype, .. } => generate_datatype(datatype, u),
+        Pattern::Text(_) => out.push(gen_short_ascii(u)),
+        Pattern::DatatypeValue { datatype, .. } => out.push(generate_datatype_value(datatype)),
+        Pattern::DatatypeName { datatype, .. } => out.push(generate_datatype(datatype, u)),
         Pattern::Choice(branches, _) => {
             let feasible: Vec<&Pattern> = branches
                 .iter()
@@ -295,32 +295,46 @@ fn generate_text_value(
                 .ok()
                 .copied()
                 .or_else(|| branches.first());
-            chosen
-                .map(|b| generate_text_value(model, b, u, fuel, analysis))
-                .unwrap_or_default()
+            if let Some(branch) = chosen {
+                generate_text(model, branch, u, fuel, analysis, out);
+            }
         }
         Pattern::Optional(p, _) => {
-            let take = u.arbitrary::<bool>().unwrap_or(false);
-            if take {
-                generate_text_value(model, p, u, fuel, analysis)
-            } else {
-                String::new()
+            if analysis.min_fuel(p) <= fuel && u.arbitrary::<bool>().unwrap_or(false) {
+                generate_text(model, p, u, fuel, analysis, out);
             }
         }
-        Pattern::Group(pats, _) => pats
-            .iter()
-            .map(|p| generate_text_value(model, p, u, fuel, analysis))
-            .collect::<Vec<_>>()
-            .join(""),
+        Pattern::ZeroOrMore(p, _) | Pattern::OneOrMore(p, _) => {
+            let min = usize::from(matches!(pattern, Pattern::OneOrMore(..)));
+            let max = match analysis.min_fuel(p) {
+                min_fuel if min_fuel <= fuel => fuel.clamp(min, 8),
+                _ => min,
+            };
+            for _ in 0..u.int_in_range(min..=max).unwrap_or(min) {
+                generate_text(model, p, u, fuel, analysis, out);
+            }
+        }
+        Pattern::Group(pats, _) | Pattern::Interleave(pats, _) => {
+            for p in pats {
+                generate_text(model, p, u, fuel, analysis, out);
+            }
+        }
+        Pattern::Mixed(p, _) => generate_text(model, p, u, fuel, analysis, out),
+        Pattern::List(p, _) => {
+            let mut items = Vec::new();
+            generate_text(model, p, u, fuel, analysis, &mut items);
+            out.push(items.join(" "));
+        }
         Pattern::Ref(_, _, pat_ref) => {
             if let Some(rule) = model.get(*pat_ref) {
-                generate_text_value(model, rule.pattern(), u, fuel.saturating_sub(1), analysis)
-            } else {
-                String::new()
+                let fuel = fuel.saturating_sub(1);
+                generate_text(model, rule.pattern(), u, fuel, analysis, out);
             }
         }
-        Pattern::Empty(_) => String::new(),
-        _ => gen_ncname(u),
+        Pattern::Empty(_)
+        | Pattern::NotAllowed(_)
+        | Pattern::Element(..)
+        | Pattern::Attribute(..) => {}
     }
 }
 

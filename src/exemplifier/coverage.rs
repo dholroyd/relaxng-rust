@@ -7,6 +7,8 @@
 //! decision is forced, and all other decisions use the minimum-cost default.
 
 use crate::model::{Model, PatRef, Pattern};
+use rand::SeedableRng;
+use rand::rngs::SmallRng;
 use std::collections::HashSet;
 
 use crate::exemplifier::analysis::Analysis;
@@ -68,8 +70,10 @@ impl<'a> TapeGen<'a> {
             Pattern::DatatypeValue { datatype, .. } => {
                 Output::text(generate_datatype_value(datatype))
             }
-            Pattern::DatatypeName { datatype, .. } => {
-                Output::text(generate_datatype_det(datatype, self.pos))
+            Pattern::DatatypeName { .. } => {
+                let mut value = Vec::new();
+                self.text(pattern, fuel, visiting, false, &mut value);
+                Output::text(value.concat())
             }
 
             Pattern::Choice(branches, _) => {
@@ -181,7 +185,7 @@ impl<'a> TapeGen<'a> {
                 let (local_name, namespace_uri) =
                     pick_name_det(nc, self.pos, self.vocab, NameContext::Attribute);
                 let mut value = Vec::new();
-                self.text(p, fuel, visiting, &mut value);
+                self.text(p, fuel, visiting, false, &mut value);
                 Output::attr(XmlAttr {
                     namespace_uri,
                     local_name,
@@ -193,7 +197,7 @@ impl<'a> TapeGen<'a> {
 
             Pattern::List(p, _) => {
                 let mut items = Vec::new();
-                self.text(p, fuel, visiting, &mut items);
+                self.text(p, fuel, visiting, true, &mut items);
                 Output::text(items.join(" "))
             }
 
@@ -227,14 +231,24 @@ impl<'a> TapeGen<'a> {
         pattern: &Pattern,
         fuel: usize,
         visiting: &mut HashSet<PatRef>,
+        in_list: bool,
         out: &mut Vec<String>,
     ) {
         match pattern {
             Pattern::Text(_) => out.push(gen_short_ascii_det(self.pos)),
             Pattern::DatatypeValue { datatype, .. } => out.push(generate_datatype_value(datatype)),
-            Pattern::DatatypeName { datatype, .. } => {
-                out.push(generate_datatype_det(datatype, self.pos))
-            }
+            Pattern::DatatypeName {
+                datatype,
+                except,
+                span,
+            } => out.push(self.analysis.data_value(
+                self.model,
+                datatype,
+                except.as_deref(),
+                *span,
+                in_list,
+                &mut SmallRng::seed_from_u64(self.pos as u64),
+            )),
             Pattern::Choice(branches, _) => {
                 let feasible: Vec<&Pattern> = branches
                     .iter()
@@ -242,12 +256,12 @@ impl<'a> TapeGen<'a> {
                     .collect();
                 if !feasible.is_empty() {
                     let idx = self.next_decision(0) % feasible.len();
-                    self.text(feasible[idx], fuel, visiting, out);
+                    self.text(feasible[idx], fuel, visiting, in_list, out);
                 }
             }
             Pattern::Optional(p, _) => {
                 if self.analysis.min_fuel(p) <= fuel && self.next_decision(0) != 0 {
-                    self.text(p, fuel, visiting, out);
+                    self.text(p, fuel, visiting, in_list, out);
                 }
             }
             Pattern::ZeroOrMore(p, _) | Pattern::OneOrMore(p, _) => {
@@ -257,18 +271,18 @@ impl<'a> TapeGen<'a> {
                     _ => min,
                 };
                 for _ in 0..min + self.next_decision(0) % (max - min + 1) {
-                    self.text(p, fuel, visiting, out);
+                    self.text(p, fuel, visiting, in_list, out);
                 }
             }
             Pattern::Group(pats, _) | Pattern::Interleave(pats, _) => {
                 for p in pats {
-                    self.text(p, fuel, visiting, out);
+                    self.text(p, fuel, visiting, in_list, out);
                 }
             }
-            Pattern::Mixed(p, _) => self.text(p, fuel, visiting, out),
+            Pattern::Mixed(p, _) => self.text(p, fuel, visiting, in_list, out),
             Pattern::List(p, _) => {
                 let mut items = Vec::new();
-                self.text(p, fuel, visiting, &mut items);
+                self.text(p, fuel, visiting, true, &mut items);
                 out.push(items.join(" "));
             }
             Pattern::Ref(_, _, pat_ref) => {
@@ -277,7 +291,7 @@ impl<'a> TapeGen<'a> {
                     return;
                 }
                 if let Some(rule) = self.model.get(ptr) {
-                    self.text(rule.pattern(), fuel - 1, visiting, out);
+                    self.text(rule.pattern(), fuel - 1, visiting, in_list, out);
                 }
                 visiting.remove(&ptr);
             }
@@ -412,28 +426,6 @@ fn gen_short_ascii_det(idx: usize) -> String {
 fn gen_ncname_det(idx: usize) -> String {
     let names = ["a", "b", "c", "d", "x", "y", "z", "n"];
     names[idx % names.len()].to_string()
-}
-
-/// Deterministic datatype value generation based on a seed index.
-fn generate_datatype_det(dt: &crate::model::datatype::Datatypes, idx: usize) -> String {
-    use crate::model::datatype::xsd::XsdDatatypes;
-    use crate::model::datatype::{Datatypes, relax::BuiltinDatatype};
-    match dt {
-        Datatypes::Relax(BuiltinDatatype::String | BuiltinDatatype::Token) => {
-            gen_short_ascii_det(idx)
-        }
-        Datatypes::Xsd(xsd) => match xsd {
-            XsdDatatypes::Boolean(_) => if idx % 2 == 0 { "true" } else { "false" }.to_string(),
-            XsdDatatypes::Integer(_, _) | XsdDatatypes::Long(_, _) | XsdDatatypes::Int(_, _) => {
-                idx.to_string()
-            }
-            XsdDatatypes::Date(..) => "2024-01-01".to_string(),
-            XsdDatatypes::Datetime(..) => "2024-01-01T00:00:00".to_string(),
-            XsdDatatypes::AnyURI(_) => "http://example.com".to_string(),
-            XsdDatatypes::Language(_) => "en".to_string(),
-            _ => gen_ncname_det(idx),
-        },
-    }
 }
 
 /// Deterministic name picking: prefers schema-native vocabulary for wildcards.

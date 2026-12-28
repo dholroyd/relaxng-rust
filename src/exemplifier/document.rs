@@ -1,8 +1,10 @@
 use crate::model::{Model, Pattern};
 use arbitrary::Unstructured;
+use rand::SeedableRng;
+use rand::rngs::SmallRng;
 
 use crate::exemplifier::analysis::Analysis;
-use crate::exemplifier::datatypes::{gen_short_ascii, generate_datatype, generate_datatype_value};
+use crate::exemplifier::datatypes::{gen_short_ascii, generate_datatype_value};
 use crate::exemplifier::names::{NameContext, Vocabulary, pick_name};
 use crate::xml_whitespace::is_all_xml_whitespace;
 
@@ -89,9 +91,16 @@ pub fn generate_pattern(
 
         Pattern::DatatypeName {
             datatype,
-            except: _,
-            ..
-        } => Output::text(generate_datatype(datatype, u)),
+            except,
+            span,
+        } => Output::text(analysis.data_value(
+            model,
+            datatype,
+            except.as_deref(),
+            *span,
+            false,
+            &mut value_rng(u),
+        )),
 
         Pattern::Choice(branches, _) => {
             // Filter to branches feasible within the current fuel budget
@@ -229,7 +238,7 @@ pub fn generate_pattern(
             let (local_name, namespace_uri) = pick_name(nc, u, vocab, NameContext::Attribute)
                 .unwrap_or_else(|_| ("attr".to_string(), String::new()));
             let mut value = Vec::new();
-            generate_text(model, p, u, fuel, analysis, &mut value);
+            generate_text(model, p, u, fuel, analysis, false, &mut value);
             Output::attr(XmlAttr {
                 namespace_uri,
                 local_name,
@@ -250,7 +259,7 @@ pub fn generate_pattern(
 
         Pattern::List(p, _) => {
             let mut items = Vec::new();
-            generate_text(model, p, u, fuel, analysis, &mut items);
+            generate_text(model, p, u, fuel, analysis, true, &mut items);
             Output::text(items.join(" "))
         }
 
@@ -272,6 +281,11 @@ pub fn generate_pattern(
     }
 }
 
+/// The bytes might run out, but retries need fresh randomness, so use them only as a seed.
+fn value_rng(u: &mut Unstructured) -> SmallRng {
+    SmallRng::seed_from_u64(u.arbitrary::<u32>().unwrap_or(0).into())
+}
+
 /// Generate the content of an attribute, or the items of a list.
 fn generate_text(
     model: &Model,
@@ -279,12 +293,24 @@ fn generate_text(
     u: &mut Unstructured,
     fuel: usize,
     analysis: &Analysis,
+    in_list: bool,
     out: &mut Vec<String>,
 ) {
     match pattern {
         Pattern::Text(_) => out.push(gen_short_ascii(u)),
         Pattern::DatatypeValue { datatype, .. } => out.push(generate_datatype_value(datatype)),
-        Pattern::DatatypeName { datatype, .. } => out.push(generate_datatype(datatype, u)),
+        Pattern::DatatypeName {
+            datatype,
+            except,
+            span,
+        } => out.push(analysis.data_value(
+            model,
+            datatype,
+            except.as_deref(),
+            *span,
+            in_list,
+            &mut value_rng(u),
+        )),
         Pattern::Choice(branches, _) => {
             let feasible: Vec<&Pattern> = branches
                 .iter()
@@ -296,12 +322,12 @@ fn generate_text(
                 .copied()
                 .or_else(|| branches.first());
             if let Some(branch) = chosen {
-                generate_text(model, branch, u, fuel, analysis, out);
+                generate_text(model, branch, u, fuel, analysis, in_list, out);
             }
         }
         Pattern::Optional(p, _) => {
             if analysis.min_fuel(p) <= fuel && u.arbitrary::<bool>().unwrap_or(false) {
-                generate_text(model, p, u, fuel, analysis, out);
+                generate_text(model, p, u, fuel, analysis, in_list, out);
             }
         }
         Pattern::ZeroOrMore(p, _) | Pattern::OneOrMore(p, _) => {
@@ -311,24 +337,24 @@ fn generate_text(
                 _ => min,
             };
             for _ in 0..u.int_in_range(min..=max).unwrap_or(min) {
-                generate_text(model, p, u, fuel, analysis, out);
+                generate_text(model, p, u, fuel, analysis, in_list, out);
             }
         }
         Pattern::Group(pats, _) | Pattern::Interleave(pats, _) => {
             for p in pats {
-                generate_text(model, p, u, fuel, analysis, out);
+                generate_text(model, p, u, fuel, analysis, in_list, out);
             }
         }
-        Pattern::Mixed(p, _) => generate_text(model, p, u, fuel, analysis, out),
+        Pattern::Mixed(p, _) => generate_text(model, p, u, fuel, analysis, in_list, out),
         Pattern::List(p, _) => {
             let mut items = Vec::new();
-            generate_text(model, p, u, fuel, analysis, &mut items);
+            generate_text(model, p, u, fuel, analysis, true, &mut items);
             out.push(items.join(" "));
         }
         Pattern::Ref(_, _, pat_ref) => {
             if let Some(rule) = model.get(*pat_ref) {
                 let fuel = fuel.saturating_sub(1);
-                generate_text(model, rule.pattern(), u, fuel, analysis, out);
+                generate_text(model, rule.pattern(), u, fuel, analysis, in_list, out);
             }
         }
         Pattern::Empty(_)
@@ -339,7 +365,7 @@ fn generate_text(
 }
 
 /// Always bound to the prefix `xml`; no other prefix, nor the default namespace, may be bound to it.
-const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
+pub(crate) const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 
 /// Serialize the generated output to a well-formed XML document string.
 ///

@@ -1,267 +1,435 @@
+use crate::exemplifier::document::XML_NAMESPACE;
 use crate::model::datatype::{
     DatatypeValues, Datatypes,
-    relax::{BuiltinDatatype, BuiltinDatatypeValue},
+    relax::BuiltinDatatypeValue,
     xsd::{XsdDatatypeValues, XsdDatatypes},
 };
+use crate::model::{Model, Pattern};
 use arbitrary::Unstructured;
+use bigdecimal::BigDecimal;
+use rand::rngs::SmallRng;
+use rand::seq::IndexedRandom;
+use rand::{Rng, SeedableRng};
+use regex_syntax::hir::{Class, Hir, HirKind};
 
-/// Generate a concrete string value for a `DatatypeValue` constraint (exact match required).
+/// How many candidates to try when looking for the first value of a datatype
+const SEARCH_ATTEMPTS: usize = 2000;
+/// The same for a list item, which most datatypes are never used for
+const ITEM_SEARCH_ATTEMPTS: usize = 200;
+/// How many candidates to try before using the value that was found first
+const ATTEMPTS: usize = 20;
+
+/// Generates values for one `data` pattern.
+pub struct DataValues {
+    regex: Option<Hir>,
+    example: Option<String>,
+    /// An example that is usable as a list item, so isn't empty and has no spaces
+    item_example: Option<String>,
+}
+
+impl DataValues {
+    pub fn new(model: &Model, datatype: &Datatypes, except: Option<&Pattern>) -> Self {
+        let regex = match datatype {
+            Datatypes::Xsd(xsd) => xsd.pattern().map(|p| p.hir()),
+            Datatypes::Relax(_) => None,
+        };
+        let mut values = DataValues {
+            regex,
+            example: None,
+            item_example: None,
+        };
+        if !has_no_values(datatype) {
+            let mut rng = SmallRng::seed_from_u64(0);
+            values.example =
+                values.search(model, datatype, except, false, SEARCH_ATTEMPTS, &mut rng);
+            values.item_example = match &values.example {
+                Some(example) if !is_item(example) => values.search(
+                    model,
+                    datatype,
+                    except,
+                    true,
+                    ITEM_SEARCH_ATTEMPTS,
+                    &mut rng,
+                ),
+                example => example.clone(),
+            };
+        }
+        values
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.example.is_none()
+    }
+
+    /// Generate a value, which is valid unless [`Self::is_empty`].
+    pub fn generate(
+        &self,
+        model: &Model,
+        datatype: &Datatypes,
+        except: Option<&Pattern>,
+        list_item: bool,
+        rng: &mut SmallRng,
+    ) -> String {
+        let example = if list_item {
+            self.item_example.as_ref().or(self.example.as_ref())
+        } else {
+            self.example.as_ref()
+        };
+        match example {
+            Some(example) => self
+                .search(model, datatype, except, list_item, ATTEMPTS, rng)
+                .unwrap_or_else(|| example.clone()),
+            None => self.candidate(datatype, 0, rng),
+        }
+    }
+
+    fn search(
+        &self,
+        model: &Model,
+        datatype: &Datatypes,
+        except: Option<&Pattern>,
+        list_item: bool,
+        attempts: usize,
+        rng: &mut SmallRng,
+    ) -> Option<String> {
+        (0..attempts)
+            .map(|attempt| self.candidate(datatype, attempt, rng))
+            .find(|value| {
+                (!list_item || is_item(value))
+                    && datatype.is_valid_with_ns(value, declared_namespace)
+                    && !except.is_some_and(|except| is_excluded(model, except, value))
+            })
+    }
+
+    /// Alternates between typical values of the datatype and strings that match the pattern facet,
+    /// neither of which need satisfy the other facets.
+    fn candidate(&self, datatype: &Datatypes, attempt: usize, rng: &mut SmallRng) -> String {
+        let xsd = match datatype {
+            Datatypes::Relax(_) => return gen_word(1, 8, rng),
+            Datatypes::Xsd(xsd) => xsd,
+        };
+        match &self.regex {
+            Some(regex) if attempt % 2 == 1 => {
+                let (min_len, _) = xsd.length().range();
+                let max_extra = if attempt < 10 { 2 } else { min_len.max(16) };
+                let mut out = String::new();
+                gen_match(regex, max_extra, min_len.max(1000), rng, &mut out);
+                out
+            }
+            // In case the pattern requires a prefix
+            Some(_) if matches!(xsd, XsdDatatypes::QName(_)) && attempt % 4 == 2 => {
+                format!("xml:{}", gen_ncname(4, rng))
+            }
+            _ => typical_value(xsd, rng),
+        }
+    }
+}
+
+/// Whether there are certainly no values, rather than just none that could be found
+pub fn has_no_values(datatype: &Datatypes) -> bool {
+    match datatype {
+        Datatypes::Relax(_) => false,
+        Datatypes::Xsd(xsd) => xsd.has_no_values(),
+    }
+}
+
+/// Values can't rely on any other prefix being declared where they are used.
+fn declared_namespace(prefix: &str) -> Option<String> {
+    (prefix == "xml").then(|| XML_NAMESPACE.to_string())
+}
+
+fn is_item(value: &str) -> bool {
+    !value.is_empty() && !value.contains([' ', '\t', '\r', '\n'])
+}
+
+fn is_excluded(model: &Model, except: &Pattern, value: &str) -> bool {
+    match except {
+        Pattern::Choice(branches, _) => branches.iter().any(|b| is_excluded(model, b, value)),
+        Pattern::DatatypeValue { datatype, .. } => {
+            datatype.is_valid_with_ns(value, "", declared_namespace)
+        }
+        Pattern::DatatypeName {
+            datatype, except, ..
+        } => {
+            datatype.is_valid_with_ns(value, declared_namespace)
+                && !except
+                    .as_ref()
+                    .is_some_and(|except| is_excluded(model, except, value))
+        }
+        Pattern::Ref(_, _, pat_ref) => model
+            .get(*pat_ref)
+            .is_some_and(|rule| is_excluded(model, rule.pattern(), value)),
+        _ => false,
+    }
+}
+
+/// The text of a `value` pattern
 pub fn generate_datatype_value(dt: &DatatypeValues) -> String {
     match dt {
-        DatatypeValues::Relax(relax) => match relax {
-            BuiltinDatatypeValue::TokenValue(s) | BuiltinDatatypeValue::StringValue(s) => s.clone(),
-        },
-        DatatypeValues::Xsd(xsd) => match xsd {
-            XsdDatatypeValues::QName(qn) => qn.localname.clone(),
-            XsdDatatypeValues::Typed(t) => t.lexical.clone(),
-        },
+        DatatypeValues::Relax(
+            BuiltinDatatypeValue::TokenValue(s) | BuiltinDatatypeValue::StringValue(s),
+        ) => s.clone(),
+        DatatypeValues::Xsd(XsdDatatypeValues::QName(qn)) => qn.localname.clone(),
+        DatatypeValues::Xsd(XsdDatatypeValues::Typed(t)) => t.lexical.clone(),
     }
 }
 
-/// Generate a valid string value for a `Datatypes` constraint.
-pub fn generate_datatype(dt: &Datatypes, u: &mut Unstructured) -> String {
-    match dt {
-        Datatypes::Relax(relax) => generate_relax_datatype(relax, u),
-        Datatypes::Xsd(xsd) => generate_xsd_datatype(xsd, u),
+fn typical_value(dt: &XsdDatatypes, rng: &mut SmallRng) -> String {
+    let bounds = dt.bounds_text();
+    if let (Some(bound), _) | (None, Some(bound)) = bounds
+        && rng.random_ratio(1, 8)
+    {
+        return bounds.1.filter(|_| rng.random()).unwrap_or(bound).into();
     }
-}
 
-fn generate_relax_datatype(dt: &BuiltinDatatype, u: &mut Unstructured) -> String {
-    match dt {
-        BuiltinDatatype::String | BuiltinDatatype::Token => gen_short_ascii(u),
-    }
-}
-
-fn generate_xsd_datatype(dt: &XsdDatatypes, u: &mut Unstructured) -> String {
-    use crate::model::datatype::xsd::*;
+    let (min_len, max_len) = dt.length().range();
+    // The number of characters, bytes or items
+    let len = |typical_min: usize, typical_max: usize, rng: &mut SmallRng| {
+        let max = max_len.unwrap_or(usize::MAX);
+        let min = min_len.max(typical_min).min(max);
+        rng.random_range(min..=typical_max.max(min).min(max))
+    };
     match dt {
         XsdDatatypes::String(_) | XsdDatatypes::NormalizedString(_) | XsdDatatypes::Token(_) => {
-            gen_short_ascii(u)
+            let len = len(1, 8, rng);
+            gen_word(len, len, rng)
         }
-        XsdDatatypes::Boolean(_) => {
-            if u.arbitrary::<bool>().unwrap_or(false) {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
+        XsdDatatypes::NcName(_)
+        | XsdDatatypes::QName(_) // Unprefixed, so that no namespace declaration is needed
+        | XsdDatatypes::NmToken(_)
+        | XsdDatatypes::Name(_)
+        | XsdDatatypes::Id(_)
+        | XsdDatatypes::IdRef(_)
+        | XsdDatatypes::Entity(_) => gen_ncname(len(1, 5, rng), rng),
+        XsdDatatypes::NmTokens(..) | XsdDatatypes::IdRefs(..) | XsdDatatypes::Entities(..) => {
+            let names: Vec<String> = (0..len(1, 3, rng))
+                .map(|_| gen_ncname(rng.random_range(1..=5), rng))
+                .collect();
+            names.join(" ")
         }
-        XsdDatatypes::Short(min_max, _) => {
-            let lo = min_max.min().unwrap_or(i16::MIN) as i32;
-            let hi = min_max.max().unwrap_or(i16::MAX) as i32;
-            let range = (hi - lo).max(0) as u32;
-            let v = lo + u.int_in_range(0u32..=range).unwrap_or(0) as i32;
-            v.to_string()
-        }
-        XsdDatatypes::UnsignedShort(min_max, _) => {
-            let lo = min_max.min().unwrap_or(0u16) as u32;
-            let hi = min_max.max().unwrap_or(u16::MAX) as u32;
-            let range = (hi - lo).max(0);
-            let v = lo + u.int_in_range(0u32..=range).unwrap_or(0);
-            v.to_string()
-        }
-        XsdDatatypes::Long(min_max, _) => {
-            let lo = min_max.min().unwrap_or(-1_000_000i64);
-            let hi = min_max.max().unwrap_or(1_000_000i64);
-            let range = (hi - lo).max(0) as u64;
-            let v = lo + u.int_in_range(0u64..=range).unwrap_or(0) as i64;
-            v.to_string()
-        }
-        XsdDatatypes::Int(min_max, _) => {
-            let lo = min_max.min().unwrap_or(-1_000_000i32);
-            let hi = min_max.max().unwrap_or(1_000_000i32);
-            let range = (hi - lo).max(0) as u32;
-            let v = lo + u.int_in_range(0u32..=range).unwrap_or(0) as i32;
-            v.to_string()
-        }
-        XsdDatatypes::Integer(min_max, _) => {
-            // BigInt: use cloned accessors
-            let lo = min_max
-                .min_cloned()
-                .unwrap_or_else(|| (-1_000_000i64).into());
-            let hi = min_max.max_cloned().unwrap_or_else(|| 1_000_000i64.into());
-            let offset = num_bigint::BigInt::from(u.int_in_range(0u64..=1_000_000u64).unwrap_or(0));
-            let v = lo + offset;
-            if v <= hi { v } else { hi }.to_string()
-        }
-        XsdDatatypes::PositiveInteger(min_max, _) => {
-            let lo: num_bigint::BigUint = min_max.min_cloned().unwrap_or_else(|| 1u64.into());
-            let hi = min_max.max_cloned().unwrap_or_else(|| 1_000_001u64.into());
-            let offset =
-                num_bigint::BigUint::from(u.int_in_range(0u64..=1_000_000u64).unwrap_or(0));
-            let v = lo + offset;
-            if v <= hi { v } else { hi }.to_string()
-        }
-        XsdDatatypes::UnsignedInt(min_max, _) => {
-            let lo = min_max.min().unwrap_or(0u32);
-            let hi = min_max.max().unwrap_or(1_000_000u32);
-            let range = (hi - lo).max(0);
-            let v = lo + u.int_in_range(0u32..=range).unwrap_or(0);
-            v.to_string()
-        }
-        XsdDatatypes::UnsignedLong(min_max, _) => {
-            let lo = min_max.min().unwrap_or(0u64);
-            let hi = min_max.max().unwrap_or(1_000_000u64);
-            let range = (hi - lo).max(0);
-            let v = lo + u.int_in_range(0u64..=range).unwrap_or(0);
-            v.to_string()
-        }
-        XsdDatatypes::Decimal { min_max, .. } => {
-            let lo = min_max
-                .min_cloned()
-                .unwrap_or_else(|| bigdecimal::BigDecimal::from(-1_000_000i64));
-            let offset =
-                bigdecimal::BigDecimal::from(u.int_in_range(0u32..=1_000_000u32).unwrap_or(0));
-            let v = lo + offset;
-            v.to_string()
-        }
-        XsdDatatypes::Double(..) => {
-            let v = u.int_in_range(-1000i32..=1000i32).unwrap_or(0);
-            format!("{}.0", v)
-        }
-        XsdDatatypes::NcName(_) => gen_ncname(u),
-        // Unprefixed, so that the value is valid without needing namespace declarations
-        XsdDatatypes::QName(_) => gen_ncname(u),
-        XsdDatatypes::NmToken(_) => gen_ncname(u),
-        XsdDatatypes::NmTokens(..) => {
-            let n = u.int_in_range(1usize..=3usize).unwrap_or(1);
-            (0..n).map(|_| gen_ncname(u)).collect::<Vec<_>>().join(" ")
-        }
-        XsdDatatypes::Date(..) => {
-            let year = u.int_in_range(2000u32..=2030u32).unwrap_or(2024);
-            let month = u.int_in_range(1u32..=12u32).unwrap_or(1);
-            let day = u.int_in_range(1u32..=28u32).unwrap_or(1);
-            format!("{:04}-{:02}-{:02}", year, month, day)
-        }
-        XsdDatatypes::Datetime(..) => {
-            let year = u.int_in_range(2000u32..=2030u32).unwrap_or(2024);
-            let month = u.int_in_range(1u32..=12u32).unwrap_or(1);
-            let day = u.int_in_range(1u32..=28u32).unwrap_or(1);
-            let hour = u.int_in_range(0u32..=23u32).unwrap_or(0);
-            let min = u.int_in_range(0u32..=59u32).unwrap_or(0);
-            let sec = u.int_in_range(0u32..=59u32).unwrap_or(0);
-            format!(
-                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-                year, month, day, hour, min, sec
-            )
-        }
-        XsdDatatypes::Duration(..) => "P1Y".to_string(),
-        XsdDatatypes::AnyURI(_) => {
-            const URIS: &[&str] = &[
+        XsdDatatypes::AnyURI(_) if min_len == 0 && max_len.is_none() => pick(
+            &[
                 "http://example.com",
                 "http://example.org/path",
                 "urn:example:value",
-            ];
-            u.choose(URIS)
-                .copied()
-                .unwrap_or("http://example.com")
-                .to_string()
+            ],
+            rng,
+        ),
+        XsdDatatypes::AnyURI(_) => {
+            let len = len(1, 8, rng);
+            gen_word(len, len, rng)
         }
-        XsdDatatypes::Language(_) => {
-            const LANGS: &[&str] = &["en", "fr", "de", "es", "en-US", "zh"];
-            u.choose(LANGS).copied().unwrap_or("en").to_string()
+        XsdDatatypes::Language(_) => pick(&["en", "fr", "de", "es", "en-US", "zh"], rng),
+        XsdDatatypes::Boolean(_) => pick(&["true", "false"], rng),
+        XsdDatatypes::HexBinary(..) => (0..len(1, 4, rng))
+            .map(|_| format!("{:02x}", rng.random::<u8>()))
+            .collect(),
+        XsdDatatypes::Base64Binary(..) => gen_base64(len(1, 6, rng), rng),
+
+        XsdDatatypes::UnsignedByte(..) => gen_number(bounds, (0, 255), true, rng),
+        XsdDatatypes::Byte(..) => gen_number(bounds, (-128, 127), true, rng),
+        XsdDatatypes::Short(..)
+        | XsdDatatypes::Int(..)
+        | XsdDatatypes::Long(..)
+        | XsdDatatypes::Integer(..) => gen_number(bounds, (-1000, 1000), true, rng),
+        XsdDatatypes::UnsignedShort(..)
+        | XsdDatatypes::UnsignedInt(..)
+        | XsdDatatypes::UnsignedLong(..)
+        | XsdDatatypes::NonNegativeInteger(..) => gen_number(bounds, (0, 1000), true, rng),
+        XsdDatatypes::PositiveInteger(..) => gen_number(bounds, (1, 1000), true, rng),
+        XsdDatatypes::NonPositiveInteger(..) => gen_number(bounds, (-1000, 0), true, rng),
+        XsdDatatypes::NegativeInteger(..) => gen_number(bounds, (-1000, -1), true, rng),
+        XsdDatatypes::Decimal { .. } | XsdDatatypes::Float(..) | XsdDatatypes::Double(..) => {
+            gen_number(bounds, (-1000, 1000), false, rng)
         }
-        XsdDatatypes::Id(_) | XsdDatatypes::IdRef(_) | XsdDatatypes::Entity(_) => gen_ncname(u),
-        XsdDatatypes::Name(_) => gen_ncname(u),
-        XsdDatatypes::Byte(_, _) => {
-            let v = u.int_in_range(i8::MIN as i32..=i8::MAX as i32).unwrap_or(0);
-            v.to_string()
+
+        XsdDatatypes::Duration(..) => {
+            let n = rng.random_range(1..=30);
+            let (prefix, unit) = *[
+                ("P", 'Y'),
+                ("P", 'M'),
+                ("P", 'D'),
+                ("PT", 'H'),
+                ("PT", 'M'),
+                ("PT", 'S'),
+            ]
+            .choose(rng)
+            .expect("not empty");
+            format!("{prefix}{n}{unit}")
         }
-        XsdDatatypes::UnsignedByte(min_max, _) => {
-            let lo = min_max.min().unwrap_or(0u8) as u32;
-            let hi = min_max.max().unwrap_or(u8::MAX) as u32;
-            let range = (hi - lo).max(0);
-            let v = lo + u.int_in_range(0u32..=range).unwrap_or(0);
-            v.to_string()
+        XsdDatatypes::Date(..) => {
+            format!("{}-{}", gen_year(bounds, rng), gen_month_day(rng))
         }
-        XsdDatatypes::NonNegativeInteger(_, _) => {
-            let v = u.int_in_range(0u64..=1_000_000u64).unwrap_or(0);
-            v.to_string()
-        }
-        XsdDatatypes::NonPositiveInteger(_, _) => {
-            let v = u.int_in_range(-1_000_000i64..=0i64).unwrap_or(0);
-            v.to_string()
-        }
-        XsdDatatypes::NegativeInteger(_, _) => {
-            let v = u.int_in_range(-1_000_000i64..=-1i64).unwrap_or(-1);
-            v.to_string()
-        }
-        XsdDatatypes::Float(..) => {
-            let v = u.int_in_range(-1000i32..=1000i32).unwrap_or(0);
-            format!("{}.0", v)
-        }
-        XsdDatatypes::Time(..) => {
-            let h = u.int_in_range(0u32..=23u32).unwrap_or(0);
-            let m = u.int_in_range(0u32..=59u32).unwrap_or(0);
-            let s = u.int_in_range(0u32..=59u32).unwrap_or(0);
-            format!("{:02}:{:02}:{:02}", h, m, s)
-        }
-        XsdDatatypes::GYear(..) => {
-            let y = u.int_in_range(2000u32..=2030u32).unwrap_or(2024);
-            format!("{:04}", y)
-        }
+        XsdDatatypes::Datetime(..) => format!(
+            "{}-{}T{}",
+            gen_year(bounds, rng),
+            gen_month_day(rng),
+            gen_time(rng)
+        ),
+        XsdDatatypes::Time(..) => gen_time(rng),
+        XsdDatatypes::GYear(..) => gen_year(bounds, rng),
         XsdDatatypes::GYearMonth(..) => {
-            let y = u.int_in_range(2000u32..=2030u32).unwrap_or(2024);
-            let m = u.int_in_range(1u32..=12u32).unwrap_or(1);
-            format!("{:04}-{:02}", y, m)
+            format!("{}-{:02}", gen_year(bounds, rng), rng.random_range(1..=12))
         }
-        XsdDatatypes::GMonth(..) => {
-            let m = u.int_in_range(1u32..=12u32).unwrap_or(1);
-            format!("--{:02}", m)
-        }
-        XsdDatatypes::GMonthDay(..) => {
-            let m = u.int_in_range(1u32..=12u32).unwrap_or(1);
-            let d = u.int_in_range(1u32..=28u32).unwrap_or(1);
-            format!("--{:02}-{:02}", m, d)
-        }
-        XsdDatatypes::GDay(..) => {
-            let d = u.int_in_range(1u32..=28u32).unwrap_or(1);
-            format!("---{:02}", d)
-        }
-        XsdDatatypes::HexBinary(..) => {
-            let n = u.int_in_range(1usize..=4usize).unwrap_or(1);
-            (0..n)
-                .map(|_| {
-                    let b = u.int_in_range(0u8..=255u8).unwrap_or(0);
-                    format!("{:02x}", b)
-                })
-                .collect::<String>()
-        }
-        XsdDatatypes::Base64Binary(..) => {
-            const ALPHABET: &[u8] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            let groups = u.int_in_range(1usize..=2usize).unwrap_or(1);
-            let mut out = String::new();
-            for _ in 0..groups {
-                for _ in 0..4 {
-                    out.push(*u.choose(ALPHABET).unwrap_or(&b'A') as char);
-                }
+        XsdDatatypes::GMonth(..) => format!("--{:02}", rng.random_range(1..=12)),
+        XsdDatatypes::GMonthDay(..) => format!("--{}", gen_month_day(rng)),
+        XsdDatatypes::GDay(..) => format!("---{:02}", rng.random_range(1..=28)),
+    }
+}
+
+fn pick(values: &[&str], rng: &mut SmallRng) -> String {
+    values.choose(rng).expect("not empty").to_string()
+}
+
+/// A number between the bounds, falling back to `typical` where there are none
+fn gen_number(
+    (min, max): (Option<&str>, Option<&str>),
+    typical: (i32, i32),
+    integer: bool,
+    rng: &mut SmallRng,
+) -> String {
+    let parse = |bound: Option<&str>| bound?.parse::<BigDecimal>().ok();
+    let typical = (BigDecimal::from(typical.0), BigDecimal::from(typical.1));
+    let (min, max) = match (parse(min), parse(max)) {
+        (Some(min), Some(max)) => (min, max),
+        (Some(min), None) if min < typical.1 => (min, typical.1),
+        (Some(min), None) => (min.clone(), min + 1000),
+        (None, Some(max)) if typical.0 < max => (typical.0, max),
+        (None, Some(max)) => (max.clone() - 1000, max),
+        (None, None) => typical,
+    };
+    let fraction = BigDecimal::new(rng.random_range(0..1_000_000).into(), 6);
+    let value = if integer {
+        let offset: BigDecimal = (max - &min + 1) * fraction;
+        min + offset.with_scale(0)
+    } else {
+        (&min + (max - &min) * fraction).with_scale(rng.random_range(0..=3))
+    };
+    value.to_plain_string()
+}
+
+fn gen_year((min, max): (Option<&str>, Option<&str>), rng: &mut SmallRng) -> String {
+    let parse = |bound: Option<&str>| bound?.split('-').next()?.parse::<i64>().ok();
+    let (min, max) = match (parse(min), parse(max)) {
+        (Some(min), Some(max)) => (min, max.max(min)),
+        (Some(min), None) => (min, min.saturating_add(30)),
+        (None, Some(max)) => ((max - 30).max(1), max.max(1)),
+        (None, None) => (2000, 2030),
+    };
+    format!("{:04}", rng.random_range(min..=max))
+}
+
+fn gen_month_day(rng: &mut SmallRng) -> String {
+    let month = rng.random_range(1..=12);
+    format!("{month:02}-{:02}", rng.random_range(1..=28))
+}
+
+fn gen_time(rng: &mut SmallRng) -> String {
+    let (hour, minute) = (rng.random_range(0..24), rng.random_range(0..60));
+    format!("{hour:02}:{minute:02}:{:02}", rng.random_range(0..60))
+}
+
+fn gen_base64(bytes: usize, rng: &mut SmallRng) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    // The unused low bits of the last digit must be zero
+    let mut digit = |unused_bits: u32| {
+        let value = rng.random_range(0..64usize) >> unused_bits << unused_bits;
+        ALPHABET[value] as char
+    };
+    let mut out: String = (0..bytes / 3 * 4).map(|_| digit(0)).collect();
+    match bytes % 3 {
+        1 => out.extend([digit(0), digit(4), '=', '=']),
+        2 => out.extend([digit(0), digit(0), digit(2), '=']),
+        _ => {}
+    }
+    out
+}
+
+fn gen_word(min_len: usize, max_len: usize, rng: &mut SmallRng) -> String {
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    (0..rng.random_range(min_len..=max_len))
+        .map(|_| *CHARS.choose(rng).expect("not empty") as char)
+        .collect()
+}
+
+fn gen_ncname(len: usize, rng: &mut SmallRng) -> String {
+    let start = rng.random_range('a'..='z');
+    let mut name = gen_word(len.saturating_sub(1), len.saturating_sub(1), rng);
+    name.insert(0, start);
+    name
+}
+
+/// Append a string that matches `regex`, repeating its parts at most `max_extra` times more than
+/// they need, or only as much as they need once `out` has `max_len` bytes.
+fn gen_match(regex: &Hir, max_extra: usize, max_len: usize, rng: &mut SmallRng, out: &mut String) {
+    match regex.kind() {
+        HirKind::Empty | HirKind::Look(_) => {}
+        HirKind::Literal(literal) => out.push_str(&String::from_utf8_lossy(&literal.0)),
+        HirKind::Class(class) => out.extend(gen_class_char(class, rng)),
+        HirKind::Capture(capture) => gen_match(&capture.sub, max_extra, max_len, rng, out),
+        HirKind::Concat(parts) => {
+            for part in parts {
+                gen_match(part, max_extra, max_len, rng, out);
             }
-            out
         }
-        XsdDatatypes::IdRefs(..) | XsdDatatypes::Entities(..) => {
-            let n = u.int_in_range(1usize..=3usize).unwrap_or(1);
-            (0..n).map(|_| gen_ncname(u)).collect::<Vec<_>>().join(" ")
+        HirKind::Alternation(branches) => {
+            let branch = branches.choose(rng).expect("not empty");
+            gen_match(branch, max_extra, max_len, rng, out);
+        }
+        HirKind::Repetition(repetition) => {
+            let min = repetition.min as usize;
+            let extra = repetition
+                .max
+                .map_or(max_extra, |max| max_extra.min(max as usize - min));
+            for i in 0..min + rng.random_range(0..=extra) {
+                if i >= min && out.len() >= max_len {
+                    break;
+                }
+                gen_match(&repetition.sub, max_extra, max_len, rng, out);
+            }
         }
     }
 }
 
-/// Generate a short printable ASCII string (letters, digits, space).
+/// A character from `class`, preferring letters and digits, then other printable ASCII
+fn gen_class_char(class: &Class, rng: &mut SmallRng) -> Option<char> {
+    // The ranges are in order, and there can be hundreds beyond ASCII
+    let printable: Vec<char> = match class {
+        Class::Unicode(class) => class
+            .iter()
+            .take_while(|r| r.start() <= '~')
+            .flat_map(|r| r.start().max(' ')..=r.end().min('~'))
+            .collect(),
+        Class::Bytes(class) => class
+            .iter()
+            .flat_map(|r| r.start().max(b' ')..=r.end().min(b'~'))
+            .map(char::from)
+            .collect(),
+    };
+    let alphanumeric: Vec<char> = printable
+        .iter()
+        .copied()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    if !alphanumeric.is_empty() && rng.random_ratio(7, 8) {
+        return alphanumeric.choose(rng).copied();
+    }
+    printable.choose(rng).copied().or_else(|| {
+        let Class::Unicode(class) = class else {
+            return None;
+        };
+        // Those before U+0020 are mostly not allowed in XML
+        let ranges: Vec<_> = class.iter().filter(|r| r.end() > ' ').collect();
+        let range = ranges.choose(rng)?;
+        Some(rng.random_range(range.start()..=range.end()))
+    })
+}
+
+/// Generate a short string of lowercase letters and digits.
 pub fn gen_short_ascii(u: &mut Unstructured) -> String {
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let len = u.int_in_range(1usize..=8usize).unwrap_or(4);
     (0..len)
         .map(|_| *u.choose(CHARS).unwrap_or(&b'a') as char)
         .collect()
-}
-
-/// Generate a valid XML NCName.
-pub fn gen_ncname(u: &mut Unstructured) -> String {
-    const STARTS: &[u8] = b"abcdefghijklmnopqrstuvwxyz_";
-    const CONTINUES: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789_";
-    let first = *u.choose(STARTS).unwrap_or(&b'n') as char;
-    let len = u.int_in_range(0usize..=4usize).unwrap_or(0);
-    let rest: String = (0..len)
-        .map(|_| *u.choose(CONTINUES).unwrap_or(&b'a') as char)
-        .collect();
-    format!("{}{}", first, rest)
 }

@@ -26,6 +26,7 @@ mod names;
 
 use crate::model::Model;
 use analysis::Analysis;
+pub use analysis::UnsatisfiedDatatype;
 use arbitrary::Unstructured;
 use names::Vocabulary;
 use rand::RngCore;
@@ -69,6 +70,14 @@ impl Generator {
     /// The compiled schema that documents are generated from.
     pub fn model(&self) -> &Model {
         &self.model
+    }
+
+    /// The datatypes in the schema that no valid value could be found for.
+    ///
+    /// Documents avoid these where the schema allows it. If it requires one, they have an invalid
+    /// value instead.
+    pub fn unsatisfied_datatypes(&self) -> impl Iterator<Item = &UnsatisfiedDatatype> {
+        self.analysis.unsatisfied()
     }
 
     /// Control whether generated documents are pretty-printed (default: `true`).

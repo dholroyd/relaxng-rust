@@ -968,6 +968,7 @@ dependencies = [
  "num-bigint",
  "rand",
  "regex",
+ "regex-syntax",
  "roxmltree",
  "tempfile",
  "xml-syntax-reader",

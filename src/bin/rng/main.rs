@@ -414,8 +414,30 @@ fn example(
         exit(1);
     }
 
-    let result = compile_schema(syntax, &schema);
+    let mut compiler = make_compiler(syntax);
+    let result = match compiler.compile(&schema) {
+        Ok(m) => m,
+        Err(err) => {
+            dump_diagnostic(&compiler, &err);
+            exit(1);
+        }
+    };
     let generator = relaxng::exemplifier::Generator::new(result.model, fuel).pretty(!compact);
+    let reporter = SchemaReporter::new(compiler.sources());
+    for unsatisfied in generator.unsatisfied_datatypes() {
+        let label = if unsatisfied.impossible {
+            "has no valid values"
+        } else {
+            "could not find a valid value"
+        };
+        reporter.emit(
+            &Diagnostic::warning(format!(
+                "examples will be invalid if they require {}",
+                unsatisfied.datatype
+            ))
+            .primary(unsatisfied.span, label),
+        );
+    }
     if let Some(ref dir) = out_dir {
         std::fs::create_dir_all(dir).expect("create dir");
     }

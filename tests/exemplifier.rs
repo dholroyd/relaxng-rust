@@ -282,8 +282,56 @@ fn list_items() {
         r#"start = element root {
             attribute a { list { ("x" | "y"), ("p" | "q")? } },
             attribute b { list { xsd:int+ } },
-            element c { list { item, item* } }
+            attribute c { list { (string - "a")* } },
+            element d { list { item, item* } }
         }
-        item = "a" | xsd:date"#,
+        item = xsd:string { pattern = "()|[ab ]+" }"#,
     );
+}
+
+#[test]
+fn datatype_facets() {
+    assert_all_valid(
+        r##"start = element root {
+            attribute a { xsd:string { pattern = "#[0-9A-F]{6}" } },
+            attribute b { xsd:string { pattern = "[a-z]+" minLength = "20" } },
+            attribute c { xsd:date { pattern = "[0-9]{4}-02-[0-9]{2}" } },
+            attribute d { xsd:decimal { minInclusive = "0" maxExclusive = "1" fractionDigits = "2" } },
+            attribute e { xsd:unsignedByte { maxInclusive = "3" } - ("0" | "1") },
+            attribute f { xsd:hexBinary { length = "10" } },
+            attribute g { xsd:base64Binary { length = "10" } },
+            attribute h { xsd:NMTOKENS { minLength = "5" } },
+            attribute i { xsd:gYear { minInclusive = "1066" maxInclusive = "1070" } },
+            attribute j { xsd:float { minExclusive = "1e6" } },
+            attribute k { xsd:QName { pattern = "[^:]+:[^:]+" } }
+        }"##,
+    );
+}
+
+#[test]
+fn unsatisfied_datatypes() {
+    let generator = Generator::new(
+        compile(
+            r#"start = element root { long | element never { no_match | date }? }
+            long = attribute long { xsd:string { pattern = "[a-z]{3}" minLength = "5" } }
+            no_match = xsd:string { pattern = "[a-c-[a-z]]" }
+            date = xsd:date { pattern = "[0-9]{8}" }"#,
+        ),
+        20,
+    );
+    let unsatisfied: Vec<_> = generator
+        .unsatisfied_datatypes()
+        .map(|u| (u.datatype.as_str(), u.impossible))
+        .collect();
+    assert_eq!(
+        unsatisfied,
+        [
+            ("xsd:string", true),
+            ("xsd:string", true),
+            ("xsd:date", false)
+        ]
+    );
+    for seed in 0..32 {
+        assert_valid(generator.model(), &generator.generate_with_seed(seed));
+    }
 }

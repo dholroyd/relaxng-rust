@@ -19,8 +19,8 @@ pub enum LintWarning {
     /// Datatype facets that the spec allows, but which no value satisfies.
     EmptyDatatype {
         datatype: &'static str,
-        min: Option<(&'static str, String)>,
-        max: Option<(&'static str, String)>,
+        /// The names and values of the facets
+        facets: Vec<(&'static str, String)>,
         span: SourceSpan,
     },
 }
@@ -98,12 +98,11 @@ fn lint_walk(
             span,
         } => {
             if let crate::model::datatype::Datatypes::Xsd(xsd) = datatype
-                && let Some(bounds) = xsd.empty_bounds()
+                && let Some(facets) = xsd.empty_facets()
             {
                 warnings.push(LintWarning::EmptyDatatype {
                     datatype: xsd.name(),
-                    min: bounds.min.map(|(name, value)| (name, value.to_string())),
-                    max: bounds.max.map(|(name, value)| (name, value.to_string())),
+                    facets,
                     span: *span,
                 });
             }
@@ -167,7 +166,8 @@ fn check_redundant_wrapping(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::DefineRule;
+    use crate::model::{Compiler, DefineRule, Files, Syntax};
+    use std::path::Path;
 
     fn no_defs() -> Model {
         Model::new(Vec::new(), PatRef(0))
@@ -322,6 +322,67 @@ mod tests {
         let warnings = lint_pattern(&model, &ref_pat);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].is_dead_composite());
+    }
+
+    fn lint(schema: &str) -> Vec<LintWarning> {
+        struct OneFile(String);
+        impl Files for OneFile {
+            fn load(&self, _: &Path) -> std::io::Result<String> {
+                Ok(self.0.clone())
+            }
+        }
+        let mut compiler = Compiler::new(OneFile(schema.to_string()), Syntax::Compact);
+        let model = compiler.compile(Path::new("test.rnc")).unwrap().model;
+        lint_pattern(&model, model.start_rule().pattern())
+    }
+
+    fn empty_facets(datatype: &str) -> Vec<(&'static str, String)> {
+        match lint(&format!("start = element x {{ {datatype} }}")).pop() {
+            Some(LintWarning::EmptyDatatype { facets, .. }) => facets,
+            None => vec![],
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_datatypes() {
+        let facet = |name, value: &str| (name, value.to_string());
+        assert_eq!(
+            empty_facets(r#"xsd:string { pattern = "[a-c-[a-z]]" }"#),
+            [facet("pattern", "[a-c-[a-z]]")]
+        );
+        assert_eq!(
+            empty_facets(r#"xsd:token { pattern = "é{3}" minLength = "4" }"#),
+            [facet("pattern", "é{3}"), facet("minLength", "4")]
+        );
+        assert_eq!(
+            empty_facets(r#"xsd:token { pattern = "a{3,}" minLength = "1" maxLength = "2" }"#),
+            [facet("pattern", "a{3,}"), facet("maxLength", "2")]
+        );
+        assert_eq!(
+            empty_facets(r#"xsd:NCName { pattern = "a|bb" length = "3" }"#),
+            [facet("pattern", "a|bb"), facet("length", "3")]
+        );
+        assert_eq!(
+            empty_facets(r#"xsd:boolean { pattern = "yes|no" }"#),
+            [facet("pattern", "yes|no")]
+        );
+        assert_eq!(
+            empty_facets(r#"xsd:int { minExclusive = "1" maxExclusive = "2" }"#),
+            [facet("minExclusive", "1"), facet("maxExclusive", "2")]
+        );
+    }
+
+    #[test]
+    fn datatypes_with_values() {
+        for datatype in [
+            r#"xsd:token { pattern = "é{3}" length = "3" }"#,
+            r#"xsd:token { pattern = "a*" minLength = "100" }"#,
+            r#"xsd:boolean { pattern = "[01]" }"#,
+            r#"xsd:hexBinary { pattern = "[0-9A-F]{4}" length = "2" }"#,
+        ] {
+            assert_eq!(empty_facets(datatype), []);
+        }
     }
 
     #[test]

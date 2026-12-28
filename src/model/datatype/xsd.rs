@@ -930,29 +930,38 @@ impl XsdDatatypes {
         }
     }
 
-    /// Whether it can be shown that the facets leave this datatype with no values. `false` doesn't
-    /// mean that there are any.
-    pub fn has_no_values(&self) -> bool {
+    /// The facets, as `(name, value)`, that can be shown to leave this datatype with no values.
+    /// `None` doesn't mean that there are any.
+    pub fn empty_facets(&self) -> Option<Vec<(&'static str, String)>> {
         use super::Datatype;
-        if self.empty_bounds().is_some() {
-            return true;
+        if let Some(EmptyBounds { min, max }) = self.empty_bounds() {
+            let bounds = [min, max].into_iter().flatten();
+            return Some(bounds.map(|(name, v)| (name, v.to_string())).collect());
         }
+        let pattern = self.pattern()?;
+        let mut facets = vec![("pattern", pattern.0.clone())];
         if let XsdDatatypes::Boolean(_) = self {
-            return !["true", "false", "1", "0"].iter().any(|v| self.is_valid(v));
+            let any_valid = ["true", "false", "1", "0"].iter().any(|v| self.is_valid(v));
+            return (!any_valid).then_some(facets);
         }
-        let Some(pattern) = self.pattern() else {
-            return false;
-        };
         let Some((pattern_min, pattern_max)) = super::xsd_regex::match_lengths(&pattern.hir())
         else {
-            return true;
+            return Some(facets);
         };
         // The other datatypes with a length don't measure it in characters
-        let Some(StringFacets { len, .. }) = self.string_facets() else {
-            return false;
-        };
+        let len = self.string_facets()?.len;
         let (min, max) = len.range();
-        max.is_some_and(|max| pattern_min > max) || pattern_max.is_some_and(|max| max < min)
+        let (name, limit) = match max {
+            Some(max) if pattern_min > max => ("maxLength", max),
+            _ if pattern_max.is_some_and(|max| max < min) => ("minLength", min),
+            _ => return None,
+        };
+        let name = match len {
+            LengthFacet::Length(_) => "length",
+            _ => name,
+        };
+        facets.push((name, limit.to_string()));
+        Some(facets)
     }
 
     fn string_facets(&self) -> Option<&StringFacets> {

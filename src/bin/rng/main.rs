@@ -232,19 +232,15 @@ fn lint(syntax: Syntax, schema: PathBuf) {
             }
             relaxng::model::lint::LintWarning::EmptyDatatype {
                 datatype,
-                min,
-                max,
+                facets,
                 span,
             } => {
-                let facets = match (min, max) {
-                    (Some((min, min_v)), Some((max, max_v))) => {
-                        format!("both {min} {min_v:?} and {max} {max_v:?}")
-                    }
-                    (Some((name, v)), None) | (None, Some((name, v))) => {
-                        format!("{name} {v:?}")
-                    }
-                    (None, None) => unreachable!("empty bounds name at least one facet"),
-                };
+                let both = if facets.len() > 1 { "both " } else { "" };
+                let facets: Vec<_> = facets
+                    .iter()
+                    .map(|(name, value)| format!("{name} {value:?}"))
+                    .collect();
+                let facets = format!("{both}{}", facets.join(" and "));
                 (format!("no {datatype} value satisfies {facets}"), *span)
             }
         };

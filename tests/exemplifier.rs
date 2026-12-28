@@ -256,3 +256,22 @@ fn xml_namespace_attributes() {
         }"#,
     );
 }
+
+#[test]
+fn required_content_with_little_fuel() {
+    let schema = "start = a
+        a = element a { b, (excluded | c) }
+        b = element b { b | c }
+        c = element c { d }
+        d = element d { attribute k { text } }
+        excluded = element excluded { notAllowed }";
+    for fuel in 0..16 {
+        let generator = Generator::new(compile(schema), fuel);
+        for seed in 0..16 {
+            assert_valid(generator.model(), &generator.generate_with_seed(seed));
+        }
+        for doc in generator.coverage_tour() {
+            assert_valid(generator.model(), &doc);
+        }
+    }
+}

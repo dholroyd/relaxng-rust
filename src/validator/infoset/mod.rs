@@ -23,6 +23,7 @@ use std::hash::{BuildHasher, RandomState};
 use xml_syntax_reader::{Encoding, ParseError, QName, Span, Visitor};
 
 const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
+const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 pub(crate) const MAX_ATTRIBUTES: usize = 256;
 pub(crate) const MAX_ATTRIBUTE_VALUE: usize = 1024 * 1024;
 /// The deepest element nesting accepted.  Each open element adds to the
@@ -710,10 +711,7 @@ impl ElementStack {
         prefix_span: Span,
         uri: String,
     ) -> Result<(), Error> {
-        // TODO: reject forbidden declarations: an empty URI for a prefix (xmlns:p=""),
-        //       binding `xml` to any other URI, binding xmlns at all, and binding any
-        //       other prefix (or the default namespace) to the xml/xmlns namespace
-        //       URIs
+        check_namespace_declaration(prefix_bytes, &uri).map_err(|e| Error::xml(prefix_span, e))?;
         let prefix = if prefix_bytes.is_empty() {
             String::new()
         } else {
@@ -751,6 +749,23 @@ impl ElementStack {
 
     fn scope(&self) -> NamespaceScope<'_> {
         NamespaceScope { stack: self }
+    }
+}
+
+/// Applies the constraints of Namespaces in XML 1.0 on what may be declared. `prefix` is empty for
+/// the default namespace.
+fn check_namespace_declaration(prefix: &[u8], uri: &str) -> Result<(), XmlError<'static>> {
+    match (prefix, uri) {
+        (b"xml", XML_NAMESPACE) => Ok(()),
+        (b"xml", _) => Err(XmlError::ReservedNamespacePrefix { prefix: "xml" }),
+        (b"xmlns", _) => Err(XmlError::ReservedNamespacePrefix { prefix: "xmlns" }),
+        (_, XML_NAMESPACE) => Err(XmlError::ReservedNamespaceUri { uri: XML_NAMESPACE }),
+        (_, XMLNS_NAMESPACE) => Err(XmlError::ReservedNamespaceUri {
+            uri: XMLNS_NAMESPACE,
+        }),
+        (b"", _) => Ok(()),
+        (_, "") => Err(XmlError::EmptyNamespaceUri),
+        _ => Ok(()),
     }
 }
 

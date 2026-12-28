@@ -386,6 +386,17 @@ pub enum XmlError<'a> {
     UndefinedNamespacePrefix {
         prefix: &'a str,
     },
+    /// A declaration of a prefix with an empty URI, such as `xmlns:p=""`.
+    EmptyNamespaceUri,
+    /// A declaration of the prefix `xmlns`, or of `xml` with a URI other than its own.
+    ReservedNamespacePrefix {
+        prefix: &'static str,
+    },
+    /// A declaration of another prefix, or the default namespace, with the URI that belongs to
+    /// `xml` or `xmlns`.
+    ReservedNamespaceUri {
+        uri: &'static str,
+    },
     /// A reference to an entity that is not predefined, in a document without a DOCTYPE
     /// declaration. See also [`Unsupported::Entity`].
     UndefinedEntity {
@@ -441,6 +452,21 @@ impl fmt::Display for XmlError<'_> {
             XmlError::Syntax(e) => e.fmt(f),
             XmlError::UndefinedNamespacePrefix { prefix } => {
                 write!(f, "The prefix \"{prefix}\" is not defined")
+            }
+            XmlError::EmptyNamespaceUri => {
+                f.write_str("a namespace prefix cannot be declared with an empty URI")
+            }
+            XmlError::ReservedNamespacePrefix { prefix: "xml" } => {
+                f.write_str("the prefix \"xml\" cannot be declared with a different URI")
+            }
+            XmlError::ReservedNamespacePrefix { prefix } => {
+                write!(f, "the prefix \"{prefix}\" cannot be declared")
+            }
+            XmlError::ReservedNamespaceUri { uri } => {
+                write!(
+                    f,
+                    "the reserved namespace \"{uri}\" cannot be the default or have another prefix"
+                )
             }
             XmlError::UndefinedEntity { name } => write!(f, "The entity &{name}; is not defined"),
             XmlError::InvalidCharRef => f.write_str("invalid character reference"),

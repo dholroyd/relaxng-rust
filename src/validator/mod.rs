@@ -2282,6 +2282,43 @@ mod tests {
     }
 
     #[test]
+    fn forbidden_namespace_declarations_rejected() {
+        const XML: &str = "http://www.w3.org/XML/1998/namespace";
+        const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
+        let f = Fixture::correct("start = element * { attribute * { text }* }");
+        let xml_uri = format!("Xml(ReservedNamespaceUri {{ uri: {XML:?} }})");
+        let xmlns_uri = format!("Xml(ReservedNamespaceUri {{ uri: {XMLNS:?} }})");
+        let xml_prefix = r#"Xml(ReservedNamespacePrefix { prefix: "xml" })"#;
+        let xmlns_prefix = r#"Xml(ReservedNamespacePrefix { prefix: "xmlns" })"#;
+        for (name, uri, expected) in [
+            ("xmlns:p", "", "Xml(EmptyNamespaceUri)"),
+            ("xmlns:xml", "", xml_prefix),
+            ("xmlns:xml", "urn:x", xml_prefix),
+            ("xmlns:xml", XMLNS, xml_prefix),
+            ("xmlns:xmlns", "urn:x", xmlns_prefix),
+            ("xmlns:xmlns", XMLNS, xmlns_prefix),
+            ("xmlns:p", XML, xml_uri.as_str()),
+            ("xmlns", XML, xml_uri.as_str()),
+            // The URI is compared after expanding references
+            (
+                "xmlns",
+                "&#x68;ttp://www.w3.org/XML/1998/namespace",
+                xml_uri.as_str(),
+            ),
+            ("xmlns:p", XMLNS, xmlns_uri.as_str()),
+            ("xmlns", XMLNS, xmlns_uri.as_str()),
+        ] {
+            let doc = format!("<e {name}='{uri}'/>");
+            let mut v = Case::new(&f.schema);
+            let err = v.validate_all(doc.as_bytes()).unwrap_err().remove(0);
+            assert_eq!(err.kind, expected, "{doc}");
+            assert_eq!(err.span, 3..3 + name.len() as u64, "{doc}");
+        }
+        f.valid("<e xmlns=''/>");
+        f.valid(&format!("<e xmlns:xml='{XML}' xml:lang='en'/>"));
+    }
+
+    #[test]
     fn mismatched_end_tag_rejected() {
         let f = Fixture::correct("start = element a { empty }");
         let mut v = Case::new(&f.schema);

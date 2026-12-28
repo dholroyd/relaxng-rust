@@ -129,7 +129,7 @@ impl DataValues {
 pub fn has_no_values(datatype: &Datatypes) -> bool {
     match datatype {
         Datatypes::Relax(_) => false,
-        Datatypes::Xsd(xsd) => xsd.has_no_values(),
+        Datatypes::Xsd(xsd) => xsd.empty_facets().is_some(),
     }
 }
 

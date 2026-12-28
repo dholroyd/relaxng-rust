@@ -243,6 +243,27 @@ fn lint(syntax: Syntax, schema: PathBuf) {
                 let facets = format!("{both}{}", facets.join(" and "));
                 (format!("no {datatype} value satisfies {facets}"), *span)
             }
+            relaxng::model::lint::LintWarning::EndlessRecursion { refs } => {
+                let names: Vec<_> = refs.iter().map(|(name, _)| format!("'{name}'")).collect();
+                let message = match &names[..] {
+                    [init @ .., last] if !init.is_empty() => format!(
+                        "no document can match {} or {last}: they require each other in an endless loop",
+                        init.join(", ")
+                    ),
+                    names => format!(
+                        "no document can match {}: it requires itself in an endless loop",
+                        names.concat()
+                    ),
+                };
+                let warning = refs
+                    .iter()
+                    .fold(Diagnostic::warning(message), |d, (name, span)| {
+                        d.primary(*span, format!("'{name}' required here"))
+                    });
+                reporter.emit(&warning);
+                warning_count += 1;
+                continue;
+            }
         };
         reporter.emit(&Diagnostic::warning(message).at(span));
         warning_count += 1;

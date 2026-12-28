@@ -103,12 +103,7 @@ pub fn generate_pattern(
                 .collect();
 
             let chosen = if feasible.is_empty() {
-                // All branches over budget: pick the cheapest nullable branch, or the cheapest
-                branches
-                    .iter()
-                    .filter(|b| analysis.nullable(b))
-                    .min_by_key(|b| analysis.min_fuel(b))
-                    .or_else(|| branches.iter().min_by_key(|b| analysis.min_fuel(b)))
+                branches.iter().min_by_key(|b| analysis.min_fuel(b))
             } else {
                 u.choose(&feasible).ok().copied()
             };

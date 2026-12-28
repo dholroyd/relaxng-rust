@@ -81,12 +81,7 @@ impl<'a> TapeGen<'a> {
                     .collect();
 
                 if feasible.is_empty() {
-                    // Pick cheapest nullable or cheapest overall
-                    let branch = branches
-                        .iter()
-                        .filter(|b| self.analysis.nullable(b))
-                        .min_by_key(|b| self.analysis.min_fuel(b))
-                        .or_else(|| branches.iter().min_by_key(|b| self.analysis.min_fuel(b)));
+                    let branch = branches.iter().min_by_key(|b| self.analysis.min_fuel(b));
                     return branch
                         .map(|b| self.generate(b, fuel, visiting))
                         .unwrap_or_default();
@@ -202,16 +197,23 @@ impl<'a> TapeGen<'a> {
 
             Pattern::Ref(_, _, pat_ref) => {
                 let ptr = *pat_ref;
-                if visiting.contains(&ptr) || fuel == 0 {
+                if fuel == 0 {
                     return Output::default();
                 }
-                visiting.insert(ptr);
+                let first_visit = visiting.insert(ptr);
                 let result = if let Some(rule) = self.model.get(ptr) {
-                    self.generate(rule.pattern(), fuel.saturating_sub(1), visiting)
+                    let mut fuel = fuel - 1;
+                    if !first_visit {
+                        // Only what the recursion requires
+                        fuel = fuel.min(self.analysis.min_fuel(rule.pattern()));
+                    }
+                    self.generate(rule.pattern(), fuel, visiting)
                 } else {
                     Output::default()
                 };
-                visiting.remove(&ptr);
+                if first_visit {
+                    visiting.remove(&ptr);
+                }
                 result
             }
         }
@@ -228,9 +230,15 @@ impl<'a> TapeGen<'a> {
             Pattern::DatatypeValue { datatype, .. } => generate_datatype_value(datatype),
             Pattern::DatatypeName { datatype, .. } => generate_datatype_det(datatype, self.pos),
             Pattern::Choice(branches, _) => {
-                let n = branches.len();
-                let idx = self.next_decision(0) % n;
-                self.text_value(&branches[idx], fuel, visiting)
+                let feasible: Vec<&Pattern> = branches
+                    .iter()
+                    .filter(|b| self.analysis.min_fuel(b) <= fuel)
+                    .collect();
+                if feasible.is_empty() {
+                    return String::new();
+                }
+                let idx = self.next_decision(0) % feasible.len();
+                self.text_value(feasible[idx], fuel, visiting)
             }
             Pattern::Optional(p, _) => {
                 let take = self.next_decision(0);

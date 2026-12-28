@@ -329,6 +329,9 @@ fn generate_text_value(
     }
 }
 
+/// Always bound to the prefix `xml`; no other prefix, nor the default namespace, may be bound to it.
+const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
+
 /// Serialize the generated output to a well-formed XML document string.
 ///
 /// When `pretty` is `true` the output is indented with two-space indentation.
@@ -347,6 +350,7 @@ pub fn serialize_document(output: &Output, pretty: bool) -> String {
             XmlContent::Element(e) => Some(e.namespace_uri.as_str()),
             _ => None,
         })
+        .filter(|ns| *ns != XML_NAMESPACE)
         .unwrap_or("");
     let mut prefixed: Vec<&str> = Vec::new();
     for child in &output.children {
@@ -354,6 +358,7 @@ pub fn serialize_document(output: &Output, pretty: bool) -> String {
     }
     prefixed.sort();
     prefixed.dedup();
+    prefixed.retain(|ns| *ns != XML_NAMESPACE);
     let namespaces = Namespaces {
         root: root_ns,
         prefixed,
@@ -385,6 +390,9 @@ struct Namespaces<'a> {
 
 impl Namespaces<'_> {
     fn prefixed_name(&self, local: &str, ns: &str) -> String {
+        if ns == XML_NAMESPACE {
+            return format!("xml:{local}");
+        }
         match self.prefixed.binary_search(&ns) {
             Ok(i) => format!("ns{i}:{local}"),
             Err(_) => local.to_string(),

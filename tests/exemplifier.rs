@@ -11,6 +11,10 @@ fn compile(rnc: &str) -> Model {
 }
 
 fn assert_valid(model: &Model, doc: &str) {
+    // Unlike our validator, this rejects other prefixes being bound to the `xml` namespace
+    if let Err(e) = roxmltree::Document::parse(doc) {
+        panic!("not well-formed: {e}\ndoc:\n{doc}");
+    }
     let mut errors = vec![];
     let schema = Schema::new(model).expect("compile validator");
     let mut v = Validator::new(&schema);
@@ -237,6 +241,18 @@ fn ns_name_except_names() {
             attribute x:a { text },
             attribute x:* - (x:a | x:foo | x:bar | x:baz) { text }+,
             element x:* - x:root { empty }
+        }"#,
+    );
+}
+
+#[test]
+fn xml_namespace_attributes() {
+    assert_all_valid(
+        r#"namespace x = "urn:x"
+        start = element x:root {
+            attribute xml:lang { text },
+            attribute x:k { text },
+            element a { attribute xml:* { text }+ }
         }"#,
     );
 }

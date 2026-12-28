@@ -762,25 +762,12 @@ fn is_xml_char(c: u32) -> bool {
 // Checks that bytes found at span are UTF-8, and only legal XML characters.
 // Combining the UTF-8 and xml-char checks into one loop is faster than std::str::from_utf8() +
 // a separate xml-char check.
-fn check_utf8_chars<E>(bytes: &[u8], span: Span, within: Construct) -> Result<&str, Failure<E>> {
-    const OK: u8 = 0;
-    const ILLEGAL: u8 = 1;
-    const MULTI: u8 = 2;
-    static CLASS: [u8; 256] = {
-        let mut t = [OK; 256];
-        let mut b = 0;
-        while b < 256 {
-            t[b] = if b >= 0x80 {
-                MULTI
-            } else if b < 0x20 && !matches!(b as u8, b'\t' | b'\n' | b'\r') {
-                ILLEGAL
-            } else {
-                OK
-            };
-            b += 1;
-        }
-        t
-    };
+// Also report whether literal XML whitespace needs normalising, to avoid a second scan.
+fn check_utf8_chars<E>(
+    bytes: &[u8],
+    span: Span,
+    within: Construct,
+) -> Result<(&str, bool), Failure<E>> {
     let invalid_utf8 = || Failure::Infoset(Error::xml(span, XmlError::InvalidUtf8 { within }));
     let illegal = |i: usize, code_point: u32, len: u64| {
         let start = span.start + i as u64;
@@ -791,12 +778,17 @@ fn check_utf8_chars<E>(bytes: &[u8], span: Span, within: Construct) -> Result<&s
     };
     let cont = |i: usize| bytes.get(i).is_some_and(|&b| b & 0xC0 == 0x80);
     let n = bytes.len();
+    let mut normalise = false;
     let mut i = 0;
     while i < n {
         let b = bytes[i];
-        match CLASS[b as usize] {
-            OK => i += 1,
-            ILLEGAL => return Err(illegal(i, u32::from(b), 1)),
+        match b {
+            0x20..=0x7F => i += 1,
+            b'\t' | b'\n' | b'\r' => {
+                normalise |= b == b'\r' || within == Construct::AttributeValue;
+                i += 1;
+            }
+            0..=0x1F => return Err(illegal(i, u32::from(b), 1)),
             _ => {
                 // The same rules as std::str::from_utf8: no overlong forms, surrogates or
                 // code points beyond U+10FFFF
@@ -822,7 +814,7 @@ fn check_utf8_chars<E>(bytes: &[u8], span: Span, within: Construct) -> Result<&s
         }
     }
     // SAFETY: every byte was checked above as valid UTF-8
-    Ok(unsafe { std::str::from_utf8_unchecked(bytes) })
+    Ok((unsafe { std::str::from_utf8_unchecked(bytes) }, normalise))
 }
 
 /// Document state, kept apart from the handler so that events can borrow it while the handler
@@ -939,13 +931,30 @@ impl<'s, 'h, H: Handler> Driver<'s, 'h, H> {
 
     /// Normalise literal text, CDATA and attribute values before expanding references
     /// (XML 1.0 sections 2.11 and 3.3.3). Keep spans in the original input.
+    #[inline(always)]
     fn literal(
         &mut self,
         bytes: &[u8],
-        mut span: Span,
+        span: Span,
         within: Construct,
     ) -> Result<(), Failure<H::Error>> {
-        let mut s = check_utf8_chars(bytes, span, within)?;
+        let (s, normalise) = check_utf8_chars(bytes, span, within)?;
+        let attribute = within == Construct::AttributeValue;
+        if normalise || self.state.after_cr.is_some() {
+            self.normalise_literal(s, span, attribute)
+        } else if attribute {
+            self.state.push_attribute_value(bytes, span)
+        } else {
+            self.text(s, span)
+        }
+    }
+
+    fn normalise_literal(
+        &mut self,
+        mut s: &str,
+        mut span: Span,
+        attribute: bool,
+    ) -> Result<(), Failure<H::Error>> {
         // A buffer boundary can split CRLF. Markup or a reference between the two
         // characters leaves a gap in the offsets, so they stay separate.
         if self.state.after_cr == Some(span.start) {
@@ -954,7 +963,6 @@ impl<'s, 'h, H: Handler> Driver<'s, 'h, H> {
         self.state.after_cr = s.ends_with('\r').then_some(span.end);
 
         // Pass unchanged runs through without allocating a copy of the input.
-        let attribute = within == Construct::AttributeValue;
         loop {
             let next = if attribute {
                 s.find(['\t', '\n', '\r'])

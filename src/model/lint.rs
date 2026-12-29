@@ -1,6 +1,6 @@
 use crate::model::{Model, PatRef, Pattern};
 use crate::source::SourceSpan;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Lint warnings for patterns that are technically valid but likely unintended.
 #[derive(Debug)]
@@ -19,9 +19,15 @@ pub enum LintWarning {
     /// Datatype facets that the spec allows, but which no value satisfies.
     EmptyDatatype {
         datatype: &'static str,
-        min: Option<(&'static str, String)>,
-        max: Option<(&'static str, String)>,
+        /// The names and values of the facets
+        facets: Vec<(&'static str, String)>,
         span: SourceSpan,
+    },
+    /// Definitions that each require the next, and the last requires the first, so that no finite
+    /// document could match them.
+    EndlessRecursion {
+        /// The name of each definition, and where the one before requires it
+        refs: Vec<(String, SourceSpan)>,
     },
 }
 
@@ -30,7 +36,96 @@ pub fn lint_pattern(model: &Model, pat: &Pattern) -> Vec<LintWarning> {
     let mut warnings = Vec::new();
     let mut seen = HashSet::new();
     lint_walk(model, pat, &mut warnings, &mut seen);
+    lint_recursion(model, seen, &mut warnings);
     warnings
+}
+
+fn lint_recursion(model: &Model, refs: HashSet<PatRef>, warnings: &mut Vec<LintWarning>) {
+    let rules: HashMap<PatRef, &Pattern> = refs
+        .into_iter()
+        .filter_map(|r| Some((r, model.get(r)?.pattern())))
+        .collect();
+    let mut endless: HashSet<PatRef> = rules.keys().copied().collect();
+    loop {
+        let finite: Vec<PatRef> = endless
+            .iter()
+            .copied()
+            .filter(|r| endless_ref(rules[r], &endless).is_none())
+            .collect();
+        if finite.is_empty() {
+            break;
+        }
+        for r in finite {
+            endless.remove(&r);
+        }
+    }
+
+    // Following what each requires always leads to a cycle, which is the actual problem
+    let next: HashMap<PatRef, (PatRef, &str, SourceSpan)> = endless
+        .iter()
+        .filter_map(|r| Some((*r, endless_ref(rules[r], &endless)?)))
+        .collect();
+    let mut cycles = Vec::new();
+    let mut visited = HashSet::new();
+    for &start in &endless {
+        let mut path = Vec::new();
+        let mut current = start;
+        while visited.insert(current) {
+            path.push(current);
+            current = next[&current].0;
+        }
+        // Otherwise, this led to a cycle that was already found
+        if let Some(cycle_start) = path.iter().position(|r| *r == current) {
+            let mut refs: Vec<(String, SourceSpan)> = path[cycle_start..]
+                .iter()
+                .map(|r| (next[r].1.to_string(), next[r].2))
+                .collect();
+            let first = (0..refs.len()).min_by_key(|&i| refs[i].1).unwrap_or(0);
+            refs.rotate_left(first);
+            cycles.push(refs);
+        }
+    }
+    cycles.sort_by_key(|refs| refs[0].1);
+    warnings.extend(
+        cycles
+            .into_iter()
+            .map(|refs| LintWarning::EndlessRecursion { refs }),
+    );
+}
+
+/// A reference to one of the `endless` definitions that `pattern` can't match without, if any.
+/// `notAllowed` doesn't count, since schemas use it deliberately to disable things.
+fn endless_ref<'a>(
+    pattern: &'a Pattern,
+    endless: &HashSet<PatRef>,
+) -> Option<(PatRef, &'a str, SourceSpan)> {
+    match pattern {
+        Pattern::Ref(span, name, pat_ref) => {
+            endless
+                .contains(pat_ref)
+                .then_some((*pat_ref, name.as_str(), *span))
+        }
+        Pattern::Group(pats, _) | Pattern::Interleave(pats, _) => {
+            pats.iter().find_map(|p| endless_ref(p, endless))
+        }
+        Pattern::Choice(pats, _) => {
+            let mut refs = pats.iter().map(|p| endless_ref(p, endless));
+            let first = refs.next()??;
+            refs.all(|r| r.is_some()).then_some(first)
+        }
+        Pattern::OneOrMore(p, _)
+        | Pattern::Mixed(p, _)
+        | Pattern::List(p, _)
+        | Pattern::Element(_, p, _, _)
+        | Pattern::Attribute(_, p, _, _) => endless_ref(p, endless),
+        Pattern::Optional(..)
+        | Pattern::ZeroOrMore(..)
+        | Pattern::Empty(_)
+        | Pattern::Text(_)
+        | Pattern::NotAllowed(_)
+        | Pattern::DatatypeValue { .. }
+        | Pattern::DatatypeName { .. } => None,
+    }
 }
 
 fn lint_walk(
@@ -98,12 +193,11 @@ fn lint_walk(
             span,
         } => {
             if let crate::model::datatype::Datatypes::Xsd(xsd) = datatype
-                && let Some(bounds) = xsd.empty_bounds()
+                && let Some(facets) = xsd.empty_facets()
             {
                 warnings.push(LintWarning::EmptyDatatype {
                     datatype: xsd.name(),
-                    min: bounds.min.map(|(name, value)| (name, value.to_string())),
-                    max: bounds.max.map(|(name, value)| (name, value.to_string())),
+                    facets,
                     span: *span,
                 });
             }
@@ -167,7 +261,8 @@ fn check_redundant_wrapping(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::DefineRule;
+    use crate::model::{Compiler, DefineRule, Files, Syntax};
+    use std::path::Path;
 
     fn no_defs() -> Model {
         Model::new(Vec::new(), PatRef(0))
@@ -322,6 +417,108 @@ mod tests {
         let warnings = lint_pattern(&model, &ref_pat);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].is_dead_composite());
+    }
+
+    fn lint(schema: &str) -> Vec<LintWarning> {
+        struct OneFile(String);
+        impl Files for OneFile {
+            fn load(&self, _: &Path) -> std::io::Result<String> {
+                Ok(self.0.clone())
+            }
+        }
+        let mut compiler = Compiler::new(OneFile(schema.to_string()), Syntax::Compact);
+        let model = compiler.compile(Path::new("test.rnc")).unwrap().model;
+        lint_pattern(&model, model.start_rule().pattern())
+    }
+
+    fn empty_facets(datatype: &str) -> Vec<(&'static str, String)> {
+        match lint(&format!("start = element x {{ {datatype} }}")).pop() {
+            Some(LintWarning::EmptyDatatype { facets, .. }) => facets,
+            None => vec![],
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_datatypes() {
+        let facet = |name, value: &str| (name, value.to_string());
+        assert_eq!(
+            empty_facets(r#"xsd:string { pattern = "[a-c-[a-z]]" }"#),
+            [facet("pattern", "[a-c-[a-z]]")]
+        );
+        assert_eq!(
+            empty_facets(r#"xsd:token { pattern = "é{3}" minLength = "4" }"#),
+            [facet("pattern", "é{3}"), facet("minLength", "4")]
+        );
+        assert_eq!(
+            empty_facets(r#"xsd:token { pattern = "a{3,}" minLength = "1" maxLength = "2" }"#),
+            [facet("pattern", "a{3,}"), facet("maxLength", "2")]
+        );
+        assert_eq!(
+            empty_facets(r#"xsd:NCName { pattern = "a|bb" length = "3" }"#),
+            [facet("pattern", "a|bb"), facet("length", "3")]
+        );
+        assert_eq!(
+            empty_facets(r#"xsd:boolean { pattern = "yes|no" }"#),
+            [facet("pattern", "yes|no")]
+        );
+        assert_eq!(
+            empty_facets(r#"xsd:int { minExclusive = "1" maxExclusive = "2" }"#),
+            [facet("minExclusive", "1"), facet("maxExclusive", "2")]
+        );
+    }
+
+    #[test]
+    fn datatypes_with_values() {
+        for datatype in [
+            r#"xsd:token { pattern = "é{3}" length = "3" }"#,
+            r#"xsd:token { pattern = "a*" minLength = "100" }"#,
+            r#"xsd:boolean { pattern = "[01]" }"#,
+            r#"xsd:hexBinary { pattern = "[0-9A-F]{4}" length = "2" }"#,
+        ] {
+            assert_eq!(empty_facets(datatype), []);
+        }
+    }
+
+    fn endless(schema: &str) -> Vec<Vec<String>> {
+        lint(schema)
+            .into_iter()
+            .map(|w| match w {
+                LintWarning::EndlessRecursion { refs } => {
+                    refs.into_iter().map(|(name, _)| name).collect()
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn endless_recursion() {
+        assert_eq!(
+            endless("start = element root { a }  a = element a { text, a }"),
+            [["a"]]
+        );
+        assert_eq!(
+            endless(
+                "start = element root { a? }
+                a = element a { b+ }
+                b = element b { c | a }
+                c = element c { b }"
+            ),
+            [["c", "b"]]
+        );
+    }
+
+    #[test]
+    fn recursion_that_can_end() {
+        for schema in [
+            "start = a  a = element a { a? }",
+            "start = a  a = element a { a* }",
+            "start = a  a = element a { a | b }  b = element b { empty }",
+            "start = element root { a? }  a = element a { notAllowed }",
+        ] {
+            assert_eq!(endless(schema), [] as [Vec<String>; 0], "{schema}");
+        }
     }
 
     #[test]

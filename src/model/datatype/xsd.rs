@@ -930,6 +930,124 @@ impl XsdDatatypes {
         }
     }
 
+    /// The facets, as `(name, value)`, that can be shown to leave this datatype with no values.
+    /// `None` doesn't mean that there are any.
+    pub fn empty_facets(&self) -> Option<Vec<(&'static str, String)>> {
+        use super::Datatype;
+        if let Some(EmptyBounds { min, max }) = self.empty_bounds() {
+            let bounds = [min, max].into_iter().flatten();
+            return Some(bounds.map(|(name, v)| (name, v.to_string())).collect());
+        }
+        let pattern = self.pattern()?;
+        let mut facets = vec![("pattern", pattern.0.clone())];
+        if let XsdDatatypes::Boolean(_) = self {
+            let any_valid = ["true", "false", "1", "0"].iter().any(|v| self.is_valid(v));
+            return (!any_valid).then_some(facets);
+        }
+        let Some((pattern_min, pattern_max)) = super::xsd_regex::match_lengths(&pattern.hir())
+        else {
+            return Some(facets);
+        };
+        // The other datatypes with a length don't measure it in characters
+        let len = self.string_facets()?.len;
+        let (min, max) = len.range();
+        let (name, limit) = match max {
+            Some(max) if pattern_min > max => ("maxLength", max),
+            _ if pattern_max.is_some_and(|max| max < min) => ("minLength", min),
+            _ => return None,
+        };
+        let name = match len {
+            LengthFacet::Length(_) => "length",
+            _ => name,
+        };
+        facets.push((name, limit.to_string()));
+        Some(facets)
+    }
+
+    fn string_facets(&self) -> Option<&StringFacets> {
+        match self {
+            XsdDatatypes::NormalizedString(f)
+            | XsdDatatypes::String(f)
+            | XsdDatatypes::NmToken(f)
+            | XsdDatatypes::NcName(f)
+            | XsdDatatypes::QName(f)
+            | XsdDatatypes::Name(f)
+            | XsdDatatypes::Token(f)
+            | XsdDatatypes::AnyURI(f)
+            | XsdDatatypes::Language(f)
+            | XsdDatatypes::Id(f)
+            | XsdDatatypes::IdRef(f)
+            | XsdDatatypes::Entity(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// The length facet, in whatever unit the datatype measures it in
+    #[cfg(feature = "exemplifier")]
+    pub(crate) fn length(&self) -> LengthFacet {
+        match self {
+            XsdDatatypes::NmTokens(len, _)
+            | XsdDatatypes::HexBinary(len, _)
+            | XsdDatatypes::Base64Binary(len, _)
+            | XsdDatatypes::IdRefs(len, _)
+            | XsdDatatypes::Entities(len, _) => *len,
+            _ => self
+                .string_facets()
+                .map_or(LengthFacet::Unbounded, |f| f.len),
+        }
+    }
+
+    /// The lower and upper bounds, as written in the schema
+    #[cfg(feature = "exemplifier")]
+    pub(crate) fn bounds_text(&self) -> (Option<&str>, Option<&str>) {
+        match self {
+            XsdDatatypes::Byte(f, _) => f.bounds_text(),
+            XsdDatatypes::Short(f, _) => f.bounds_text(),
+            XsdDatatypes::UnsignedByte(f, _) => f.bounds_text(),
+            XsdDatatypes::UnsignedShort(f, _) => f.bounds_text(),
+            XsdDatatypes::Long(f, _) => f.bounds_text(),
+            XsdDatatypes::Int(f, _) => f.bounds_text(),
+            XsdDatatypes::Integer(f, _)
+            | XsdDatatypes::NonPositiveInteger(f, _)
+            | XsdDatatypes::NegativeInteger(f, _) => f.bounds_text(),
+            XsdDatatypes::PositiveInteger(f, _) | XsdDatatypes::NonNegativeInteger(f, _) => {
+                f.bounds_text()
+            }
+            XsdDatatypes::UnsignedInt(f, _) => f.bounds_text(),
+            XsdDatatypes::UnsignedLong(f, _) => f.bounds_text(),
+            XsdDatatypes::Decimal { min_max, .. } => min_max.bounds_text(),
+            XsdDatatypes::Float(f, _) => f.bounds_text(),
+            XsdDatatypes::Double(f, _) => f.bounds_text(),
+            XsdDatatypes::Duration(f, _) => f.bounds_text(),
+            XsdDatatypes::Date(f, _)
+            | XsdDatatypes::Datetime(f, _)
+            | XsdDatatypes::Time(f, _)
+            | XsdDatatypes::GYearMonth(f, _)
+            | XsdDatatypes::GYear(f, _)
+            | XsdDatatypes::GMonthDay(f, _)
+            | XsdDatatypes::GDay(f, _)
+            | XsdDatatypes::GMonth(f, _) => f.bounds_text(),
+            XsdDatatypes::NormalizedString(_)
+            | XsdDatatypes::String(_)
+            | XsdDatatypes::NmTokens(..)
+            | XsdDatatypes::NmToken(_)
+            | XsdDatatypes::NcName(_)
+            | XsdDatatypes::QName(_)
+            | XsdDatatypes::Name(_)
+            | XsdDatatypes::Token(_)
+            | XsdDatatypes::HexBinary(..)
+            | XsdDatatypes::Base64Binary(..)
+            | XsdDatatypes::AnyURI(_)
+            | XsdDatatypes::Language(_)
+            | XsdDatatypes::Boolean(_)
+            | XsdDatatypes::Id(_)
+            | XsdDatatypes::IdRef(_)
+            | XsdDatatypes::IdRefs(..)
+            | XsdDatatypes::Entity(_)
+            | XsdDatatypes::Entities(..) => (None, None),
+        }
+    }
+
     /// The name of the datatype within the XSD datatype library, e.g. `"byte"`
     pub fn name(&self) -> &'static str {
         match self {
@@ -1020,7 +1138,7 @@ impl XsdDatatypes {
         }
     }
 
-    fn pattern(&self) -> Option<&PatternFacet> {
+    pub(crate) fn pattern(&self) -> Option<&PatternFacet> {
         match self {
             XsdDatatypes::NormalizedString(f)
             | XsdDatatypes::String(f)
@@ -1474,6 +1592,17 @@ pub enum LengthFacet {
     Length(usize),
 }
 impl LengthFacet {
+    /// The least length, and the greatest if there is one
+    pub(crate) fn range(&self) -> (usize, Option<usize>) {
+        match *self {
+            LengthFacet::Unbounded => (0, None),
+            LengthFacet::MinLength(min) => (min, None),
+            LengthFacet::MaxLength(max) => (0, Some(max)),
+            LengthFacet::MinMaxLength(min, max) => (min, Some(max)),
+            LengthFacet::Length(len) => (len, Some(len)),
+        }
+    }
+
     /// Checks the length of a string, in characters
     fn check(&self, value: &str) -> Result<(), Violation<'static>> {
         if let LengthFacet::Unbounded = self {
@@ -1786,6 +1915,11 @@ where
         !matches!((&self.min, &self.max), (Min::Unbounded, Max::Unbounded))
     }
 
+    #[cfg(feature = "exemplifier")]
+    fn bounds_text(&self) -> (Option<&str>, Option<&str>) {
+        (self.min_text.as_deref(), self.max_text.as_deref())
+    }
+
     /// The bounds as written, if they are valid but leave no value between them
     fn empty_bounds(&self) -> Option<EmptyBounds<'_>>
     where
@@ -1923,6 +2057,10 @@ impl fmt::Debug for PatternFacet {
 impl PatternFacet {
     fn is_valid(&self, value: &str) -> bool {
         self.1.is_match(value)
+    }
+
+    pub(crate) fn hir(&self) -> regex_syntax::hir::Hir {
+        regex_syntax::parse(self.1.as_str()).expect("already compiled")
     }
 }
 

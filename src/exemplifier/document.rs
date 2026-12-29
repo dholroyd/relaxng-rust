@@ -1,11 +1,10 @@
 use crate::model::{Model, Pattern};
 use arbitrary::Unstructured;
-use std::collections::HashMap;
+use rand::SeedableRng;
+use rand::rngs::SmallRng;
 
 use crate::exemplifier::analysis::Analysis;
-use crate::exemplifier::datatypes::{
-    gen_ncname, gen_short_ascii, generate_datatype, generate_datatype_value,
-};
+use crate::exemplifier::datatypes::{gen_short_ascii, generate_datatype_value};
 use crate::exemplifier::names::{NameContext, Vocabulary, pick_name};
 use crate::xml_whitespace::is_all_xml_whitespace;
 
@@ -92,9 +91,16 @@ pub fn generate_pattern(
 
         Pattern::DatatypeName {
             datatype,
-            except: _,
-            ..
-        } => Output::text(generate_datatype(datatype, u)),
+            except,
+            span,
+        } => Output::text(analysis.data_value(
+            model,
+            datatype,
+            except.as_deref(),
+            *span,
+            false,
+            &mut value_rng(u),
+        )),
 
         Pattern::Choice(branches, _) => {
             // Filter to branches feasible within the current fuel budget
@@ -104,12 +110,7 @@ pub fn generate_pattern(
                 .collect();
 
             let chosen = if feasible.is_empty() {
-                // All branches over budget: pick the cheapest nullable branch, or the cheapest
-                branches
-                    .iter()
-                    .filter(|b| analysis.nullable(b))
-                    .min_by_key(|b| analysis.min_fuel(b))
-                    .or_else(|| branches.iter().min_by_key(|b| analysis.min_fuel(b)))
+                branches.iter().min_by_key(|b| analysis.min_fuel(b))
             } else {
                 u.choose(&feasible).ok().copied()
             };
@@ -236,11 +237,12 @@ pub fn generate_pattern(
         Pattern::Attribute(nc, p, _, _) => {
             let (local_name, namespace_uri) = pick_name(nc, u, vocab, NameContext::Attribute)
                 .unwrap_or_else(|_| ("attr".to_string(), String::new()));
-            let value = generate_text_value(model, p, u, fuel, analysis);
+            let mut value = Vec::new();
+            generate_text(model, p, u, fuel, analysis, false, &mut value);
             Output::attr(XmlAttr {
                 namespace_uri,
                 local_name,
-                value,
+                value: value.join(" "),
             })
         }
 
@@ -256,9 +258,9 @@ pub fn generate_pattern(
         }
 
         Pattern::List(p, _) => {
-            // The content of p should produce text; join multiple items with spaces
-            let inner = generate_text_value(model, p, u, fuel, analysis);
-            Output::text(inner)
+            let mut items = Vec::new();
+            generate_text(model, p, u, fuel, analysis, true, &mut items);
+            Output::text(items.join(" "))
         }
 
         Pattern::Ref(_, _, pat_ref) => {
@@ -279,18 +281,36 @@ pub fn generate_pattern(
     }
 }
 
-/// Generate a string value for patterns that appear as attribute values or list content.
-fn generate_text_value(
+/// The bytes might run out, but retries need fresh randomness, so use them only as a seed.
+fn value_rng(u: &mut Unstructured) -> SmallRng {
+    SmallRng::seed_from_u64(u.arbitrary::<u32>().unwrap_or(0).into())
+}
+
+/// Generate the content of an attribute, or the items of a list.
+fn generate_text(
     model: &Model,
     pattern: &Pattern,
     u: &mut Unstructured,
     fuel: usize,
     analysis: &Analysis,
-) -> String {
+    in_list: bool,
+    out: &mut Vec<String>,
+) {
     match pattern {
-        Pattern::Text(_) => gen_short_ascii(u),
-        Pattern::DatatypeValue { datatype, .. } => generate_datatype_value(datatype),
-        Pattern::DatatypeName { datatype, .. } => generate_datatype(datatype, u),
+        Pattern::Text(_) => out.push(gen_short_ascii(u)),
+        Pattern::DatatypeValue { datatype, .. } => out.push(generate_datatype_value(datatype)),
+        Pattern::DatatypeName {
+            datatype,
+            except,
+            span,
+        } => out.push(analysis.data_value(
+            model,
+            datatype,
+            except.as_deref(),
+            *span,
+            in_list,
+            &mut value_rng(u),
+        )),
         Pattern::Choice(branches, _) => {
             let feasible: Vec<&Pattern> = branches
                 .iter()
@@ -301,34 +321,51 @@ fn generate_text_value(
                 .ok()
                 .copied()
                 .or_else(|| branches.first());
-            chosen
-                .map(|b| generate_text_value(model, b, u, fuel, analysis))
-                .unwrap_or_default()
+            if let Some(branch) = chosen {
+                generate_text(model, branch, u, fuel, analysis, in_list, out);
+            }
         }
         Pattern::Optional(p, _) => {
-            let take = u.arbitrary::<bool>().unwrap_or(false);
-            if take {
-                generate_text_value(model, p, u, fuel, analysis)
-            } else {
-                String::new()
+            if analysis.min_fuel(p) <= fuel && u.arbitrary::<bool>().unwrap_or(false) {
+                generate_text(model, p, u, fuel, analysis, in_list, out);
             }
         }
-        Pattern::Group(pats, _) => pats
-            .iter()
-            .map(|p| generate_text_value(model, p, u, fuel, analysis))
-            .collect::<Vec<_>>()
-            .join(""),
+        Pattern::ZeroOrMore(p, _) | Pattern::OneOrMore(p, _) => {
+            let min = usize::from(matches!(pattern, Pattern::OneOrMore(..)));
+            let max = match analysis.min_fuel(p) {
+                min_fuel if min_fuel <= fuel => fuel.clamp(min, 8),
+                _ => min,
+            };
+            for _ in 0..u.int_in_range(min..=max).unwrap_or(min) {
+                generate_text(model, p, u, fuel, analysis, in_list, out);
+            }
+        }
+        Pattern::Group(pats, _) | Pattern::Interleave(pats, _) => {
+            for p in pats {
+                generate_text(model, p, u, fuel, analysis, in_list, out);
+            }
+        }
+        Pattern::Mixed(p, _) => generate_text(model, p, u, fuel, analysis, in_list, out),
+        Pattern::List(p, _) => {
+            let mut items = Vec::new();
+            generate_text(model, p, u, fuel, analysis, true, &mut items);
+            out.push(items.join(" "));
+        }
         Pattern::Ref(_, _, pat_ref) => {
             if let Some(rule) = model.get(*pat_ref) {
-                generate_text_value(model, rule.pattern(), u, fuel.saturating_sub(1), analysis)
-            } else {
-                String::new()
+                let fuel = fuel.saturating_sub(1);
+                generate_text(model, rule.pattern(), u, fuel, analysis, in_list, out);
             }
         }
-        Pattern::Empty(_) => String::new(),
-        _ => gen_ncname(u),
+        Pattern::Empty(_)
+        | Pattern::NotAllowed(_)
+        | Pattern::Element(..)
+        | Pattern::Attribute(..) => {}
     }
 }
+
+/// Always bound to the prefix `xml`; no other prefix, nor the default namespace, may be bound to it.
+pub(crate) const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 
 /// Serialize the generated output to a well-formed XML document string.
 ///
@@ -338,42 +375,41 @@ fn generate_text_value(
 pub fn serialize_document(output: &Output, pretty: bool) -> String {
     let mut buf = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
 
-    // Collect all namespace URIs used anywhere in the tree
-    let mut all_namespaces: Vec<String> = Vec::new();
-    collect_namespaces_output(output, &mut all_namespaces);
-    all_namespaces.sort();
-    all_namespaces.dedup();
-
-    // The root element's namespace is the XML default namespace: it is declared
-    // with xmlns="..." and its elements are written unprefixed.  All other
-    // non-empty namespaces get short nsN prefixes.
-    let default_ns: Option<&str> = output.children.iter().find_map(|c| match c {
-        XmlContent::Element(e) if !e.namespace_uri.is_empty() => Some(e.namespace_uri.as_str()),
-        _ => None,
-    });
-
-    let mut ns_pairs: Vec<(String, String)> = all_namespaces
+    // The root element's namespace is the default namespace, so that its elements are written
+    // unprefixed.  All other non-empty namespaces get short nsN prefixes, as does the root's if
+    // attributes use it, since the default namespace doesn't apply to attributes.
+    let root_ns = output
+        .children
         .iter()
-        .filter(|uri| !uri.is_empty() && Some(uri.as_str()) != default_ns)
-        .enumerate()
-        .map(|(i, uri)| (uri.clone(), format!("ns{}", i)))
-        .collect();
-    ns_pairs.sort_by(|a, b| a.1.cmp(&b.1));
-    let ns_map: HashMap<String, String> = ns_pairs.into_iter().collect();
+        .find_map(|c| match c {
+            XmlContent::Element(e) => Some(e.namespace_uri.as_str()),
+            _ => None,
+        })
+        .filter(|ns| *ns != XML_NAMESPACE)
+        .unwrap_or("");
+    let mut prefixed: Vec<&str> = Vec::new();
+    for child in &output.children {
+        collect_prefixed_namespaces(child, root_ns, &mut prefixed);
+    }
+    prefixed.sort();
+    prefixed.dedup();
+    prefixed.retain(|ns| *ns != XML_NAMESPACE);
+    let namespaces = Namespaces {
+        root: root_ns,
+        prefixed,
+    };
 
     if pretty {
         buf.push('\n');
     }
-    // Serialize root children directly so we can pass default_ns for the
-    // xmlns="..." declaration; recursive content calls never need it.
     for child in &output.children {
         match child {
             XmlContent::Text(t) => buf.push_str(&escape_text(t)),
             XmlContent::Element(elem) => {
                 if pretty {
-                    serialize_element_pretty(elem, &mut buf, &ns_map, true, 0, default_ns);
+                    serialize_element_pretty(elem, &mut buf, &namespaces, None, 0);
                 } else {
-                    serialize_element(elem, &mut buf, &ns_map, true, default_ns);
+                    serialize_element(elem, &mut buf, &namespaces, None);
                 }
             }
         }
@@ -381,97 +417,97 @@ pub fn serialize_document(output: &Output, pretty: bool) -> String {
     buf
 }
 
-fn collect_namespaces_output(output: &Output, acc: &mut Vec<String>) {
-    for attr in &output.attrs {
-        if !attr.namespace_uri.is_empty() {
-            acc.push(attr.namespace_uri.clone());
-        }
-    }
-    for child in &output.children {
-        collect_namespaces_content(child, acc);
-    }
+struct Namespaces<'a> {
+    root: &'a str,
+    /// Namespaces having a prefix, which is `ns` followed by the index
+    prefixed: Vec<&'a str>,
 }
 
-fn collect_namespaces_content(content: &XmlContent, acc: &mut Vec<String>) {
-    match content {
-        XmlContent::Text(_) => {}
-        XmlContent::Element(elem) => {
-            if !elem.namespace_uri.is_empty() {
-                acc.push(elem.namespace_uri.clone());
-            }
-            for attr in &elem.attrs {
-                if !attr.namespace_uri.is_empty() {
-                    acc.push(attr.namespace_uri.clone());
-                }
-            }
-            for child in &elem.children {
-                collect_namespaces_content(child, acc);
-            }
+impl Namespaces<'_> {
+    fn prefixed_name(&self, local: &str, ns: &str) -> String {
+        if ns == XML_NAMESPACE {
+            return format!("xml:{local}");
+        }
+        match self.prefixed.binary_search(&ns) {
+            Ok(i) => format!("ns{i}:{local}"),
+            Err(_) => local.to_string(),
         }
     }
 }
 
-fn qualified_name(local: &str, ns: &str, ns_map: &HashMap<String, String>) -> String {
-    if ns.is_empty() {
-        local.to_string()
-    } else if let Some(prefix) = ns_map.get(ns) {
-        format!("{}:{}", prefix, local)
-    } else {
-        local.to_string()
+fn collect_prefixed_namespaces<'a>(content: &'a XmlContent, root_ns: &str, acc: &mut Vec<&'a str>) {
+    if let XmlContent::Element(elem) = content {
+        if !elem.namespace_uri.is_empty() && elem.namespace_uri != root_ns {
+            acc.push(&elem.namespace_uri);
+        }
+        for attr in &elem.attrs {
+            if !attr.namespace_uri.is_empty() {
+                acc.push(&attr.namespace_uri);
+            }
+        }
+        for child in &elem.children {
+            collect_prefixed_namespaces(child, root_ns, acc);
+        }
     }
 }
 
-fn serialize_content(
-    content: &XmlContent,
+/// Write a start tag, except for the closing `>` or `/>`.
+///
+/// `parent_default` is the default namespace in scope, or `None` for the root element.
+///
+/// Returns the element's qualified name, and the default namespace for its children.
+fn serialize_start_tag<'a>(
+    elem: &'a XmlElement,
     buf: &mut String,
-    ns_map: &HashMap<String, String>,
-    is_root: bool,
-) {
-    match content {
-        XmlContent::Text(t) => buf.push_str(&escape_text(t)),
-        XmlContent::Element(elem) => serialize_element(elem, buf, ns_map, is_root, None),
+    namespaces: &Namespaces,
+    parent_default: Option<&'a str>,
+) -> (String, &'a str) {
+    let ns = elem.namespace_uri.as_str();
+    let inherited = parent_default.unwrap_or("");
+    let (qname, default_ns) = if ns.is_empty() || ns == namespaces.root {
+        (elem.local_name.clone(), ns)
+    } else {
+        (namespaces.prefixed_name(&elem.local_name, ns), inherited)
+    };
+    buf.push('<');
+    buf.push_str(&qname);
+
+    if default_ns != inherited {
+        buf.push_str(&format!(" xmlns=\"{}\"", escape_attr(default_ns)));
     }
+    if parent_default.is_none() {
+        for (i, uri) in namespaces.prefixed.iter().enumerate() {
+            buf.push_str(&format!(" xmlns:ns{i}=\"{}\"", escape_attr(uri)));
+        }
+    }
+
+    for attr in &elem.attrs {
+        buf.push(' ');
+        buf.push_str(&namespaces.prefixed_name(&attr.local_name, &attr.namespace_uri));
+        buf.push_str("=\"");
+        buf.push_str(&escape_attr(&attr.value));
+        buf.push('"');
+    }
+    (qname, default_ns)
 }
 
 fn serialize_element(
     elem: &XmlElement,
     buf: &mut String,
-    ns_map: &HashMap<String, String>,
-    declare_namespaces: bool,
-    default_ns: Option<&str>,
+    namespaces: &Namespaces,
+    parent_default: Option<&str>,
 ) {
-    let qname = qualified_name(&elem.local_name, &elem.namespace_uri, ns_map);
-    buf.push('<');
-    buf.push_str(&qname);
-
-    // On the root element, declare the default namespace and all prefixed namespaces
-    if declare_namespaces {
-        if let Some(dns) = default_ns {
-            buf.push_str(&format!(" xmlns=\"{}\"", escape_attr(dns)));
-        }
-        let mut pairs: Vec<(&String, &String)> = ns_map.iter().collect();
-        pairs.sort_by_key(|(_, prefix)| *prefix);
-        for (uri, prefix) in pairs {
-            buf.push_str(&format!(" xmlns:{}=\"{}\"", prefix, escape_attr(uri)));
-        }
-    }
-
-    // Serialize attributes
-    for attr in &elem.attrs {
-        let attr_qname = qualified_name(&attr.local_name, &attr.namespace_uri, ns_map);
-        buf.push(' ');
-        buf.push_str(&attr_qname);
-        buf.push_str("=\"");
-        buf.push_str(&escape_attr(&attr.value));
-        buf.push('"');
-    }
+    let (qname, default_ns) = serialize_start_tag(elem, buf, namespaces, parent_default);
 
     if elem.children.is_empty() {
         buf.push_str("/>");
     } else {
         buf.push('>');
         for child in &elem.children {
-            serialize_content(child, buf, ns_map, false);
+            match child {
+                XmlContent::Text(t) => buf.push_str(&escape_text(t)),
+                XmlContent::Element(e) => serialize_element(e, buf, namespaces, Some(default_ns)),
+            }
         }
         buf.push_str("</");
         buf.push_str(&qname);
@@ -479,56 +515,16 @@ fn serialize_element(
     }
 }
 
-fn serialize_content_pretty(
-    content: &XmlContent,
-    buf: &mut String,
-    ns_map: &HashMap<String, String>,
-    declare_namespaces: bool,
-    depth: usize,
-) {
-    match content {
-        XmlContent::Text(t) => buf.push_str(&escape_text(t)),
-        XmlContent::Element(elem) => {
-            // Recursive calls never re-declare namespaces, so default_ns is None here.
-            serialize_element_pretty(elem, buf, ns_map, declare_namespaces, depth, None)
-        }
-    }
-}
-
 fn serialize_element_pretty(
     elem: &XmlElement,
     buf: &mut String,
-    ns_map: &HashMap<String, String>,
-    declare_namespaces: bool,
+    namespaces: &Namespaces,
+    parent_default: Option<&str>,
     depth: usize,
-    default_ns: Option<&str>,
 ) {
     let indent = "  ".repeat(depth);
-    let qname = qualified_name(&elem.local_name, &elem.namespace_uri, ns_map);
-
     buf.push_str(&indent);
-    buf.push('<');
-    buf.push_str(&qname);
-
-    if declare_namespaces {
-        if let Some(dns) = default_ns {
-            buf.push_str(&format!(" xmlns=\"{}\"", escape_attr(dns)));
-        }
-        let mut pairs: Vec<(&String, &String)> = ns_map.iter().collect();
-        pairs.sort_by_key(|(_, prefix)| *prefix);
-        for (uri, prefix) in pairs {
-            buf.push_str(&format!(" xmlns:{}=\"{}\"", prefix, escape_attr(uri)));
-        }
-    }
-
-    for attr in &elem.attrs {
-        let attr_qname = qualified_name(&attr.local_name, &attr.namespace_uri, ns_map);
-        buf.push(' ');
-        buf.push_str(&attr_qname);
-        buf.push_str("=\"");
-        buf.push_str(&escape_attr(&attr.value));
-        buf.push('"');
-    }
+    let (qname, default_ns) = serialize_start_tag(elem, buf, namespaces, parent_default);
 
     let has_element_children = elem
         .children
@@ -552,8 +548,8 @@ fn serialize_element_pretty(
                         buf.push('\n');
                     }
                 }
-                XmlContent::Element(_) => {
-                    serialize_content_pretty(child, buf, ns_map, false, depth + 1);
+                XmlContent::Element(e) => {
+                    serialize_element_pretty(e, buf, namespaces, Some(default_ns), depth + 1);
                 }
             }
         }

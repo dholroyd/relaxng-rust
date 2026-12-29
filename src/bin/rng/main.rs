@@ -124,6 +124,7 @@ fn error_sink(xml: &Path) -> impl FnMut(Error<'_>) + '_ {
             .as_ref()
             .is_some_and(|document| diagnostic::emit_document_error(document, &err).is_ok());
         if !shown {
+            let err = reason::escape(&err.to_string());
             eprintln!("Validation error in {xml:?}: {err}");
         }
     }
@@ -231,20 +232,37 @@ fn lint(syntax: Syntax, schema: PathBuf) {
             }
             relaxng::model::lint::LintWarning::EmptyDatatype {
                 datatype,
-                min,
-                max,
+                facets,
                 span,
             } => {
-                let facets = match (min, max) {
-                    (Some((min, min_v)), Some((max, max_v))) => {
-                        format!("both {min} {min_v:?} and {max} {max_v:?}")
-                    }
-                    (Some((name, v)), None) | (None, Some((name, v))) => {
-                        format!("{name} {v:?}")
-                    }
-                    (None, None) => unreachable!("empty bounds name at least one facet"),
-                };
+                let both = if facets.len() > 1 { "both " } else { "" };
+                let facets: Vec<_> = facets
+                    .iter()
+                    .map(|(name, value)| format!("{name} {value:?}"))
+                    .collect();
+                let facets = format!("{both}{}", facets.join(" and "));
                 (format!("no {datatype} value satisfies {facets}"), *span)
+            }
+            relaxng::model::lint::LintWarning::EndlessRecursion { refs } => {
+                let names: Vec<_> = refs.iter().map(|(name, _)| format!("'{name}'")).collect();
+                let message = match &names[..] {
+                    [init @ .., last] if !init.is_empty() => format!(
+                        "no document can match {} or {last}: they require each other in an endless loop",
+                        init.join(", ")
+                    ),
+                    names => format!(
+                        "no document can match {}: it requires itself in an endless loop",
+                        names.concat()
+                    ),
+                };
+                let warning = refs
+                    .iter()
+                    .fold(Diagnostic::warning(message), |d, (name, span)| {
+                        d.primary(*span, format!("'{name}' required here"))
+                    });
+                reporter.emit(&warning);
+                warning_count += 1;
+                continue;
             }
         };
         reporter.emit(&Diagnostic::warning(message).at(span));
@@ -413,8 +431,30 @@ fn example(
         exit(1);
     }
 
-    let result = compile_schema(syntax, &schema);
+    let mut compiler = make_compiler(syntax);
+    let result = match compiler.compile(&schema) {
+        Ok(m) => m,
+        Err(err) => {
+            dump_diagnostic(&compiler, &err);
+            exit(1);
+        }
+    };
     let generator = relaxng::exemplifier::Generator::new(result.model, fuel).pretty(!compact);
+    let reporter = SchemaReporter::new(compiler.sources());
+    for unsatisfied in generator.unsatisfied_datatypes() {
+        let label = if unsatisfied.impossible {
+            "has no valid values"
+        } else {
+            "could not find a valid value"
+        };
+        reporter.emit(
+            &Diagnostic::warning(format!(
+                "examples will be invalid if they require {}",
+                unsatisfied.datatype
+            ))
+            .primary(unsatisfied.span, label),
+        );
+    }
     if let Some(ref dir) = out_dir {
         std::fs::create_dir_all(dir).expect("create dir");
     }

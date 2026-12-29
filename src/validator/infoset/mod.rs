@@ -18,9 +18,12 @@ pub(crate) use name::{Name, NameTable};
 use super::error::{Construct, ErrorKind, Limit, SyntaxError, Unsupported, XmlError};
 use crate::source;
 use crate::xml_whitespace::is_all_xml_whitespace;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use xml_syntax_reader::{Encoding, ParseError, QName, Span, Visitor};
 
 const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
+const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 pub(crate) const MAX_ATTRIBUTES: usize = 256;
 pub(crate) const MAX_ATTRIBUTE_VALUE: usize = 1024 * 1024;
 /// The deepest element nesting accepted.  Each open element adds to the
@@ -518,6 +521,10 @@ struct Attr {
 struct NsDecl {
     prefix: String,
     namespace_uri: String,
+    /// Hash of `namespace_uri`, by `ElementStack::uri_hasher`.
+    uri_hash: u64,
+    /// The declaration of the same prefix that this one hides, restored on pop.
+    hidden: Option<u32>,
 }
 
 /// Per-element metadata on the scope stack.
@@ -547,6 +554,12 @@ struct ElementStack {
     ns_declarations: Vec<NsDecl>,
     /// Index into `ns_declarations` of the default namespace declaration in scope.
     default_ns: Option<u32>,
+    /// Index into `ns_declarations` of the innermost declaration of each prefix.  Uses std's
+    /// hasher for the same reason as `uri_hasher`.
+    ns_index: HashMap<Box<[u8]>, u32>,
+    /// Hashes namespace URIs.  These come from the document, so this is std's hasher rather than
+    /// foldhash, to resist crafted collisions.
+    uri_hasher: RandomState,
 }
 
 impl ElementStack {
@@ -554,6 +567,7 @@ impl ElementStack {
         self.scopes.clear();
         self.names.clear();
         self.ns_declarations.clear();
+        self.ns_index.clear();
         self.default_ns = None;
     }
 
@@ -564,11 +578,7 @@ impl ElementStack {
         if prefix == b"xml" {
             return Some(NsRef::Xml);
         }
-        // Walk declarations in reverse (most recent first)
-        self.ns_declarations
-            .iter()
-            .rposition(|d| d.prefix.as_bytes() == prefix)
-            .map(|i| NsRef::Decl(i as u32))
+        self.ns_index.get(prefix).map(|&i| NsRef::Decl(i))
     }
 
     fn namespace_uri(&self, ns: NsRef) -> Option<&str> {
@@ -577,6 +587,18 @@ impl ElementStack {
             NsRef::Xml => Some(XML_NAMESPACE),
             NsRef::Decl(i) => Some(self.ns_declarations[i as usize].namespace_uri.as_str()),
         }
+    }
+
+    /// Whether `a` and `b` are the same namespace.  URIs are compared in full only if their hashes
+    /// match, so that long URIs with a common prefix are cheap to tell apart.
+    fn same_namespace(&self, a: NsRef, b: NsRef) -> bool {
+        if let (NsRef::Decl(a), NsRef::Decl(b)) = (a, b)
+            && self.ns_declarations[a as usize].uri_hash
+                != self.ns_declarations[b as usize].uri_hash
+        {
+            return false;
+        }
+        self.namespace_uri(a) == self.namespace_uri(b)
     }
 
     fn element_name(&self, index: usize) -> QualifiedName<'_> {
@@ -667,8 +689,16 @@ impl ElementStack {
         let scope = self.scopes.pop().unwrap();
         let names_start = scope.prefix.unwrap_or(scope.local).0;
         self.names.truncate(names_start as usize);
-        if (scope.ns_decl_start as usize) < self.ns_declarations.len() {
-            self.ns_declarations.truncate(scope.ns_decl_start as usize);
+        let ns_start = scope.ns_decl_start as usize;
+        if ns_start < self.ns_declarations.len() {
+            for decl in self.ns_declarations.drain(ns_start..).rev() {
+                match decl.hidden {
+                    Some(i) => *self.ns_index.get_mut(decl.prefix.as_bytes()).unwrap() = i,
+                    None => {
+                        self.ns_index.remove(decl.prefix.as_bytes());
+                    }
+                }
+            }
             self.default_ns = scope.outer_default_ns;
         }
     }
@@ -681,10 +711,7 @@ impl ElementStack {
         prefix_span: Span,
         uri: String,
     ) -> Result<(), Error> {
-        // TODO: reject forbidden declarations: an empty URI for a prefix (xmlns:p=""),
-        //       binding `xml` to any other URI, binding xmlns at all, and binding any
-        //       other prefix (or the default namespace) to the xml/xmlns namespace
-        //       URIs
+        check_namespace_declaration(prefix_bytes, &uri).map_err(|e| Error::xml(prefix_span, e))?;
         let prefix = if prefix_bytes.is_empty() {
             String::new()
         } else {
@@ -699,12 +726,17 @@ impl ElementStack {
                 })?
                 .to_owned()
         };
+        let index = self.ns_declarations.len() as u32;
         if prefix.is_empty() {
-            self.default_ns = Some(self.ns_declarations.len() as u32);
+            self.default_ns = Some(index);
         }
+        let hidden = self.ns_index.insert(prefix.as_bytes().into(), index);
+        let uri_hash = self.uri_hasher.hash_one(uri.as_str());
         self.ns_declarations.push(NsDecl {
             prefix,
             namespace_uri: uri,
+            uri_hash,
+            hidden,
         });
         Ok(())
     }
@@ -717,6 +749,23 @@ impl ElementStack {
 
     fn scope(&self) -> NamespaceScope<'_> {
         NamespaceScope { stack: self }
+    }
+}
+
+/// Applies the constraints of Namespaces in XML 1.0 on what may be declared. `prefix` is empty for
+/// the default namespace.
+fn check_namespace_declaration(prefix: &[u8], uri: &str) -> Result<(), XmlError<'static>> {
+    match (prefix, uri) {
+        (b"xml", XML_NAMESPACE) => Ok(()),
+        (b"xml", _) => Err(XmlError::ReservedNamespacePrefix { prefix: "xml" }),
+        (b"xmlns", _) => Err(XmlError::ReservedNamespacePrefix { prefix: "xmlns" }),
+        (_, XML_NAMESPACE) => Err(XmlError::ReservedNamespaceUri { uri: XML_NAMESPACE }),
+        (_, XMLNS_NAMESPACE) => Err(XmlError::ReservedNamespaceUri {
+            uri: XMLNS_NAMESPACE,
+        }),
+        (b"", _) => Ok(()),
+        (_, "") => Err(XmlError::EmptyNamespaceUri),
+        _ => Ok(()),
     }
 }
 
@@ -965,10 +1014,9 @@ impl<'s, 'h, H: Handler> Driver<'s, 'h, H> {
         // differ (the Attributes Unique constraint of Namespaces in XML)
         for (i, attr) in state.attrs.iter().enumerate() {
             let local = state.arena.get_name(attr.local);
-            let ns = state.stack.namespace_uri(attr.namespace);
             if state.attrs[..i].iter().any(|a| {
                 state.arena.get_name(a.local) == local
-                    && state.stack.namespace_uri(a.namespace) == ns
+                    && state.stack.same_namespace(a.namespace, attr.namespace)
             }) {
                 return Err(Error::xml(attr.name_span, XmlError::DuplicateAttribute).into());
             }

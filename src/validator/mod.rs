@@ -1298,6 +1298,7 @@ mod tests {
         f.valid(r#"<root xmlns:p="urn:other"><v xmlns:p="urn:a">p:x</v></root>"#);
         f.invalid(r#"<root xmlns:p="urn:a"><v xmlns:p="urn:other">p:x</v></root>"#);
         f.invalid(r#"<root xmlns:p="urn:other"><v xmlns:p="urn:a">p:x</v><v>p:x</v></root>"#);
+        f.valid(r#"<root xmlns:p="urn:a"><item xmlns:p="urn:other">p:y</item><v>p:x</v></root>"#);
         // Unprefixed names take the default namespace in scope
         f.valid(r#"<root><v xmlns="urn:a">x</v></root>"#);
         f.invalid(r#"<root><v xmlns="urn:a">x</v><v>x</v></root>"#);
@@ -1980,22 +1981,6 @@ mod tests {
         }
     }
 
-    // A child `e` can match either of two places in its parent, followed by different things,
-    // and nothing after it decides which until the parent's following sibling.  Each open `e`
-    // therefore has two possible continuations, which double at every level unless `choice()`
-    // merges them; without that, the pattern table filled at depth 14.
-    const AMBIGUOUS_RECURSION_SCHEMA: &str = "
-        start = e
-        e = element e { (e, element a { empty }?) | (e, element b { empty }?) | empty }
-    ";
-
-    #[test]
-    fn ambiguous_recursion_does_not_multiply_states() {
-        let depth = super::infoset::MAX_ELEMENT_DEPTH;
-        let doc = nested(depth);
-        assert_matches!(validate_doc(AMBIGUOUS_RECURSION_SCHEMA, &doc), Ok(()));
-    }
-
     #[test]
     fn attribute_value_at_limit_is_allowed() {
         let value = "x".repeat(super::infoset::MAX_ATTRIBUTE_VALUE);
@@ -2196,33 +2181,6 @@ mod tests {
             "<?xml verion=\"1.0\"?>\
             <MPD xmlns=\"urn:foo\" mediaPresentationDuration=\"XPT0H11M58.998S\"></MPD>",
         );
-    }
-
-    #[test]
-    fn blowup() {
-        // https://relaxng.org/jclark/derivative.html#Avoiding_exponential_blowup
-        Fixture::correct(
-            "start = element root { a8 | b8 } \
-            a8 = a7 | b7+ \
-            b8 = b7 | a7+ \
-            a7 = a6 | b6+ \
-            b7 = b6 | a6+ \
-            a6 = a5 | b5+ \
-            b6 = b5 | a5+ \
-            a5 = a4 | b4+ \
-            b5 = b4 | a4+ \
-            a4 = a3 | b3+ \
-            b4 = b3 | a3+ \
-            a3 = a2 | b2+ \
-            b3 = b2 | a2+ \
-            a2 = a1 | b1+ \
-            b2 = b1 | a1+ \
-            a1 = a | b+ \
-            b1 = b | a+ \
-            a = element a { text } \
-            b = element b { text }",
-        )
-        .valid("<root><b/><b/><b/></root>");
     }
 
     #[test]
@@ -2490,6 +2448,43 @@ mod tests {
             .unwrap_err()
             .remove(0);
         assert_eq!(err.kind, "Xml(DuplicateAttribute)");
+    }
+
+    #[test]
+    fn forbidden_namespace_declarations_rejected() {
+        const XML: &str = "http://www.w3.org/XML/1998/namespace";
+        const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
+        let f = Fixture::correct("start = element * { attribute * { text }* }");
+        let xml_uri = format!("Xml(ReservedNamespaceUri {{ uri: {XML:?} }})");
+        let xmlns_uri = format!("Xml(ReservedNamespaceUri {{ uri: {XMLNS:?} }})");
+        let xml_prefix = r#"Xml(ReservedNamespacePrefix { prefix: "xml" })"#;
+        let xmlns_prefix = r#"Xml(ReservedNamespacePrefix { prefix: "xmlns" })"#;
+        for (name, uri, expected) in [
+            ("xmlns:p", "", "Xml(EmptyNamespaceUri)"),
+            ("xmlns:xml", "", xml_prefix),
+            ("xmlns:xml", "urn:x", xml_prefix),
+            ("xmlns:xml", XMLNS, xml_prefix),
+            ("xmlns:xmlns", "urn:x", xmlns_prefix),
+            ("xmlns:xmlns", XMLNS, xmlns_prefix),
+            ("xmlns:p", XML, xml_uri.as_str()),
+            ("xmlns", XML, xml_uri.as_str()),
+            // The URI is compared after expanding references
+            (
+                "xmlns",
+                "&#x68;ttp://www.w3.org/XML/1998/namespace",
+                xml_uri.as_str(),
+            ),
+            ("xmlns:p", XMLNS, xmlns_uri.as_str()),
+            ("xmlns", XMLNS, xmlns_uri.as_str()),
+        ] {
+            let doc = format!("<e {name}='{uri}'/>");
+            let mut v = Case::new(&f.schema);
+            let err = v.validate_all(doc.as_bytes()).unwrap_err().remove(0);
+            assert_eq!(err.kind, expected, "{doc}");
+            assert_eq!(err.span, 3..3 + name.len() as u64, "{doc}");
+        }
+        f.valid("<e xmlns=''/>");
+        f.valid(&format!("<e xmlns:xml='{XML}' xml:lang='en'/>"));
     }
 
     #[test]
@@ -2831,73 +2826,6 @@ mod tests {
             "Schema(NotAllowed(NotAllowed { event: Text, .. }))"
         );
         assert_eq!(err.source, "nope");
-    }
-
-    /// Runs `f` on its own thread, failing if it does not finish within `secs`, so that a
-    /// regression to exponential behaviour fails the test rather than hanging it.
-    fn within_deadline(secs: u64, f: impl FnOnce() + Send + 'static) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            f();
-            let _ = tx.send(());
-        });
-        match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
-            Ok(()) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                panic!("did not finish within {secs}s")
-            }
-            // The worker panicked; its own message has already been printed.
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("worker panicked"),
-        }
-    }
-
-    /// A schema whose pattern is a DAG in which each define is referenced twice by the next,
-    /// so that an unmemoized walk of it visits 2^depth paths.
-    fn doubling_schema(depth: usize) -> String {
-        let mut s = format!("start = element s {{ d{depth} }}\nd0 = element x {{ empty }}?\n");
-        for i in 1..=depth {
-            s.push_str(&format!("d{i} = d{prev}, d{prev}\n", prev = i - 1));
-        }
-        s
-    }
-
-    // https://github.com/dholroyd/relaxng-rust/issues/35
-    #[test]
-    fn whitespace_text_deriv_is_memoized() {
-        within_deadline(10, || {
-            let f = Fixture::correct(&doubling_schema(40));
-            f.valid("<s> \n\t</s>");
-        });
-    }
-
-    // Results that consult a datatype aren't kept across calls, so rely on the per-call memo.
-    // Datatypes can't be grouped (§7.2), so here the sharing is through `except` instead:
-    // each level refers to the one below twice.  Levels alternately match and reject " ".
-    #[test]
-    fn whitespace_text_deriv_through_datatype_is_memoized() {
-        within_deadline(10, || {
-            let depth = 40;
-            let mut schema = format!(
-                "start = element s {{ d{depth} }}\nd0 = xsd:string {{ maxLength = \"4\" }}\n"
-            );
-            for i in 1..=depth {
-                let prev = i - 1;
-                schema.push_str(&format!(
-                    "d{i} = (xsd:string - d{prev}) | (xsd:token - d{prev})\n"
-                ));
-            }
-            Fixture::correct(&schema).valid("<s> </s>");
-        });
-    }
-
-    // Empty content is matched as an empty text node, so takes the same path as whitespace.
-    #[test]
-    fn empty_element_text_deriv_is_memoized() {
-        within_deadline(10, || {
-            let f = Fixture::correct(&doubling_schema(40));
-            f.valid("<s></s>");
-            f.valid("<s/>");
-        });
     }
 
     // The whitespace memo must not conflate different whitespace strings, since a datatype

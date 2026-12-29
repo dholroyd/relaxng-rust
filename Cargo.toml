@@ -24,6 +24,7 @@ nom_locate = "5.0"
 roxmltree = "0.21.1"
 fluent-uri = "0.4.1"
 regex = "1.11.1"
+regex-syntax = "0.8"
 num-bigint = "0.4.6"
 bigdecimal = "0.4.8"
 lazy_static = "1.5.0"
@@ -61,6 +62,10 @@ required-features = ["validator"]
 [[test]]
 name = "diagnostics"
 required-features = ["tool"]
+
+[[test]]
+name = "adversarial"
+required-features = ["validator"]
 
 [[test]]
 name = "exemplifier"

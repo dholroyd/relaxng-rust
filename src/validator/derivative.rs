@@ -422,21 +422,16 @@ impl PatternStore<'_> {
                 let deriv = self.start_att_deriv(inner_pid, name)?;
                 self.apply_after(self.patt(deriv), |pat, s| s.repeat_rest(pat, inner_pid))?
             }
-            Pat::Interleave(pid1, pid2, _) => {
+            // Attributes may appear in any order, so unlike start_tag_open_deriv we always try both
+            // operands of a group.
+            Pat::Interleave(pid1, pid2, _) | Pat::Group(pid1, pid2, _) => {
                 let d1 = self.start_att_deriv(pid1, name)?;
-                let c1 = self.apply_after(self.patt(d1), |pat, s| s.interleave(pat, pid2))?;
+                let c1 =
+                    self.apply_after(self.patt(d1), |pat, s| s.with_operands(current, pat, pid2))?;
                 let d2 = self.start_att_deriv(pid2, name)?;
-                let c2 = self.apply_after(self.patt(d2), |pat, s| s.interleave(pid1, pat))?;
+                let c2 =
+                    self.apply_after(self.patt(d2), |pat, s| s.with_operands(current, pid1, pat))?;
                 self.choice(c1, c2)?
-            }
-            Pat::Group(pid1, pid2, _) => {
-                // Attributes may appear in any order, so unlike start_tag_open_deriv
-                // we always try both branches unconditionally.
-                let d1 = self.start_att_deriv(pid1, name)?;
-                let x = self.apply_after(self.patt(d1), |pat, s| s.group(pat, pid2))?;
-                let d2 = self.start_att_deriv(pid2, name)?;
-                let y = self.apply_after(self.patt(d2), |pat, s| s.group(pid1, pat))?;
-                self.choice(x, y)?
             }
             Pat::Attribute(nc, val_pat) => {
                 if self.name_matcher(nc).matches(name) {
@@ -525,6 +520,15 @@ impl PatternStore<'_> {
         }
     }
 
+    /// The group or interleave `pat`, with its operands replaced.
+    fn with_operands(&self, pat: Pat, left: PatId, right: PatId) -> Result<PatId, Overflow> {
+        match pat {
+            Pat::Group(..) => self.group(left, right),
+            Pat::Interleave(..) => self.interleave(left, right),
+            _ => unreachable!("{pat:?} is not a group or interleave"),
+        }
+    }
+
     /// See [`Self::force_start_tag_close_deriv`] for the error-recovery counterpart of this
     /// function — keep the `Attribute` arm of the two in sync; every other arm must stay
     /// structurally identical.
@@ -549,15 +553,10 @@ impl PatternStore<'_> {
                 let c2 = self.start_tag_close_deriv(p2)?;
                 self.choice(c1, c2)?
             }
-            Pat::Group(p1, p2, _) => {
+            Pat::Group(p1, p2, _) | Pat::Interleave(p1, p2, _) => {
                 let c1 = self.start_tag_close_deriv(p1)?;
                 let c2 = self.start_tag_close_deriv(p2)?;
-                self.group(c1, c2)?
-            }
-            Pat::Interleave(p1, p2, _) => {
-                let c1 = self.start_tag_close_deriv(p1)?;
-                let c2 = self.start_tag_close_deriv(p2)?;
-                self.interleave(c1, c2)?
+                self.with_operands(pat, c1, c2)?
             }
             Pat::OneOrMore(p, _) => {
                 let o = self.start_tag_close_deriv(p)?;
@@ -612,15 +611,10 @@ impl PatternStore<'_> {
                 let c2 = self.force_start_tag_close_deriv_memo(p2, memo)?;
                 self.choice(c1, c2)?
             }
-            Pat::Group(p1, p2, _) => {
+            Pat::Group(p1, p2, _) | Pat::Interleave(p1, p2, _) => {
                 let c1 = self.force_start_tag_close_deriv_memo(p1, memo)?;
                 let c2 = self.force_start_tag_close_deriv_memo(p2, memo)?;
-                self.group(c1, c2)?
-            }
-            Pat::Interleave(p1, p2, _) => {
-                let c1 = self.force_start_tag_close_deriv_memo(p1, memo)?;
-                let c2 = self.force_start_tag_close_deriv_memo(p2, memo)?;
-                self.interleave(c1, c2)?
+                self.with_operands(pat, c1, c2)?
             }
             Pat::OneOrMore(p, _) => {
                 let o = self.force_start_tag_close_deriv_memo(p, memo)?;
@@ -707,7 +701,7 @@ impl PatternStore<'_> {
             }
             Pat::After(p1, p2, _) => {
                 if self.patt(p1).is_nullable() {
-                    p2
+                    self.merge_exposed(p2)?
                 } else {
                     self.not_allowed()
                 }
@@ -734,7 +728,7 @@ impl PatternStore<'_> {
                 let c2 = self.force_end_tag_deriv(p2)?;
                 self.choice(c1, c2)?
             }
-            Pat::After(_, p2, _) => p2,
+            Pat::After(_, p2, _) => self.merge_exposed(p2)?,
             _ => self.not_allowed(),
         })
     }

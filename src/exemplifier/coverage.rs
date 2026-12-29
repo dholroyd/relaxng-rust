@@ -7,12 +7,14 @@
 //! decision is forced, and all other decisions use the minimum-cost default.
 
 use crate::model::{Model, PatRef, Pattern};
+use rand::SeedableRng;
+use rand::rngs::SmallRng;
 use std::collections::HashSet;
 
 use crate::exemplifier::analysis::Analysis;
 use crate::exemplifier::datatypes::generate_datatype_value;
 use crate::exemplifier::document::{Output, XmlAttr, XmlElement};
-use crate::exemplifier::names::{NameContext, Vocabulary};
+use crate::exemplifier::names::{NameContext, Vocabulary, invent_name, vocab_candidates};
 
 /// A generator that follows a pre-determined sequence of branch choices,
 /// using minimum-cost defaults for any decisions not in the tape.
@@ -68,8 +70,10 @@ impl<'a> TapeGen<'a> {
             Pattern::DatatypeValue { datatype, .. } => {
                 Output::text(generate_datatype_value(datatype))
             }
-            Pattern::DatatypeName { datatype, .. } => {
-                Output::text(generate_datatype_det(datatype, self.pos))
+            Pattern::DatatypeName { .. } => {
+                let mut value = Vec::new();
+                self.text(pattern, fuel, visiting, false, &mut value);
+                Output::text(value.concat())
             }
 
             Pattern::Choice(branches, _) => {
@@ -81,12 +85,7 @@ impl<'a> TapeGen<'a> {
                     .collect();
 
                 if feasible.is_empty() {
-                    // Pick cheapest nullable or cheapest overall
-                    let branch = branches
-                        .iter()
-                        .filter(|b| self.analysis.nullable(b))
-                        .min_by_key(|b| self.analysis.min_fuel(b))
-                        .or_else(|| branches.iter().min_by_key(|b| self.analysis.min_fuel(b)));
+                    let branch = branches.iter().min_by_key(|b| self.analysis.min_fuel(b));
                     return branch
                         .map(|b| self.generate(b, fuel, visiting))
                         .unwrap_or_default();
@@ -185,82 +184,121 @@ impl<'a> TapeGen<'a> {
             Pattern::Attribute(nc, p, _, _) => {
                 let (local_name, namespace_uri) =
                     pick_name_det(nc, self.pos, self.vocab, NameContext::Attribute);
-                let value = self.text_value(p, fuel, visiting);
+                let mut value = Vec::new();
+                self.text(p, fuel, visiting, false, &mut value);
                 Output::attr(XmlAttr {
                     namespace_uri,
                     local_name,
-                    value,
+                    value: value.join(" "),
                 })
             }
 
             Pattern::Mixed(p, _) => self.generate(p, fuel, visiting),
 
             Pattern::List(p, _) => {
-                let v = self.text_value(p, fuel, visiting);
-                Output::text(v)
+                let mut items = Vec::new();
+                self.text(p, fuel, visiting, true, &mut items);
+                Output::text(items.join(" "))
             }
 
             Pattern::Ref(_, _, pat_ref) => {
                 let ptr = *pat_ref;
-                if visiting.contains(&ptr) || fuel == 0 {
+                if fuel == 0 {
                     return Output::default();
                 }
-                visiting.insert(ptr);
+                let first_visit = visiting.insert(ptr);
                 let result = if let Some(rule) = self.model.get(ptr) {
-                    self.generate(rule.pattern(), fuel.saturating_sub(1), visiting)
+                    let mut fuel = fuel - 1;
+                    if !first_visit {
+                        // Only what the recursion requires
+                        fuel = fuel.min(self.analysis.min_fuel(rule.pattern()));
+                    }
+                    self.generate(rule.pattern(), fuel, visiting)
                 } else {
                     Output::default()
                 };
-                visiting.remove(&ptr);
+                if first_visit {
+                    visiting.remove(&ptr);
+                }
                 result
             }
         }
     }
 
-    fn text_value(
+    /// Generate the content of an attribute, or the items of a list.
+    fn text(
         &mut self,
         pattern: &Pattern,
         fuel: usize,
         visiting: &mut HashSet<PatRef>,
-    ) -> String {
+        in_list: bool,
+        out: &mut Vec<String>,
+    ) {
         match pattern {
-            Pattern::Text(_) => gen_short_ascii_det(self.pos),
-            Pattern::DatatypeValue { datatype, .. } => generate_datatype_value(datatype),
-            Pattern::DatatypeName { datatype, .. } => generate_datatype_det(datatype, self.pos),
+            Pattern::Text(_) => out.push(gen_short_ascii_det(self.pos)),
+            Pattern::DatatypeValue { datatype, .. } => out.push(generate_datatype_value(datatype)),
+            Pattern::DatatypeName {
+                datatype,
+                except,
+                span,
+            } => out.push(self.analysis.data_value(
+                self.model,
+                datatype,
+                except.as_deref(),
+                *span,
+                in_list,
+                &mut SmallRng::seed_from_u64(self.pos as u64),
+            )),
             Pattern::Choice(branches, _) => {
-                let n = branches.len();
-                let idx = self.next_decision(0) % n;
-                self.text_value(&branches[idx], fuel, visiting)
+                let feasible: Vec<&Pattern> = branches
+                    .iter()
+                    .filter(|b| self.analysis.min_fuel(b) <= fuel)
+                    .collect();
+                if !feasible.is_empty() {
+                    let idx = self.next_decision(0) % feasible.len();
+                    self.text(feasible[idx], fuel, visiting, in_list, out);
+                }
             }
             Pattern::Optional(p, _) => {
-                let take = self.next_decision(0);
-                if take != 0 {
-                    self.text_value(p, fuel, visiting)
-                } else {
-                    String::new()
+                if self.analysis.min_fuel(p) <= fuel && self.next_decision(0) != 0 {
+                    self.text(p, fuel, visiting, in_list, out);
                 }
             }
-            Pattern::Group(pats, _) => pats
-                .iter()
-                .map(|p| self.text_value(p, fuel, visiting))
-                .collect::<Vec<_>>()
-                .join(""),
+            Pattern::ZeroOrMore(p, _) | Pattern::OneOrMore(p, _) => {
+                let min = usize::from(matches!(pattern, Pattern::OneOrMore(..)));
+                let max = match self.analysis.min_fuel(p) {
+                    min_fuel if min_fuel <= fuel => fuel.clamp(min, 4),
+                    _ => min,
+                };
+                for _ in 0..min + self.next_decision(0) % (max - min + 1) {
+                    self.text(p, fuel, visiting, in_list, out);
+                }
+            }
+            Pattern::Group(pats, _) | Pattern::Interleave(pats, _) => {
+                for p in pats {
+                    self.text(p, fuel, visiting, in_list, out);
+                }
+            }
+            Pattern::Mixed(p, _) => self.text(p, fuel, visiting, in_list, out),
+            Pattern::List(p, _) => {
+                let mut items = Vec::new();
+                self.text(p, fuel, visiting, true, &mut items);
+                out.push(items.join(" "));
+            }
             Pattern::Ref(_, _, pat_ref) => {
                 let ptr = *pat_ref;
-                if visiting.contains(&ptr) || fuel == 0 {
-                    return String::new();
+                if fuel == 0 || !visiting.insert(ptr) {
+                    return;
                 }
-                visiting.insert(ptr);
-                let result = if let Some(rule) = self.model.get(ptr) {
-                    self.text_value(rule.pattern(), fuel.saturating_sub(1), visiting)
-                } else {
-                    String::new()
-                };
+                if let Some(rule) = self.model.get(ptr) {
+                    self.text(rule.pattern(), fuel - 1, visiting, in_list, out);
+                }
                 visiting.remove(&ptr);
-                result
             }
-            Pattern::Empty(_) => String::new(),
-            _ => gen_ncname_det(self.pos),
+            Pattern::Empty(_)
+            | Pattern::NotAllowed(_)
+            | Pattern::Element(..)
+            | Pattern::Attribute(..) => {}
         }
     }
 }
@@ -390,28 +428,6 @@ fn gen_ncname_det(idx: usize) -> String {
     names[idx % names.len()].to_string()
 }
 
-/// Deterministic datatype value generation based on a seed index.
-fn generate_datatype_det(dt: &crate::model::datatype::Datatypes, idx: usize) -> String {
-    use crate::model::datatype::xsd::XsdDatatypes;
-    use crate::model::datatype::{Datatypes, relax::BuiltinDatatype};
-    match dt {
-        Datatypes::Relax(BuiltinDatatype::String | BuiltinDatatype::Token) => {
-            gen_short_ascii_det(idx)
-        }
-        Datatypes::Xsd(xsd) => match xsd {
-            XsdDatatypes::Boolean(_) => if idx % 2 == 0 { "true" } else { "false" }.to_string(),
-            XsdDatatypes::Integer(_, _) | XsdDatatypes::Long(_, _) | XsdDatatypes::Int(_, _) => {
-                idx.to_string()
-            }
-            XsdDatatypes::Date(..) => "2024-01-01".to_string(),
-            XsdDatatypes::Datetime(..) => "2024-01-01T00:00:00".to_string(),
-            XsdDatatypes::AnyURI(_) => "http://example.com".to_string(),
-            XsdDatatypes::Language(_) => "en".to_string(),
-            _ => gen_ncname_det(idx),
-        },
-    }
-}
-
 /// Deterministic name picking: prefers schema-native vocabulary for wildcards.
 fn pick_name_det(
     nc: &crate::model::NameClass,
@@ -420,29 +436,23 @@ fn pick_name_det(
     ctx: NameContext,
 ) -> (String, String) {
     use crate::model::NameClass;
-    let pool = match ctx {
-        NameContext::Element => &vocab.element_names,
-        NameContext::Attribute => &vocab.attr_names,
-    };
     match nc {
         NameClass::Named {
             namespace_uri,
             name,
         } => (name.clone(), namespace_uri.clone()),
-        NameClass::NsName { namespace_uri, .. } => {
-            let candidates: Vec<&(String, String)> =
-                pool.iter().filter(|(_, ns)| ns == namespace_uri).collect();
+        NameClass::NsName { .. } | NameClass::AnyName { .. } => {
+            let candidates = vocab_candidates(nc, vocab, ctx);
             if !candidates.is_empty() {
                 return candidates[idx % candidates.len()].clone();
             }
-            (gen_ncname_det(idx), namespace_uri.clone())
-        }
-        NameClass::AnyName { .. } => {
-            if !pool.is_empty() {
-                return pool[idx % pool.len()].clone();
-            }
-            let names = ["elem", "item", "node", "value"];
-            (names[idx % names.len()].to_string(), String::new())
+            let local = if let NameClass::NsName { .. } = nc {
+                gen_ncname_det(idx)
+            } else {
+                let names = ["elem", "item", "node", "value"];
+                names[idx % names.len()].to_string()
+            };
+            invent_name(nc, &local)
         }
         NameClass::Alt { a, .. } => pick_name_det(a, idx, vocab, ctx),
     }

@@ -1860,8 +1860,8 @@ mod tests {
     #[test]
     fn compacting_is_not_repeated_for_little_gain() {
         let f = Fixture::correct("start = element e { text }");
-        let v = Validator::new(&f.schema);
-        let store = &v.engine.store;
+        let mut v = Validator::new(&f.schema);
+        let store = &mut v.engine.store;
         // A position that needs nearly the whole table
         let mut position = f.schema.start();
         for _ in 0..60_000 {

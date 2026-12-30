@@ -399,8 +399,8 @@ impl PatternStore<'_> {
     }
 
     /// Whether to [`compact`](Self::compact) the pattern table at the next opportunity.
-    pub(crate) fn needs_compacting(&self) -> bool {
-        let inner = self.inner.borrow();
+    pub(crate) fn needs_compacting(&mut self) -> bool {
+        let inner = self.inner.get_mut();
         inner.patterns.len() >= inner.compact_at
     }
 

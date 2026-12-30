@@ -410,6 +410,7 @@ impl PatternStore<'_> {
     ///
     /// Validation usually moves on from nearly all the patterns it derives, so this tends to leave
     /// little more than the compiled schema.
+    #[cold]
     pub(crate) fn compact(&self, position: PatId) -> PatId {
         let compiled = self.compiled.len();
         let inner = &mut *self.inner.borrow_mut();

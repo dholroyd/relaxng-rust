@@ -694,25 +694,12 @@ fn is_xml_char(c: u32) -> bool {
 // Checks that bytes found at span are UTF-8, and only legal XML characters.
 // Combining the UTF-8 and xml-char checks into one loop is faster than std::str::from_utf8() +
 // a separate xml-char check.
-fn check_utf8_chars<E>(bytes: &[u8], span: Span, within: Construct) -> Result<&str, Failure<E>> {
-    const OK: u8 = 0;
-    const ILLEGAL: u8 = 1;
-    const MULTI: u8 = 2;
-    static CLASS: [u8; 256] = {
-        let mut t = [OK; 256];
-        let mut b = 0;
-        while b < 256 {
-            t[b] = if b >= 0x80 {
-                MULTI
-            } else if b < 0x20 && !matches!(b as u8, b'\t' | b'\n' | b'\r') {
-                ILLEGAL
-            } else {
-                OK
-            };
-            b += 1;
-        }
-        t
-    };
+// Also report whether literal XML whitespace needs normalising, to avoid a second scan.
+fn check_utf8_chars<E>(
+    bytes: &[u8],
+    span: Span,
+    within: Construct,
+) -> Result<(&str, bool), Failure<E>> {
     let invalid_utf8 = || Failure::Infoset(Error::xml(span, XmlError::InvalidUtf8 { within }));
     let illegal = |i: usize, code_point: u32, len: u64| {
         let start = span.start + i as u64;
@@ -723,12 +710,17 @@ fn check_utf8_chars<E>(bytes: &[u8], span: Span, within: Construct) -> Result<&s
     };
     let cont = |i: usize| bytes.get(i).is_some_and(|&b| b & 0xC0 == 0x80);
     let n = bytes.len();
+    let mut normalise = false;
     let mut i = 0;
     while i < n {
         let b = bytes[i];
-        match CLASS[b as usize] {
-            OK => i += 1,
-            ILLEGAL => return Err(illegal(i, u32::from(b), 1)),
+        match b {
+            0x20..=0x7F => i += 1,
+            b'\t' | b'\n' | b'\r' => {
+                normalise |= b == b'\r' || within == Construct::AttributeValue;
+                i += 1;
+            }
+            0..=0x1F => return Err(illegal(i, u32::from(b), 1)),
             _ => {
                 // The same rules as std::str::from_utf8: no overlong forms, surrogates or
                 // code points beyond U+10FFFF
@@ -754,7 +746,7 @@ fn check_utf8_chars<E>(bytes: &[u8], span: Span, within: Construct) -> Result<&s
         }
     }
     // SAFETY: every byte was checked above as valid UTF-8
-    Ok(unsafe { std::str::from_utf8_unchecked(bytes) })
+    Ok((unsafe { std::str::from_utf8_unchecked(bytes) }, normalise))
 }
 
 /// Document state, kept apart from the handler so that events can borrow it while the handler
@@ -770,6 +762,8 @@ struct State {
     current_attr_name_span: Span,
     current_attr_value_start: u32,
     current_attr_value_span_start: Option<u64>,
+    /// Offset immediately after a literal CR at the end of the last piece.
+    after_cr: Option<u64>,
     /// Whether text has been passed to the handler since the last `end_text`.
     in_text: bool,
     /// Whether the root element has been closed.
@@ -793,6 +787,7 @@ impl State {
             current_attr_name_span: Span::new(0, 0),
             current_attr_value_start: 0,
             current_attr_value_span_start: None,
+            after_cr: None,
             in_text: false,
             root_closed: false,
             doc_start: 0,
@@ -806,6 +801,7 @@ impl State {
         self.stack.clear();
         self.arena.clear();
         self.attrs.clear();
+        self.after_cr = None;
         self.in_text = false;
         self.root_closed = false;
         self.doc_start = 0;
@@ -865,16 +861,67 @@ impl<'s, 'h, H: Handler> Driver<'s, 'h, H> {
             .map_err(Failure::Handler)
     }
 
-    /// Checks that `bytes` are UTF-8 holding only legal XML characters, and passes them on as
-    /// text.
-    fn text_bytes(
+    /// Normalise literal text, CDATA and attribute values before expanding references
+    /// (XML 1.0 sections 2.11 and 3.3.3). Keep spans in the original input.
+    #[inline(always)]
+    fn literal(
         &mut self,
         bytes: &[u8],
         span: Span,
         within: Construct,
     ) -> Result<(), Failure<H::Error>> {
-        let s = check_utf8_chars(bytes, span, within)?;
-        self.text(s, span)
+        let (s, normalise) = check_utf8_chars(bytes, span, within)?;
+        let attribute = within == Construct::AttributeValue;
+        if normalise || self.state.after_cr.is_some() {
+            self.normalise_literal(s, span, attribute)
+        } else if attribute {
+            self.state.push_attribute_value(bytes, span)
+        } else {
+            self.text(s, span)
+        }
+    }
+
+    fn normalise_literal(
+        &mut self,
+        mut s: &str,
+        mut span: Span,
+        attribute: bool,
+    ) -> Result<(), Failure<H::Error>> {
+        // A buffer boundary can split CRLF. Markup or a reference between the two
+        // characters leaves a gap in the offsets, so they stay separate.
+        if self.state.after_cr == Some(span.start) {
+            s = s.strip_prefix('\n').unwrap_or(s);
+        }
+        self.state.after_cr = s.ends_with('\r').then_some(span.end);
+
+        // Pass unchanged runs through without allocating a copy of the input.
+        loop {
+            let next = if attribute {
+                s.find(['\t', '\n', '\r'])
+            } else {
+                s.find('\r')
+            };
+            let (value, rest) = match next {
+                None => (s, ""),
+                Some(0) => {
+                    let replacement = if attribute { " " } else { "\n" };
+                    (replacement, s.strip_prefix("\r\n").unwrap_or(&s[1..]))
+                }
+                Some(i) => s.split_at(i),
+            };
+            // Even a lone LF consumed after a split CR extends the source span.
+            let piece = Span::new(span.start, span.end - rest.len() as u64);
+            if attribute {
+                self.state.push_attribute_value(value.as_bytes(), piece)?;
+            } else {
+                self.text(value, piece)?;
+            }
+            if rest.is_empty() {
+                return Ok(());
+            }
+            span.start = piece.end;
+            s = rest;
+        }
     }
 
     /// The tag has been read in full: resolve its names and hand it over.
@@ -1051,10 +1098,7 @@ impl<H: Handler> Visitor for Driver<'_, '_, H> {
     }
 
     fn attribute_value(&mut self, value: &[u8], span: Span) -> Result<(), Self::Error> {
-        // Validate UTF-8 at the boundary so the arena's invariant holds:
-        // every byte in an attribute-value range is valid UTF-8.
-        check_utf8_chars::<H::Error>(value, span, Construct::AttributeValue)?;
-        self.state.push_attribute_value(value, span)
+        self.literal(value, span, Construct::AttributeValue)
     }
 
     fn attribute_entity_ref(&mut self, name: &[u8], span: Span) -> Result<(), Self::Error> {
@@ -1155,7 +1199,7 @@ impl<H: Handler> Visitor for Driver<'_, '_, H> {
                 Err(outside_root(Construct::Text, span))
             };
         }
-        self.text_bytes(text, span, Construct::Text)
+        self.literal(text, span, Construct::Text)
     }
 
     fn entity_ref(&mut self, name: &[u8], span: Span) -> Result<(), Self::Error> {
@@ -1184,7 +1228,7 @@ impl<H: Handler> Visitor for Driver<'_, '_, H> {
     }
 
     fn cdata_content(&mut self, text: &[u8], span: Span) -> Result<(), Self::Error> {
-        self.text_bytes(text, span, Construct::CdataSection)
+        self.literal(text, span, Construct::CdataSection)
     }
 
     fn comment_content(&mut self, text: &[u8], span: Span) -> Result<(), Self::Error> {

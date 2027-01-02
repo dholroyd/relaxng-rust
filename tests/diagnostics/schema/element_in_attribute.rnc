@@ -1,0 +1,2 @@
+start = element r { attribute a { E } }
+E = element b { empty }

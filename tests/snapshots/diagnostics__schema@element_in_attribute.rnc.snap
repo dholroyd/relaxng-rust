@@ -1,0 +1,13 @@
+---
+source: tests/diagnostics.rs
+expression: "rng_validate(schema.parent().unwrap(), &[name])"
+input_file: tests/diagnostics/schema/element_in_attribute.rnc
+---
+exit code: 1
+error: Schema restriction violated: attribute must not contain element (section 7.1.1)
+ --> element_in_attribute.rnc:2:5
+  |
+1 | start = element r { attribute a { E } }
+  |                     ----------------- in this attribute's body
+2 | E = element b { empty }
+  |     ^^^^^^^^^^^^^^^^^^^

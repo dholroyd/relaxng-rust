@@ -151,7 +151,7 @@ impl<'a> TapeGen<'a> {
 
             Pattern::OneOrMore(p, _) => {
                 let min_f = self.analysis.min_fuel(p).max(1);
-                let max_reps = (fuel / min_f).max(1).min(4);
+                let max_reps = (fuel / min_f).clamp(1, 4);
                 let count = 1 + self.next_decision(0) % max_reps;
                 let mut output = Output::default();
                 for _ in 0..count {

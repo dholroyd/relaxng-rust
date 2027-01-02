@@ -273,7 +273,7 @@ fn write_section(doc: &mut String, idx: usize, depth: usize, indent: usize) {
             ),
         );
     }
-    if idx % 3 == 0 {
+    if idx.is_multiple_of(3) {
         // only the closing paragraph allows `kind`
         line(
             doc,

@@ -100,7 +100,7 @@ pub enum NameContext {
     Attribute,
 }
 
-fn vocab_pool<'a>(vocab: &'a Vocabulary, ctx: NameContext) -> &'a [(String, String)] {
+fn vocab_pool(vocab: &Vocabulary, ctx: NameContext) -> &[(String, String)] {
     match ctx {
         NameContext::Element => &vocab.element_names,
         NameContext::Attribute => &vocab.attr_names,

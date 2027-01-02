@@ -1,6 +1,7 @@
 use crate::exemplifier::document::XML_NAMESPACE;
 use crate::model::datatype::{
     DatatypeValues, Datatypes,
+    matcher::DatatypeMatcher,
     relax::BuiltinDatatypeValue,
     xsd::{XsdDatatypeValues, XsdDatatypes},
 };
@@ -22,6 +23,9 @@ const ATTEMPTS: usize = 20;
 /// Generates values for one `data` pattern.
 pub struct DataValues {
     regex: Option<Hir>,
+    /// `None` if the regex engine can't compile one of the `pattern` facets, so that no value can
+    /// be known to be valid
+    matcher: Option<DataMatcher>,
     example: Option<String>,
     /// An example that is usable as a list item, so isn't empty and has no spaces
     item_example: Option<String>,
@@ -30,27 +34,22 @@ pub struct DataValues {
 impl DataValues {
     pub fn new(model: &Model, datatype: &Datatypes, except: Option<&Pattern>) -> Self {
         let regex = match datatype {
-            Datatypes::Xsd(xsd) => xsd.pattern().map(|p| p.hir()),
+            Datatypes::Xsd(xsd) => xsd.pattern().map(|p| p.hir().clone()),
             Datatypes::Relax(_) => None,
         };
         let mut values = DataValues {
             regex,
+            matcher: DataMatcher::new(model, datatype, except),
             example: None,
             item_example: None,
         };
         if !has_no_values(datatype) {
             let mut rng = SmallRng::seed_from_u64(0);
-            values.example =
-                values.search(model, datatype, except, false, SEARCH_ATTEMPTS, &mut rng);
+            values.example = values.search(datatype, false, SEARCH_ATTEMPTS, &mut rng);
             values.item_example = match &values.example {
-                Some(example) if !is_item(example) => values.search(
-                    model,
-                    datatype,
-                    except,
-                    true,
-                    ITEM_SEARCH_ATTEMPTS,
-                    &mut rng,
-                ),
+                Some(example) if !is_item(example) => {
+                    values.search(datatype, true, ITEM_SEARCH_ATTEMPTS, &mut rng)
+                }
                 example => example.clone(),
             };
         }
@@ -62,14 +61,7 @@ impl DataValues {
     }
 
     /// Generate a value, which is valid unless [`Self::is_empty`].
-    pub fn generate(
-        &self,
-        model: &Model,
-        datatype: &Datatypes,
-        except: Option<&Pattern>,
-        list_item: bool,
-        rng: &mut SmallRng,
-    ) -> String {
+    pub fn generate(&self, datatype: &Datatypes, list_item: bool, rng: &mut SmallRng) -> String {
         let example = if list_item {
             self.item_example.as_ref().or(self.example.as_ref())
         } else {
@@ -77,7 +69,7 @@ impl DataValues {
         };
         match example {
             Some(example) => self
-                .search(model, datatype, except, list_item, ATTEMPTS, rng)
+                .search(datatype, list_item, ATTEMPTS, rng)
                 .unwrap_or_else(|| example.clone()),
             None => self.candidate(datatype, 0, rng),
         }
@@ -85,20 +77,15 @@ impl DataValues {
 
     fn search(
         &self,
-        model: &Model,
         datatype: &Datatypes,
-        except: Option<&Pattern>,
         list_item: bool,
         attempts: usize,
         rng: &mut SmallRng,
     ) -> Option<String> {
+        let matcher = self.matcher.as_ref()?;
         (0..attempts)
             .map(|attempt| self.candidate(datatype, attempt, rng))
-            .find(|value| {
-                (!list_item || is_item(value))
-                    && datatype.is_valid_with_ns(value, declared_namespace)
-                    && !except.is_some_and(|except| is_excluded(model, except, value))
-            })
+            .find(|value| (!list_item || is_item(value)) && matcher.is_valid(value))
     }
 
     /// Alternates between typical values of the datatype and strings that match the pattern facet,
@@ -142,24 +129,56 @@ fn is_item(value: &str) -> bool {
     !value.is_empty() && !value.contains([' ', '\t', '\r', '\n'])
 }
 
-fn is_excluded(model: &Model, except: &Pattern, value: &str) -> bool {
-    match except {
-        Pattern::Choice(branches, _) => branches.iter().any(|b| is_excluded(model, b, value)),
-        Pattern::DatatypeValue { datatype, .. } => {
-            datatype.is_valid_with_ns(value, "", declared_namespace)
+/// A `data` pattern, compiled for checking values.
+struct DataMatcher {
+    datatype: DatatypeMatcher,
+    except_values: Vec<DatatypeValues>,
+    except_data: Vec<DataMatcher>,
+}
+
+impl DataMatcher {
+    fn new(model: &Model, datatype: &Datatypes, except: Option<&Pattern>) -> Option<Self> {
+        let mut matcher = DataMatcher {
+            datatype: DatatypeMatcher::new(datatype.clone()).ok()?,
+            except_values: vec![],
+            except_data: vec![],
+        };
+        if let Some(except) = except {
+            matcher.exclude(model, except)?;
         }
-        Pattern::DatatypeName {
-            datatype, except, ..
-        } => {
-            datatype.is_valid_with_ns(value, declared_namespace)
-                && !except
-                    .as_ref()
-                    .is_some_and(|except| is_excluded(model, except, value))
+        Some(matcher)
+    }
+
+    fn exclude(&mut self, model: &Model, except: &Pattern) -> Option<()> {
+        match except {
+            Pattern::Choice(branches, _) => {
+                for b in branches {
+                    self.exclude(model, b)?;
+                }
+            }
+            Pattern::DatatypeValue { datatype, .. } => self.except_values.push(datatype.clone()),
+            Pattern::DatatypeName {
+                datatype, except, ..
+            } => self
+                .except_data
+                .push(DataMatcher::new(model, datatype, except.as_deref())?),
+            Pattern::Ref(_, _, pat_ref) => {
+                if let Some(rule) = model.get(*pat_ref) {
+                    self.exclude(model, rule.pattern())?;
+                }
+            }
+            _ => {}
         }
-        Pattern::Ref(_, _, pat_ref) => model
-            .get(*pat_ref)
-            .is_some_and(|rule| is_excluded(model, rule.pattern(), value)),
-        _ => false,
+        Some(())
+    }
+
+    fn is_valid(&self, value: &str) -> bool {
+        self.datatype.is_valid_with_ns(value, declared_namespace)
+            && !self
+                .except_values
+                .iter()
+                .any(|v| v.is_valid_with_ns(value, "", declared_namespace))
+            && !self.except_data.iter().any(|d| d.is_valid(value))
     }
 }
 

@@ -237,14 +237,8 @@ impl<'a> TapeGen<'a> {
         match pattern {
             Pattern::Text(_) => out.push(gen_short_ascii_det(self.pos)),
             Pattern::DatatypeValue { datatype, .. } => out.push(generate_datatype_value(datatype)),
-            Pattern::DatatypeName {
+            Pattern::DatatypeName { datatype, span, .. } => out.push(self.analysis.data_value(
                 datatype,
-                except,
-                span,
-            } => out.push(self.analysis.data_value(
-                self.model,
-                datatype,
-                except.as_deref(),
                 *span,
                 in_list,
                 &mut SmallRng::seed_from_u64(self.pos as u64),

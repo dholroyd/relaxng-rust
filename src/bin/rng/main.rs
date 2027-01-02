@@ -6,7 +6,7 @@ use diagnostic::{Diagnostic, SchemaReporter};
 use relaxng::model::{Compiler, Syntax};
 use relaxng::source::{SourceSpan, Sources};
 use relaxng::validator::{
-    CoverageReport, Error, ReadError, Rejection, Schema, Validator, validate_reader,
+    CoverageReport, Error, ReadError, Rejection, Schema, SchemaError, Validator, validate_reader,
 };
 use source_text::SourceText;
 
@@ -93,12 +93,14 @@ fn make_compiler(syntax: Syntax) -> Compiler<relaxng::model::FsFiles> {
     Compiler::new(relaxng::model::FsFiles, syntax)
 }
 
-fn compile_schema(syntax: Syntax, schema: &Path) -> relaxng::model::CompileResult {
-    let mut compiler = make_compiler(syntax);
+fn compile_schema(
+    compiler: &mut Compiler<relaxng::model::FsFiles>,
+    schema: &Path,
+) -> relaxng::model::CompileResult {
     match compiler.compile(schema) {
         Ok(m) => m,
         Err(err) => {
-            dump_diagnostic(&compiler, &err);
+            dump_diagnostic(compiler, &err);
             exit(1);
         }
     }
@@ -140,16 +142,22 @@ fn run_validation(v: &mut Validator<'_>, xml: &Path) {
     }
 }
 
-fn compile_for_validation(model: &relaxng::model::Model) -> Schema {
+fn compile_for_validation(model: &relaxng::model::Model, sources: &Sources) -> Schema {
     Schema::new(model).unwrap_or_else(|e| {
-        eprintln!("{e}");
+        match e {
+            SchemaError::Regex { span, .. } => {
+                SchemaReporter::new(sources).emit(&Diagnostic::error(e.to_string()).at(span))
+            }
+            SchemaError::TooManyPatterns => eprintln!("{e}"),
+        }
         exit(1);
     })
 }
 
 fn validate(syntax: Syntax, schema: PathBuf, xmls: Vec<PathBuf>) {
-    let result = compile_schema(syntax, &schema);
-    let compiled = compile_for_validation(&result.model);
+    let mut compiler = make_compiler(syntax);
+    let result = compile_schema(&mut compiler, &schema);
+    let compiled = compile_for_validation(&result.model, compiler.sources());
     let mut v = Validator::new(&compiled);
     for xml in &xmls {
         eprintln!("Validating {xml:?}");
@@ -166,7 +174,7 @@ fn coverage(syntax: Syntax, schema: PathBuf, xmls: Vec<PathBuf>, format: &str) {
             exit(1);
         }
     };
-    let compiled = compile_for_validation(&result.model);
+    let compiled = compile_for_validation(&result.model, compiler.sources());
     let mut merged_report: Option<CoverageReport> = None;
     for xml in &xmls {
         let mut v = Validator::new_with_coverage(&compiled);

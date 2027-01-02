@@ -89,18 +89,9 @@ pub fn generate_pattern(
 
         Pattern::DatatypeValue { datatype, .. } => Output::text(generate_datatype_value(datatype)),
 
-        Pattern::DatatypeName {
-            datatype,
-            except,
-            span,
-        } => Output::text(analysis.data_value(
-            model,
-            datatype,
-            except.as_deref(),
-            *span,
-            false,
-            &mut value_rng(u),
-        )),
+        Pattern::DatatypeName { datatype, span, .. } => {
+            Output::text(analysis.data_value(datatype, *span, false, &mut value_rng(u)))
+        }
 
         Pattern::Choice(branches, _) => {
             // Filter to branches feasible within the current fuel budget
@@ -299,18 +290,9 @@ fn generate_text(
     match pattern {
         Pattern::Text(_) => out.push(gen_short_ascii(u)),
         Pattern::DatatypeValue { datatype, .. } => out.push(generate_datatype_value(datatype)),
-        Pattern::DatatypeName {
-            datatype,
-            except,
-            span,
-        } => out.push(analysis.data_value(
-            model,
-            datatype,
-            except.as_deref(),
-            *span,
-            in_list,
-            &mut value_rng(u),
-        )),
+        Pattern::DatatypeName { datatype, span, .. } => {
+            out.push(analysis.data_value(datatype, *span, in_list, &mut value_rng(u)))
+        }
         Pattern::Choice(branches, _) => {
             let feasible: Vec<&Pattern> = branches
                 .iter()

@@ -2,7 +2,7 @@
 
 use super::{LengthFacet, PatternFacet};
 #[cfg(feature = "validator")]
-use super::{XsdDatatypes, parse_qname};
+use super::{XsdDatatypes, undeclared_prefix};
 #[cfg(feature = "validator")]
 use crate::model::datatype::reason::{Comparison, LengthBound, Reason};
 
@@ -16,7 +16,7 @@ pub enum LengthUnit {
     Bytes,
 }
 
-/// The first check that a value failed, of those [`XsdDatatypes::parse_value`](super::XsdDatatypes::parse_value) makes, with the
+/// The first check that a value failed, of those [`XsdDatatypes::parse_value_matching`](super::XsdDatatypes::parse_value_matching) makes, with the
 /// facet it failed, borrowed from the datatype.
 ///
 /// Values are rejected routinely while validating a valid document, by every alternative of a
@@ -54,24 +54,18 @@ pub(crate) enum Violation<'s> {
 
 #[cfg(feature = "validator")]
 impl XsdDatatypes {
-    /// Why `text` is not a valid value of this datatype, or `None` if it is valid. `lookup_ns`
-    /// resolves the prefix of a `QName`, as for [`Self::is_valid_with_ns`].
+    /// Why `text` is not a valid value of this datatype, or `None` if it is valid. `regex` is
+    /// the compiled `pattern` facet, and `lookup_ns` resolves the prefix of a `QName`.
     pub(crate) fn explain_invalid<'a>(
         &'a self,
         text: &'a str,
+        regex: Option<&regex_automata::meta::Regex>,
         lookup_ns: impl Fn(&str) -> Option<String>,
     ) -> Option<Reason<'a>> {
-        match self.parse_value(text) {
+        match self.parse_value_matching(text, regex) {
             Err(v) => Some(self.reason(v)),
-            // As in `is_valid_with_ns`
-            Ok(_) => match (self, parse_qname(text)) {
-                (XsdDatatypes::QName(_), Some((Some(prefix), _)))
-                    if lookup_ns(prefix).is_none() =>
-                {
-                    Some(Reason::UndeclaredPrefix { prefix })
-                }
-                _ => None,
-            },
+            Ok(_) => undeclared_prefix(self, text, lookup_ns)
+                .map(|prefix| Reason::UndeclaredPrefix { prefix }),
         }
     }
 
@@ -83,7 +77,7 @@ impl XsdDatatypes {
             Violation::TypeRange => Reason::OutOfTypeRange {
                 datatype: self.name(),
             },
-            Violation::Pattern(p) => Reason::Pattern { pattern: &p.0 },
+            Violation::Pattern(p) => Reason::Pattern { pattern: &p.xsd },
             Violation::Length {
                 facet,
                 unit,

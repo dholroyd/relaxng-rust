@@ -6,7 +6,7 @@ use diagnostic::{Diagnostic, SchemaReporter};
 use relaxng::model::{Compiler, Syntax};
 use relaxng::source::{SourceSpan, Sources};
 use relaxng::validator::{
-    CoverageReport, Error, ReadError, Rejection, Schema, Validator, validate_reader,
+    CoverageReport, Error, ReadError, Rejection, Schema, SchemaError, Validator, validate_reader,
 };
 use source_text::SourceText;
 
@@ -15,7 +15,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 struct Cli {
@@ -41,22 +41,25 @@ enum Command {
     /// Check a schema for potential issues
     Lint { schema: PathBuf },
     /// Generate example XML documents from a schema
-    Example {
-        schema: PathBuf,
-        #[arg(long, default_value = "20")]
-        fuel: usize,
-        #[arg(long)]
-        seed: Option<u64>,
-        #[arg(long, default_value = "1")]
-        count: usize,
-        #[arg(long)]
-        out_dir: Option<PathBuf>,
-        #[arg(long)]
-        coverage: bool,
-        /// Emit compact single-line XML instead of indented output
-        #[arg(long)]
-        compact: bool,
-    },
+    Example(ExampleArgs),
+}
+
+#[derive(Debug, Args)]
+struct ExampleArgs {
+    schema: PathBuf,
+    #[arg(long, default_value = "20")]
+    fuel: usize,
+    #[arg(long)]
+    seed: Option<u64>,
+    #[arg(long, default_value = "1")]
+    count: usize,
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    #[arg(long)]
+    coverage: bool,
+    /// Emit compact single-line XML instead of indented output
+    #[arg(long)]
+    compact: bool,
 }
 
 fn parse_syntax(s: &str) -> Syntax {
@@ -78,17 +81,7 @@ fn main() {
             format,
         } => coverage(syntax, schema, xml, &format),
         Command::Lint { schema } => lint(syntax, schema),
-        Command::Example {
-            schema,
-            fuel,
-            seed,
-            count,
-            out_dir,
-            coverage,
-            compact,
-        } => example(
-            syntax, schema, fuel, seed, count, out_dir, coverage, compact,
-        ),
+        Command::Example(args) => example(syntax, args),
     }
 }
 
@@ -100,12 +93,14 @@ fn make_compiler(syntax: Syntax) -> Compiler<relaxng::model::FsFiles> {
     Compiler::new(relaxng::model::FsFiles, syntax)
 }
 
-fn compile_schema(syntax: Syntax, schema: &Path) -> relaxng::model::CompileResult {
-    let mut compiler = make_compiler(syntax);
+fn compile_schema(
+    compiler: &mut Compiler<relaxng::model::FsFiles>,
+    schema: &Path,
+) -> relaxng::model::CompileResult {
     match compiler.compile(schema) {
         Ok(m) => m,
         Err(err) => {
-            dump_diagnostic(&compiler, &err);
+            dump_diagnostic(compiler, &err);
             exit(1);
         }
     }
@@ -147,16 +142,22 @@ fn run_validation(v: &mut Validator<'_>, xml: &Path) {
     }
 }
 
-fn compile_for_validation(model: &relaxng::model::Model) -> Schema {
+fn compile_for_validation(model: &relaxng::model::Model, sources: &Sources) -> Schema {
     Schema::new(model).unwrap_or_else(|e| {
-        eprintln!("{e}");
+        match e {
+            SchemaError::Regex { span, .. } => {
+                SchemaReporter::new(sources).emit(&Diagnostic::error(e.to_string()).at(span))
+            }
+            SchemaError::TooManyPatterns => eprintln!("{e}"),
+        }
         exit(1);
     })
 }
 
 fn validate(syntax: Syntax, schema: PathBuf, xmls: Vec<PathBuf>) {
-    let result = compile_schema(syntax, &schema);
-    let compiled = compile_for_validation(&result.model);
+    let mut compiler = make_compiler(syntax);
+    let result = compile_schema(&mut compiler, &schema);
+    let compiled = compile_for_validation(&result.model, compiler.sources());
     let mut v = Validator::new(&compiled);
     for xml in &xmls {
         eprintln!("Validating {xml:?}");
@@ -173,7 +174,7 @@ fn coverage(syntax: Syntax, schema: PathBuf, xmls: Vec<PathBuf>, format: &str) {
             exit(1);
         }
     };
-    let compiled = compile_for_validation(&result.model);
+    let compiled = compile_for_validation(&result.model, compiler.sources());
     let mut merged_report: Option<CoverageReport> = None;
     for xml in &xmls {
         let mut v = Validator::new_with_coverage(&compiled);
@@ -232,20 +233,37 @@ fn lint(syntax: Syntax, schema: PathBuf) {
             }
             relaxng::model::lint::LintWarning::EmptyDatatype {
                 datatype,
-                min,
-                max,
+                facets,
                 span,
             } => {
-                let facets = match (min, max) {
-                    (Some((min, min_v)), Some((max, max_v))) => {
-                        format!("both {min} {min_v:?} and {max} {max_v:?}")
-                    }
-                    (Some((name, v)), None) | (None, Some((name, v))) => {
-                        format!("{name} {v:?}")
-                    }
-                    (None, None) => unreachable!("empty bounds name at least one facet"),
-                };
+                let both = if facets.len() > 1 { "both " } else { "" };
+                let facets: Vec<_> = facets
+                    .iter()
+                    .map(|(name, value)| format!("{name} {value:?}"))
+                    .collect();
+                let facets = format!("{both}{}", facets.join(" and "));
                 (format!("no {datatype} value satisfies {facets}"), *span)
+            }
+            relaxng::model::lint::LintWarning::EndlessRecursion { refs } => {
+                let names: Vec<_> = refs.iter().map(|(name, _)| format!("'{name}'")).collect();
+                let message = match &names[..] {
+                    [init @ .., last] if !init.is_empty() => format!(
+                        "no document can match {} or {last}: they require each other in an endless loop",
+                        init.join(", ")
+                    ),
+                    names => format!(
+                        "no document can match {}: it requires itself in an endless loop",
+                        names.concat()
+                    ),
+                };
+                let warning = refs
+                    .iter()
+                    .fold(Diagnostic::warning(message), |d, (name, span)| {
+                        d.primary(*span, format!("'{name}' required here"))
+                    });
+                reporter.emit(&warning);
+                warning_count += 1;
+                continue;
             }
         };
         reporter.emit(&Diagnostic::warning(message).at(span));
@@ -399,23 +417,45 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn example(
-    syntax: Syntax,
-    schema: PathBuf,
-    fuel: usize,
-    seed: Option<u64>,
-    count: usize,
-    out_dir: Option<PathBuf>,
-    coverage: bool,
-    compact: bool,
-) {
+fn example(syntax: Syntax, args: ExampleArgs) {
+    let ExampleArgs {
+        schema,
+        fuel,
+        seed,
+        count,
+        out_dir,
+        coverage,
+        compact,
+    } = args;
     if coverage && (seed.is_some() || count != 1) {
         eprintln!("error: --coverage cannot be used with --seed or --count");
         exit(1);
     }
 
-    let result = compile_schema(syntax, &schema);
+    let mut compiler = make_compiler(syntax);
+    let result = match compiler.compile(&schema) {
+        Ok(m) => m,
+        Err(err) => {
+            dump_diagnostic(&compiler, &err);
+            exit(1);
+        }
+    };
     let generator = relaxng::exemplifier::Generator::new(result.model, fuel).pretty(!compact);
+    let reporter = SchemaReporter::new(compiler.sources());
+    for unsatisfied in generator.unsatisfied_datatypes() {
+        let label = if unsatisfied.impossible {
+            "has no valid values"
+        } else {
+            "could not find a valid value"
+        };
+        reporter.emit(
+            &Diagnostic::warning(format!(
+                "examples will be invalid if they require {}",
+                unsatisfied.datatype
+            ))
+            .primary(unsatisfied.span, label),
+        );
+    }
     if let Some(ref dir) = out_dir {
         std::fs::create_dir_all(dir).expect("create dir");
     }

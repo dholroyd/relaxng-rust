@@ -68,6 +68,8 @@ Scans a compiled schema for potential problems:
 - **Unreachable definitions** — named patterns that are never referenced
 - **Dead composites** — `group` or `interleave` containing `notAllowed`
 - **Redundant wrapping** — e.g. `(x?)?`, `(x+)*`
+- **Empty datatypes** — facets that contradict each other, or a pattern that can't match
+- **Endless recursion** — definitions that always require another copy of themselves
 
 Exits with code 0 if no warnings are found, or 1 if there are warnings.
 

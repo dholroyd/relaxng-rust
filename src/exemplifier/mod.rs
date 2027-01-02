@@ -26,6 +26,7 @@ mod names;
 
 use crate::model::Model;
 use analysis::Analysis;
+pub use analysis::UnsatisfiedDatatype;
 use arbitrary::Unstructured;
 use names::Vocabulary;
 use rand::RngCore;
@@ -46,13 +47,17 @@ impl Generator {
     /// `model` is the [`crate::model::CompileResult::model`] returned by
     /// [`crate::model::Compiler::compile`].
     /// `fuel` controls the approximate document size; larger values produce more deeply nested or
-    /// repeated content.
+    /// repeated content.  It is raised if the schema has no valid documents that small.
     ///
     /// Output is pretty-printed by default; call `.pretty(false)` to get compact single-line output.
     pub fn new(model: Model, fuel: usize) -> Self {
         let pattern = model.start_rule().pattern();
         let analysis = Analysis::new(&model, pattern);
         let vocab = Vocabulary::from_pattern(&model, pattern);
+        let fuel = match analysis.min_fuel(pattern) {
+            usize::MAX => fuel,
+            min_fuel => fuel.max(min_fuel),
+        };
         Generator {
             model,
             analysis,
@@ -65,6 +70,14 @@ impl Generator {
     /// The compiled schema that documents are generated from.
     pub fn model(&self) -> &Model {
         &self.model
+    }
+
+    /// The datatypes in the schema that no valid value could be found for.
+    ///
+    /// Documents avoid these where the schema allows it. If it requires one, they have an invalid
+    /// value instead.
+    pub fn unsatisfied_datatypes(&self) -> impl Iterator<Item = &UnsatisfiedDatatype> {
+        self.analysis.unsatisfied()
     }
 
     /// Control whether generated documents are pretty-printed (default: `true`).

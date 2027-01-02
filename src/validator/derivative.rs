@@ -1,22 +1,22 @@
-use crate::model::datatype::Datatypes;
+use crate::model::datatype::matcher::DatatypeMatcher;
 use foldhash::{HashMap, HashMapExt};
 
-use crate::validator::infoset::NamespaceScope;
+use crate::validator::event::Scope;
 use crate::validator::nameclass::NameKey;
 use crate::validator::schema::{Overflow, Pat, PatId, PatternStore};
 use crate::xml_whitespace::{is_all_xml_whitespace, split_xml_whitespace};
 
 /// Checks `text` against `dt`, resolving any QName prefix against the declarations in `ns`.
-fn datatype_is_valid(dt: &Datatypes, text: &str, ns: &NamespaceScope<'_>) -> bool {
+fn datatype_is_valid(dt: &DatatypeMatcher, text: &str, ns: &dyn Scope) -> bool {
     dt.is_valid_with_ns(text, |p| ns.lookup_prefix(p).map(str::to_owned))
 }
 
 /// The state of one [`PatternStore::text_deriv`] call.
-struct TextDerivCx<'t, 'n, 's> {
+struct TextDerivCx<'t, 'n> {
     text: &'t str,
     /// Whether `text` is whitespace-only (or empty).
     whitespace: bool,
-    ns: &'n NamespaceScope<'s>,
+    ns: &'n dyn Scope,
     /// This call's memo: input PatId -> (result PatId, whether the result depends on the text).
     memo: HashMap<PatId, (PatId, bool)>,
     /// Whether the derivative being computed depends on the text.  Only datatypes look at it,
@@ -31,7 +31,7 @@ impl PatternStore<'_> {
         &self,
         pid: PatId,
         text: &str,
-        ns: &NamespaceScope<'_>,
+        ns: &dyn Scope,
     ) -> Result<PatId, Overflow> {
         let mut cx = TextDerivCx {
             text,
@@ -55,7 +55,7 @@ impl PatternStore<'_> {
         &self,
         pid: PatId,
         text: &str,
-        ns: &NamespaceScope<'_>,
+        ns: &dyn Scope,
     ) -> Result<PatId, Overflow> {
         let d = self.text_deriv(pid, text, ns)?;
         if is_all_xml_whitespace(text.as_bytes()) {
@@ -73,11 +73,7 @@ impl PatternStore<'_> {
     // since that case recurs in nearly every context and so is worth keeping across calls.
     // Everything else goes into `cx.memo`, which lasts for this `text_deriv` call only.  See
     // [`TextDerivCx::depends`] for how the two cases are told apart.
-    fn text_deriv_memo(
-        &self,
-        pid: PatId,
-        cx: &mut TextDerivCx<'_, '_, '_>,
-    ) -> Result<PatId, Overflow> {
+    fn text_deriv_memo(&self, pid: PatId, cx: &mut TextDerivCx<'_, '_>) -> Result<PatId, Overflow> {
         let pat = self.patt(pid);
         // Only patterns that recurse into sub-patterns are memoized.  Since every such parent is
         // memoized, a leaf (including Element and Attribute, whose derivative never looks inside
@@ -145,7 +141,7 @@ impl PatternStore<'_> {
         &self,
         pid: PatId,
         pat: Pat,
-        cx: &mut TextDerivCx<'_, '_, '_>,
+        cx: &mut TextDerivCx<'_, '_>,
     ) -> Result<PatId, Overflow> {
         let text = cx.text;
         let ns = cx.ns;
@@ -206,7 +202,7 @@ impl PatternStore<'_> {
             }
             Pat::Datatype(dt) => {
                 cx.depends = true;
-                if datatype_is_valid(self.datatype(dt), text, ns) {
+                if datatype_is_valid(self.datatype_matcher(dt), text, ns) {
                     self.mark_covered(pid);
                     self.empty()
                 } else {
@@ -230,7 +226,7 @@ impl PatternStore<'_> {
                 cx.depends = true;
                 let d = self.text_deriv_memo(except, cx)?;
                 let pat2 = self.patt(d);
-                if datatype_is_valid(self.datatype(dt), text, ns) && !pat2.is_nullable() {
+                if datatype_is_valid(self.datatype_matcher(dt), text, ns) && !pat2.is_nullable() {
                     self.mark_covered(pid);
                     self.empty()
                 } else {
@@ -460,7 +456,7 @@ impl PatternStore<'_> {
         &mut self,
         pid: PatId,
         value: &str,
-        ns: &NamespaceScope<'_>,
+        ns: &dyn Scope,
     ) -> Result<PatId, Overflow> {
         let pat = self.patt(pid);
         Ok(match pat {
@@ -509,7 +505,7 @@ impl PatternStore<'_> {
         &mut self,
         pid: PatId,
         val: &str,
-        ns: &NamespaceScope<'_>,
+        ns: &dyn Scope,
     ) -> Result<bool, Overflow> {
         let pat = self.patt(pid);
         if pat.is_nullable() && is_all_xml_whitespace(val.as_bytes()) {
@@ -748,7 +744,7 @@ impl PatternStore<'_> {
         &mut self,
         pid: PatId,
         force: bool,
-        ns: &NamespaceScope<'_>,
+        ns: &dyn Scope,
     ) -> Result<PatId, Overflow> {
         let p = self.text_node_deriv(pid, "", ns)?;
         let closed = self.end_tag_deriv(p)?;

@@ -135,6 +135,12 @@ impl Syntax {
                     compact::CompactError::ExceptNeedsParentheses { span } => {
                         RelaxError::ExceptNeedsParentheses(subspan(span))
                     }
+                    compact::CompactError::MixedOperators { first, second } => {
+                        RelaxError::MixedOperators {
+                            first: subspan(first),
+                            second: subspan(second),
+                        }
+                    }
                     compact::CompactError::TopLevelFollowAnnotation { span } => {
                         RelaxError::TopLevelFollowAnnotation(subspan(span))
                     }
@@ -153,11 +159,16 @@ pub enum RelaxError {
     /// Loading this file would take the total size of the schema's files over 4 GiB
     SchemaTooLarge(PathBuf),
     IncludeError(SourceSpan, Box<RelaxError>),
-    // TODO: remove nom type from public API
     Parse(SourceSpan, compact::SyntaxError),
     /// In the compact syntax, an operator applied to a `-` (except) expression without
     /// parentheses; the span is that of the operator
     ExceptNeedsParentheses(SourceSpan),
+    /// In the compact syntax, different binary operators (`,`, `&` and `|`) combined without
+    /// parentheses; the spans are those of an operator, and of the first that differs from it
+    MixedOperators {
+        first: SourceSpan,
+        second: SourceSpan,
+    },
     /// In the compact syntax, an annotation that would translate to a second top-level element: a
     /// follow annotation (`>>`) on the top-level pattern, or an annotation element on a top-level
     /// value
@@ -260,6 +271,7 @@ impl RelaxError {
             RelaxError::RestrictionViolation(violation) => violation.span,
             RelaxError::Parse(span, _)
             | RelaxError::ExceptNeedsParentheses(span)
+            | RelaxError::MixedOperators { second: span, .. }
             | RelaxError::TopLevelFollowAnnotation(span)
             | RelaxError::XmlParse(span, _)
             | RelaxError::NoParentAvailable(span)
@@ -308,6 +320,9 @@ impl fmt::Display for RelaxError {
             RelaxError::Parse(_, err) => err.fmt(f),
             RelaxError::ExceptNeedsParentheses(_) => {
                 f.write_str("Parentheses required around \"-\" expression")
+            }
+            RelaxError::MixedOperators { .. } => {
+                f.write_str("Parentheses required when combining different operators")
             }
             RelaxError::TopLevelFollowAnnotation(_) => {
                 f.write_str("The top-level pattern can't have follow annotations")

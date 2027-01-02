@@ -1,3 +1,5 @@
+use regex_syntax::hir::{Hir, HirKind};
+
 /// Translates an XSD regular expression into a Rust `regex` crate compatible pattern.
 ///
 /// XSD regex differs from Rust regex in several ways:
@@ -97,6 +99,46 @@ pub fn translate(xsd_pattern: &str) -> Result<String, String> {
 
     out.push_str(")$");
     Ok(out)
+}
+
+/// The least and greatest numbers of characters that `hir` can match, where the greatest may be
+/// unlimited, or `None` if it can't match anything.
+pub(crate) fn match_lengths(hir: &Hir) -> Option<(usize, Option<usize>)> {
+    match hir.kind() {
+        HirKind::Empty | HirKind::Look(_) => Some((0, Some(0))),
+        HirKind::Literal(literal) => {
+            let len = String::from_utf8_lossy(&literal.0).chars().count();
+            Some((len, Some(len)))
+        }
+        HirKind::Class(class) => (class.minimum_len().is_some()).then_some((1, Some(1))),
+        HirKind::Capture(capture) => match_lengths(&capture.sub),
+        HirKind::Repetition(repetition) => match match_lengths(&repetition.sub) {
+            None => (repetition.min == 0).then_some((0, Some(0))),
+            Some((min, max)) => Some((
+                min.saturating_mul(repetition.min as usize),
+                match (max, repetition.max) {
+                    (Some(0), _) => Some(0),
+                    (Some(max), Some(count)) => Some(max.saturating_mul(count as usize)),
+                    _ => None,
+                },
+            )),
+        },
+        HirKind::Concat(parts) => parts.iter().try_fold((0, Some(0)), |(min, max), part| {
+            let (part_min, part_max) = match_lengths(part)?;
+            Some((
+                usize::saturating_add(min, part_min),
+                Option::zip(max, part_max).map(|(a, b)| usize::saturating_add(a, b)),
+            ))
+        }),
+        HirKind::Alternation(branches) => {
+            branches
+                .iter()
+                .filter_map(match_lengths)
+                .reduce(|(min_a, max_a), (min_b, max_b)| {
+                    (min_a.min(min_b), max_a.zip(max_b).map(|(a, b)| a.max(b)))
+                })
+        }
+    }
 }
 
 // XML NameStartChar ranges (XML 1.0 5th Ed):

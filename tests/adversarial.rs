@@ -34,8 +34,6 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 const TIME_LIMIT: Duration = Duration::from_secs(60);
-/// For cases that are known to take far longer than anyone would wait.
-const KNOWN_SLOW: Duration = Duration::from_secs(3);
 const MEMORY_LIMIT: usize = 64 << 20;
 // Derivatives recurse once per alternative, so `interleaved_ambiguous_choices` overflows the 2MB that
 // test threads get by default in a debug build.
@@ -232,14 +230,11 @@ limited_tests! {
         assert_eq!(errors(&schema, &doc("<z/>", "")), [Outcome::NotAllowed]);
     }
 
-    /// Resolving a prefix searches every namespace declaration in scope, and the one that each
-    /// `p:e` needs is the outermost.
+    /// There are many namespace declarations in scope, and the one that each `p:e` needs is the
+    /// outermost, so searching them from the innermost takes quadratic time.
     ///
-    /// Jing (with Xerces) takes quadratic time as well.
-    // TODO(#158): we take quadratic time too.  Once we don't, this will fail: remove `should_panic`
-    // and use `TIME_LIMIT`.
-    #[should_panic(expected = "took longer than")]
-    fn many_namespaces_in_scope() within KNOWN_SLOW {
+    /// Jing (with Xerces) does take quadratic time.
+    fn many_namespaces_in_scope() within TIME_LIMIT {
         let schema = r#"
             namespace p = "urn:p"
             start = e
@@ -261,23 +256,26 @@ limited_tests! {
 
     /// Checking for duplicate attributes compares the namespace URIs of those with the same local
     /// name, and these URIs differ only at the end.
-    // TODO(#159): we compare every pair in full.  Once we don't, this will fail: remove
-    // `should_panic` and use `TIME_LIMIT`.
-    #[should_panic(expected = "took longer than")]
-    fn similar_namespace_uris() within KNOWN_SLOW {
+    fn similar_namespace_uris() within TIME_LIMIT {
         let schema = "
             start = e
             e = element e { attribute * { text }*, e* }
         ";
-        let (namespaces, elements) = (100, 2000);
+        let (namespaces, elements) = (100, 30_000);
         let prefix = "u".repeat(50_000);
-        let mut doc = "<e".to_string();
+        let attributes: String = (0..namespaces).map(|i| format!(r#" n{i}:a="""#)).collect();
+        let child = format!("<e{attributes}/>");
+        // Growing the document as it is built would exceed the memory limit
+        let capacity = namespaces * (prefix.len() + 20) + elements * child.len() + 20;
+        let mut doc = String::with_capacity(capacity);
+        doc.push_str("<e");
         for i in 0..namespaces {
             doc.push_str(&format!(r#" xmlns:n{i}="{prefix}{i:03}""#));
         }
         doc.push('>');
-        let attributes: String = (0..namespaces).map(|i| format!(r#" n{i}:a="""#)).collect();
-        doc.push_str(&format!("<e{attributes}/>").repeat(elements));
+        for _ in 0..elements {
+            doc.push_str(&child);
+        }
         doc.push_str("</e>");
         assert_eq!(errors(schema, &doc), []);
     }

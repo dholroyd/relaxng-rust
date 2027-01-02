@@ -3,6 +3,8 @@ use crate::source::SourceSpan;
 use crate::syntax::types;
 use crate::syntax::types::{DatatypeName, NamespacedName};
 
+#[cfg(any(feature = "validator", feature = "exemplifier", test))]
+pub(crate) mod matcher;
 #[cfg(feature = "validator")]
 pub(crate) mod reason;
 pub mod relax;
@@ -20,7 +22,7 @@ pub trait Datatype {
 }
 
 pub(crate) trait DatatypeCompiler {
-    type DT: Datatype;
+    type DT;
     type DTValue: Datatype;
     type Error;
 
@@ -106,41 +108,6 @@ impl Datatype for DatatypeValues {
 pub enum Datatypes {
     Relax(relax::BuiltinDatatype),
     Xsd(xsd::XsdDatatypes),
-}
-impl Datatypes {
-    pub fn is_valid_with_ns(
-        &self,
-        value: &str,
-        lookup_ns: impl Fn(&str) -> Option<String>,
-    ) -> bool {
-        match self {
-            Datatypes::Relax(relax) => relax.is_valid(value),
-            Datatypes::Xsd(xsd) => xsd.is_valid_with_ns(value, lookup_ns),
-        }
-    }
-
-    /// Why `value` is not valid, or `None` if it is valid. Only for diagnostics:
-    /// [`Self::is_valid_with_ns`] is cheaper.
-    #[cfg(feature = "validator")]
-    pub(crate) fn explain_invalid<'a>(
-        &'a self,
-        value: &'a str,
-        lookup_ns: impl Fn(&str) -> Option<String>,
-    ) -> Option<reason::Reason<'a>> {
-        match self {
-            // Any text is valid
-            Datatypes::Relax(_) => None,
-            Datatypes::Xsd(xsd) => xsd.explain_invalid(value, lookup_ns),
-        }
-    }
-}
-impl Datatype for Datatypes {
-    fn is_valid(&self, value: &str) -> bool {
-        match self {
-            Datatypes::Relax(relax) => relax.is_valid(value),
-            Datatypes::Xsd(xsd) => xsd.is_valid(value),
-        }
-    }
 }
 #[derive(Debug)]
 pub enum Errors {

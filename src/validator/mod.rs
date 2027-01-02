@@ -1,18 +1,24 @@
 //! Validates XML documents against a compiled schema.
 //!
+//! [`Validator`] reads XML text. For a document in some other form, such as a tree in memory or the
+//! output of another parser, use [`EventValidator`].
+//!
 //! Available only with the `validator` feature, which is enabled by default.
 
 mod coverage;
 mod derivative;
 mod error;
+mod event;
+mod event_validator;
 mod explain;
 mod infoset;
+mod name;
 mod nameclass;
 mod schema;
 
 use crate::source::Span;
 use crate::xml_whitespace::is_all_xml_whitespace;
-use xml_syntax_reader::Span as ReaderSpan;
+use std::borrow::Cow;
 
 pub use coverage::{CoverageReport, TrackablePattern};
 pub use error::{
@@ -20,10 +26,13 @@ pub use error::{
     LengthUnit, Limit, NodeName, NotAllowed, Reason, Rejection, SyntaxError, Unsupported,
     ValueKind, Violation, XmlError,
 };
+pub use event_validator::{Attribute, EventValidator, NamespaceContext, QualifiedName};
 pub use schema::{Schema, SchemaError};
 
 use error::Nodes;
-use infoset::{Failure, Handler, NamespaceScope, QualifiedName, StartElement, to_span};
+use event::{Handler, Scope, StartElement};
+use infoset::Failure;
+use nameclass::{InvalidName, NameCheck};
 use schema::*;
 
 /// The most text, in bytes, that is buffered to check against a datatype.
@@ -66,7 +75,7 @@ impl std::error::Error for ReadError {
 struct Recoverable<'e> {
     span: Span,
     /// The attribute that this is about, if it is about one.
-    attribute: Option<QualifiedName<'e>>,
+    attribute: Option<event::QualifiedName<'e>>,
     problem: Problem<'e>,
 }
 
@@ -77,7 +86,7 @@ enum Problem<'e> {
     },
     InvalidValue {
         kind: ValueKind,
-        value: &'e str,
+        value: Cow<'e, str>,
         expected: PatId,
     },
     InvalidName(Construct),
@@ -326,7 +335,7 @@ fn reject(rejection: &mut Option<Rejection>, new: Rejection) {
 }
 
 /// Grows the span of a run of text to cover another piece of it.
-fn extend_span(run: &mut Option<ReaderSpan>, piece: ReaderSpan) {
+fn extend_span(run: &mut Option<Span>, piece: Span) {
     match run {
         None => *run = Some(piece),
         Some(existing) if piece.end > existing.end => existing.end = piece.end,
@@ -337,6 +346,7 @@ fn extend_span(run: &mut Option<ReaderSpan>, piece: ReaderSpan) {
 /// Validates the events of one document at a time against the schema.
 struct Engine<'s> {
     store: PatternStore<'s>,
+    name_check: NameCheck,
     /// The schema's start pattern, where each document's validation begins.
     start: PatId,
     current_step: PatId,
@@ -354,21 +364,27 @@ struct Engine<'s> {
     /// ends, so that the error covers the whole run however the input was split into pieces.
     untyped_text_failed: bool,
     /// Source span covering the current run of untyped text.
-    untyped_text_span: Option<ReaderSpan>,
+    untyped_text_span: Option<Span>,
     /// Typed text content buffered for deferred `text_deriv`.
     text_buffer: String,
     /// Source span covering the buffered text run, used for diagnostics on
     /// `flush_typed_text` failure. `None` when the buffer is empty.
-    text_buffer_span: Option<ReaderSpan>,
+    text_buffer_span: Option<Span>,
     skip_depth: u32,
     rejection: Option<Rejection>,
 }
 
 impl<'s> Engine<'s> {
+    /// An engine for XML text, whose names are not yet checked.
     fn new(compiled: &'s Schema) -> Engine<'s> {
+        Self::with_name_check(compiled, NameCheck::NcName)
+    }
+
+    fn with_name_check(compiled: &'s Schema, name_check: NameCheck) -> Engine<'s> {
         let start = compiled.start();
         Engine {
             store: PatternStore::new(compiled),
+            name_check,
             start,
             current_step: start,
             last_was_start_element: false,
@@ -385,11 +401,7 @@ impl<'s> Engine<'s> {
 
     /// Resets the per-document state that must match a fresh parse.
     fn reset(&mut self) {
-        // A full table would fail every later document that needs a new pattern, so start
-        // afresh.  Nothing holds a derived `PatId` between documents.
-        if self.store.is_full() {
-            self.store.discard_derived_patterns();
-        }
+        self.store.start_document();
         self.current_step = self.start;
         self.last_was_start_element = false;
         self.text_typed = false;
@@ -402,13 +414,21 @@ impl<'s> Engine<'s> {
         self.rejection = None;
     }
 
+    /// Makes room in the pattern table if it is short of it.  To be called before handling each
+    /// tag, when nothing but `current_step` holds the id of a derived pattern.
+    fn make_room(&mut self) {
+        if self.store.needs_compacting() {
+            self.current_step = self.store.compact(self.current_step);
+        }
+    }
+
     /// Passes an error that validation recovers from to the sink, with the element it was found in
     /// and the namespace declarations in scope there, for explanations that need them.
     fn report(
         &mut self,
         err: Recoverable<'_>,
-        element: QualifiedName<'_>,
-        ns: &NamespaceScope<'_>,
+        element: event::QualifiedName<'_>,
+        ns: &dyn Scope,
         sink: &mut Sink<'_>,
     ) {
         let store = &self.store;
@@ -416,8 +436,8 @@ impl<'s> Engine<'s> {
             element: NodeName::new(element),
             attribute: err.attribute.map(NodeName::new),
         };
-        let kind = match err.problem {
-            Problem::NotAllowed { event, expected } => {
+        let kind = match &err.problem {
+            &Problem::NotAllowed { event, expected } => {
                 ErrorKind::Schema(Violation::NotAllowed(NotAllowed {
                     nodes,
                     store,
@@ -433,11 +453,11 @@ impl<'s> Engine<'s> {
                 nodes,
                 store,
                 ns,
-                kind,
+                kind: *kind,
                 value,
-                expected,
+                expected: *expected,
             })),
-            Problem::InvalidName(construct) => ErrorKind::Xml(XmlError::InvalidName { construct }),
+            &Problem::InvalidName(construct) => ErrorKind::Xml(XmlError::InvalidName { construct }),
         };
         reject(&mut self.rejection, kind.rejection());
         sink(Error::new(err.span, kind));
@@ -463,11 +483,7 @@ impl<'s> Engine<'s> {
     /// Text that is only whitespace may also match as though it were absent, leaving a value
     /// still required, so that the end tag would fail.  That is reported here too, as the
     /// whitespace not being a valid value, since this is only called just before the end tag.
-    fn flush_typed_text(
-        &mut self,
-        ns: &NamespaceScope<'_>,
-        sink: &mut Sink<'_>,
-    ) -> Result<(), Overflow> {
+    fn flush_typed_text(&mut self, ns: &dyn Scope, sink: &mut Sink<'_>) -> Result<(), Overflow> {
         if self.text_buffer.is_empty() {
             return Ok(());
         }
@@ -483,11 +499,11 @@ impl<'s> Engine<'s> {
         if invalid {
             let value = std::mem::take(&mut self.text_buffer);
             let err = Recoverable {
-                span: to_span(buf_span.unwrap_or(ReaderSpan::new(0, 0))),
+                span: buf_span.unwrap_or(Span::new(0, 0)),
                 attribute: None,
                 problem: Problem::InvalidValue {
                     kind: ValueKind::Text,
-                    value: &value,
+                    value: Cow::Borrowed(&value),
                     expected: self.current_step,
                 },
             };
@@ -509,7 +525,7 @@ impl<'s> Engine<'s> {
     /// alongside elements).
     fn flush_text_before_child(
         &mut self,
-        ns: &NamespaceScope<'_>,
+        ns: &dyn Scope,
         sink: &mut Sink<'_>,
     ) -> Result<(), Overflow> {
         if self.text_buffer.is_empty() {
@@ -521,7 +537,7 @@ impl<'s> Engine<'s> {
         if !whitespace && !self.match_untyped_text()? {
             // `ns` is the scope of the child
             self.report_text_not_allowed(
-                buf_span.unwrap_or(ReaderSpan::new(0, 0)),
+                buf_span.unwrap_or(Span::new(0, 0)),
                 ns.parent_element(),
                 ns,
                 sink,
@@ -544,14 +560,14 @@ impl<'s> Engine<'s> {
 
     fn report_text_not_allowed(
         &mut self,
-        span: ReaderSpan,
-        element: QualifiedName<'_>,
-        ns: &NamespaceScope<'_>,
+        span: Span,
+        element: event::QualifiedName<'_>,
+        ns: &dyn Scope,
         sink: &mut Sink<'_>,
     ) {
         self.report(
             Recoverable {
-                span: to_span(span),
+                span,
                 attribute: None,
                 problem: Problem::NotAllowed {
                     event: Event::Text,
@@ -564,14 +580,14 @@ impl<'s> Engine<'s> {
         );
     }
 
-    fn append_str(&mut self, s: &str, span: ReaderSpan) -> Result<(), LimitReached> {
+    fn append_str(&mut self, s: &str, span: Span) -> Result<(), LimitReached> {
         // Buffer text for deferred processing — text fragments split by
         // PIs/comments must be concatenated before validation (spec 6.2.7).
         self.text_buffer.push_str(s);
         extend_span(&mut self.text_buffer_span, span);
         if self.text_buffer.len() > MAX_TEXT_BUFFER {
             return Err(LimitReached {
-                span: to_span(self.text_buffer_span.unwrap_or(span)),
+                span: self.text_buffer_span.unwrap_or(span),
                 limit: Limit::TextTooLong,
             });
         }
@@ -587,32 +603,34 @@ impl<'s> Engine<'s> {
     /// position the element itself was expected at. `None` means there is no sound state to
     /// continue from and the caller should leave its position untouched.
     ///
-    /// Every name is checked to be a valid NCName here, since the reader does not check them:
-    /// looking it up in the schema's names proves a name valid, as every name in the schema is,
-    /// and any other name is checked explicitly.
+    /// Every name has the engine's [`NameCheck`] applied here, since the reader does not check
+    /// them.
     ///
     /// The outer `Result` fails only if the pattern table overflows, which is fatal.
     fn close_element_start<'e>(
         &mut self,
-        ns: &NamespaceScope<'_>,
-        element: &StartElement<'e>,
+        ns: &dyn Scope,
+        element: StartElement<'e, impl Iterator<Item = event::Attribute<'e>>>,
     ) -> Result<Result<PatId, CloseStartError<'e>>, Overflow> {
         let pat_id = self.current_step;
-        let next_pat = match self.store.schema_names().key(&element.name) {
-            Some(key) => self.store.start_tag_open_deriv(pat_id, key)?,
-            None => PAT_NOT_ALLOWED,
+        let key = self
+            .store
+            .schema_names()
+            .key(&element.name, self.name_check);
+        let next_pat = match key {
+            Ok(key) => self.store.start_tag_open_deriv(pat_id, key)?,
+            Err(InvalidName) => PAT_NOT_ALLOWED,
         };
         if matches!(self.store.patt(next_pat), Pat::NotAllowed) {
-            let problem = if !element.name.local_name.is_valid() {
-                Problem::InvalidName(Construct::Element)
-            } else {
-                Problem::NotAllowed {
+            let problem = match key {
+                Ok(_) => Problem::NotAllowed {
                     event: Event::StartElement,
                     expected: pat_id,
-                }
+                },
+                Err(InvalidName) => Problem::InvalidName(Construct::Element),
             };
             let err = Recoverable {
-                span: to_span(element.name_span),
+                span: element.name_span,
                 attribute: None,
                 problem,
             };
@@ -627,18 +645,19 @@ impl<'s> Engine<'s> {
         // is reported, to keep one error per start tag.
         let mut pat = next_pat;
         let mut first_attr_error = None;
-        for attr in element.attributes() {
+        for attr in element.attributes {
             // The position once the attribute's name has matched, if it has
             let mut named = None;
-            let derived = match self.store.schema_names().key(&attr.name) {
-                Some(key) => {
+            let key = self.store.schema_names().key(&attr.name, self.name_check);
+            let derived = match key {
+                Ok(key) => {
                     let mid = self.store.start_att_deriv(pat, key)?;
                     if !matches!(self.store.patt(mid), Pat::NotAllowed) {
                         named = Some(mid);
                     }
-                    self.store.att_value_deriv(mid, attr.value, ns)?
+                    self.store.att_value_deriv(mid, &attr.value, ns)?
                 }
-                None => PAT_NOT_ALLOWED,
+                Err(InvalidName) => PAT_NOT_ALLOWED,
             };
             if matches!(self.store.patt(derived), Pat::NotAllowed) {
                 if first_attr_error.is_none() {
@@ -648,7 +667,7 @@ impl<'s> Engine<'s> {
                         {
                             // The name was allowed, and its value is checked by datatype
                             Recoverable {
-                                span: to_span(attr.value_span),
+                                span: attr.value_span,
                                 attribute: Some(attr.qualified_name()),
                                 problem: Problem::InvalidValue {
                                     kind: ValueKind::Attribute,
@@ -658,15 +677,14 @@ impl<'s> Engine<'s> {
                             }
                         } else {
                             Recoverable {
-                                span: to_span(attr.name_span),
+                                span: attr.name_span,
                                 attribute: Some(attr.qualified_name()),
-                                problem: if attr.name.local_name.is_valid() {
-                                    Problem::NotAllowed {
+                                problem: match key {
+                                    Ok(_) => Problem::NotAllowed {
                                         event: Event::Attribute,
                                         expected: pat_id,
-                                    }
-                                } else {
-                                    Problem::InvalidName(Construct::Attribute)
+                                    },
+                                    Err(InvalidName) => Problem::InvalidName(Construct::Attribute),
                                 },
                             }
                         },
@@ -698,7 +716,7 @@ impl<'s> Engine<'s> {
         // known to be invalid (via `error` below), so this only affects which further errors
         // get reported for the rest of the document.
         let error = first_attr_error.unwrap_or(Recoverable {
-            span: to_span(element.close_span),
+            span: element.close_span,
             attribute: None,
             problem: Problem::NotAllowed {
                 event: Event::StartTagEnd,
@@ -711,10 +729,10 @@ impl<'s> Engine<'s> {
         Ok(Err(CloseStartError { error, recovery }))
     }
 
-    fn handle_start_tag_close(
+    fn handle_start_tag_close<'a>(
         &mut self,
-        ns: &NamespaceScope<'_>,
-        element: &StartElement<'_>,
+        ns: &dyn Scope,
+        element: StartElement<'a, impl Iterator<Item = event::Attribute<'a>>>,
         sink: &mut Sink<'_>,
     ) -> Result<(), Overflow> {
         match self.close_element_start(ns, element)? {
@@ -752,11 +770,11 @@ impl<'s> Engine<'s> {
     /// from its content position `content`.  Where the content is typed, a value is what is
     /// missing, so the empty value is reported as not valid; otherwise something else required
     /// is missing, and the end tag is reported as too early.
-    fn unclosed_content_error(&self, content: PatId, span: ReaderSpan) -> Recoverable<'static> {
+    fn unclosed_content_error(&self, content: PatId, span: Span) -> Recoverable<'static> {
         let problem = if self.store.patt(content).is_text_typed() {
             Problem::InvalidValue {
                 kind: ValueKind::Text,
-                value: "",
+                value: Cow::Borrowed(""),
                 expected: content,
             }
         } else {
@@ -766,7 +784,7 @@ impl<'s> Engine<'s> {
             }
         };
         Recoverable {
-            span: to_span(span),
+            span,
             attribute: None,
             problem,
         }
@@ -774,8 +792,8 @@ impl<'s> Engine<'s> {
 
     fn handle_end_tag(
         &mut self,
-        ns: &NamespaceScope<'_>,
-        span: ReaderSpan,
+        ns: &dyn Scope,
+        span: Span,
         sink: &mut Sink<'_>,
     ) -> Result<(), Overflow> {
         let result = if self.last_was_start_element {
@@ -810,10 +828,10 @@ impl<'s> Engine<'s> {
     }
 
     /// Validates the whole of an empty-element tag, which is complete as soon as it starts.
-    fn handle_empty_element(
+    fn handle_empty_element<'a>(
         &mut self,
-        ns: &NamespaceScope<'_>,
-        element: &StartElement<'_>,
+        ns: &dyn Scope,
+        element: StartElement<'a, impl Iterator<Item = event::Attribute<'a>>>,
         sink: &mut Sink<'_>,
     ) -> Result<(), Overflow> {
         let span = element.close_span;
@@ -870,10 +888,10 @@ struct Events<'e, 's> {
 impl Handler for Events<'_, '_> {
     type Error = LimitReached;
 
-    fn start_element(
+    fn start_element<'a>(
         &mut self,
-        ns: &NamespaceScope<'_>,
-        element: &StartElement<'_>,
+        ns: &dyn Scope,
+        element: StartElement<'a, impl Iterator<Item = event::Attribute<'a>>>,
     ) -> Result<(), LimitReached> {
         let Events { engine, sink } = self;
         if engine.skip_depth > 0 {
@@ -882,13 +900,14 @@ impl Handler for Events<'_, '_> {
             }
             return Ok(());
         }
+        engine.make_room();
         // The parent has a child element, so none of its text is typed any more
         //
         // We pass namespace info because our API requires it, but this is the namespace
         // context of this element, not the parent.  That doesn't matter since we are not
         // treating the sibling text children as typed in this path, so diagnostics will not need
         // to resolve prefixes on QName values
-        let too_many = too_many_patterns(to_span(element.name_span));
+        let too_many = too_many_patterns(element.name_span);
         engine
             .flush_text_before_child(ns, sink)
             .map_err(&too_many)?;
@@ -904,37 +923,29 @@ impl Handler for Events<'_, '_> {
         }
     }
 
-    fn end_element(
-        &mut self,
-        ns: &NamespaceScope<'_>,
-        span: ReaderSpan,
-    ) -> Result<(), LimitReached> {
+    fn end_element(&mut self, ns: &dyn Scope, span: Span) -> Result<(), LimitReached> {
         let Events { engine, sink } = self;
         if engine.skip_depth > 0 {
             engine.skip_depth -= 1;
             return Ok(());
         }
+        engine.make_room();
         // `ns` is still the scope of the element that the text is in
         let text_span = engine.text_buffer_span.unwrap_or(span);
         engine
             .flush_typed_text(ns, sink)
-            .map_err(too_many_patterns(to_span(text_span)))?;
+            .map_err(too_many_patterns(text_span))?;
         // Back in the parent, which has now had a child element
         engine.text_typed = false;
         engine
             .handle_end_tag(ns, span, sink)
-            .map_err(too_many_patterns(to_span(span)))
+            .map_err(too_many_patterns(span))
     }
 
     /// Buffers typed text, to check once it is known whether a child element or the end tag
     /// follows it.  Untyped text is checked straight away, since only whether it holds anything
     /// but whitespace matters.
-    fn text(
-        &mut self,
-        _ns: &NamespaceScope<'_>,
-        s: &str,
-        span: ReaderSpan,
-    ) -> Result<(), LimitReached> {
+    fn text(&mut self, s: &str, span: Span) -> Result<(), LimitReached> {
         let engine = &mut *self.engine;
         // Any text content (even whitespace) means this element is not empty,
         // so clear the flag that would trigger an empty-text derivative on close.
@@ -950,7 +961,7 @@ impl Handler for Events<'_, '_> {
             return Ok(());
         }
         engine.untyped_text_matched = true;
-        let run = to_span(engine.untyped_text_span.unwrap_or(span));
+        let run = engine.untyped_text_span.unwrap_or(span);
         let matched = engine
             .match_untyped_text()
             .map_err(too_many_patterns(run))?;
@@ -960,17 +971,12 @@ impl Handler for Events<'_, '_> {
 
     /// Typed text stays buffered past the end of its run, until the next element event shows
     /// how to check it.
-    fn end_text(&mut self, ns: &NamespaceScope<'_>) -> Result<(), LimitReached> {
+    fn end_text(&mut self, ns: &dyn Scope) -> Result<(), LimitReached> {
         let Events { engine, sink } = self;
         engine.untyped_text_matched = false;
         let span = engine.untyped_text_span.take();
         if std::mem::take(&mut engine.untyped_text_failed) {
-            engine.report_text_not_allowed(
-                span.unwrap_or(ReaderSpan::new(0, 0)),
-                ns.element(),
-                ns,
-                sink,
-            );
+            engine.report_text_not_allowed(span.unwrap_or(Span::new(0, 0)), ns.element(), ns, sink);
         }
         Ok(())
     }
@@ -1275,6 +1281,7 @@ mod tests {
         f.valid(r#"<root xmlns:p="urn:other"><v xmlns:p="urn:a">p:x</v></root>"#);
         f.invalid(r#"<root xmlns:p="urn:a"><v xmlns:p="urn:other">p:x</v></root>"#);
         f.invalid(r#"<root xmlns:p="urn:other"><v xmlns:p="urn:a">p:x</v><v>p:x</v></root>"#);
+        f.valid(r#"<root xmlns:p="urn:a"><item xmlns:p="urn:other">p:y</item><v>p:x</v></root>"#);
         // Unprefixed names take the default namespace in scope
         f.valid(r#"<root><v xmlns="urn:a">x</v></root>"#);
         f.invalid(r#"<root><v xmlns="urn:a">x</v><v>x</v></root>"#);
@@ -1772,7 +1779,8 @@ mod tests {
     // position in every ancestor.  In this schema the position within each `e` depends on
     // whether the child `e` was preceded by `a` or `b`, so every distinct path from the root
     // yields a new chain, and a full binary tree of modest depth (far below MAX_ELEMENT_DEPTH)
-    // visits enough distinct paths to exhaust the 16-bit pattern table.
+    // visits enough distinct paths to fill the 16-bit pattern table, though it needs few of the
+    // chains at any one time.
     const WIDE_SCHEMA: &str = "
         start = e
         e = element e { ((element a { empty }, e?, element a { empty })
@@ -1800,15 +1808,169 @@ mod tests {
     }
 
     #[test]
+    fn unused_patterns_do_not_exhaust_the_table() {
+        assert_matches!(validate_doc(WIDE_SCHEMA, &wide(14)), Ok(()));
+    }
+
+    /// A schema of `n` elements that are all named `e`, in which what may follow an `e` depends on
+    /// which of them it and its parent matched.
+    fn ambiguous_followers(n: usize) -> String {
+        let mut schema = "start = e0\n".to_string();
+        for i in 0..n {
+            let children: Vec<_> = (0..n)
+                .map(|j| format!("(e{j}, x{}?)", (i + j) % n))
+                .collect();
+            schema.push_str(&format!(
+                "x{i} = element x{i} {{ empty }}
+                e{i} = element e {{ element y{i} {{ empty }}?, ({})? }}\n",
+                children.join(" | ")
+            ));
+        }
+        schema
+    }
+
+    #[test]
+    fn end_tags_are_given_room() {
+        // Here end tags derive more patterns than start tags do, and many follow each other
+        let depth = 200;
+        let doc = "<e>".repeat(depth) + &"</e>".repeat(depth);
+        assert_matches!(validate_doc(&ambiguous_followers(6), &doc), Ok(()));
+    }
+
+    #[test]
     fn exhausting_patterns_is_reported() {
+        // Every open `e` needs patterns until it ends, so at some depth compacting cannot help
+        let f = Fixture::correct(&ambiguous_followers(6));
+        let mut case = Case::new(&f.schema);
+        let depth = 1000;
+        let doc = "<e>".repeat(depth) + &"</e>".repeat(depth);
         // The document is valid, so it must not be reported as invalid against the schema.
-        let errors = validate_doc(WIDE_SCHEMA, &wide(16)).unwrap_err();
+        let errors = case.validate_all(doc.as_bytes()).unwrap_err();
         assert!(
             matches!(&errors[..], [e] if e.kind == "Limit(TooManyPatterns)"),
             "{} errors, first: {:?}",
             errors.len(),
             errors.first()
         );
+
+        // The validator can then be reused for another document
+        assert_matches!(case.validate_all(b"<e><e/></e>"), Ok(()));
+    }
+
+    #[test]
+    fn compacting_is_not_repeated_for_little_gain() {
+        let f = Fixture::correct("start = element e { text }");
+        let mut v = Validator::new(&f.schema);
+        let store = &mut v.engine.store;
+        // A position that needs nearly the whole table
+        let mut position = f.schema.start();
+        for _ in 0..60_000 {
+            position = store.group(position, position).unwrap();
+        }
+        assert!(store.needs_compacting());
+        store.compact(position);
+        assert!(!store.needs_compacting());
+
+        // The next document might not need as much
+        store.start_document();
+        assert!(store.needs_compacting());
+    }
+
+    /// Validates `doc`, returning the errors with their explanations.  Compacts the pattern table
+    /// after every tag and every text node if `compact` is set.
+    fn errors_when_compacting(schema: &Schema, doc: &str, compact: bool) -> Vec<String> {
+        let mut v = Validator::new(schema);
+        let mut errors = vec![];
+        let mut report = |err: Error<'_>| {
+            let explanation = match err.kind() {
+                ErrorKind::Schema(Violation::NotAllowed(e)) => format!("{:?}", e.expected()),
+                ErrorKind::Schema(Violation::InvalidValue(e)) => format!("{:?}", e.reasons()),
+                _ => String::new(),
+            };
+            errors.push(format!("{:?} {err}: {explanation}", err.span()));
+        };
+        let mut start = 0;
+        for (i, c) in doc.char_indices() {
+            let end = match c {
+                '<' => i,
+                '>' => i + 1,
+                _ => continue,
+            };
+            start += v.feed(&doc.as_bytes()[start..end], &mut report).unwrap();
+            if compact {
+                v.engine.current_step = v.engine.store.compact(v.engine.current_step);
+            }
+        }
+        let _ = v.finish(&doc.as_bytes()[start..], report);
+        errors
+    }
+
+    #[test]
+    fn compacting_does_not_change_errors() {
+        // The elements differ in what they allow for the same attribute, text or child, so that
+        // anything remembered about a discarded pattern is wrong for the one that takes its id.
+        // What `g` contains, and then what follows it, narrows down which `g` it was.
+        let schema = r#"
+            start = e
+            e = element e { (a | b | c | d | e | (g1, a) | (g2, b) | h | i | j)* }
+            a = element a { attribute n { xsd:int }, attribute m { "1" }?, empty }
+            b = element b { attribute n { "x" }, attribute m { text }?, ("y" | "") }
+            c = element c { attribute n { text }?, list { (xsd:int, xsd:int)* } }
+            d = element d { mixed { a?, b? } }
+            g1 = element g { text, a? }
+            g2 = element g { b?, text }
+            h = element h { ((a, b) | (a, c)) & d? }
+            i = element i { (a?, b?)+, c? }
+            j = element j { (a | attribute n { text } | b)+ }
+        "#;
+        let parts = [
+            "<a n='1'/>",
+            "<a n='x' m='2'/>",
+            "<b n='x' m='2'/>",
+            "<b n='1'>y</b>",
+            "<b n='x'>z</b>",
+            "<c n='x'> </c>",
+            "<c>1 2</c>",
+            "<c>1 x</c>",
+            "<d/>",
+            "<d>s<a n='1'/>t<b n='x'/>u</d>",
+            "<d><b n='x'/>s<a n='1'/></d>",
+            "text",
+            "<g>t</g><a n='1'/>",
+            "<g><b n='x'/>t</g><b n='x'/>",
+            "<g>t<b n='x'/></g><b n='x'/>",
+            "<h><a n='1'/><d/><c>1 2</c></h>",
+            "<h><a n='1'/><d/><a n='1'/></h>",
+            "<i><a n='1'/><b n='x'/><a n='1'/><c/></i>",
+            "<j n='1'><a n='1'/><b n='x'/><c/></j>",
+        ];
+        let f = Fixture::correct(schema);
+        for x in parts {
+            for y in parts {
+                let doc = format!("<e>{x}{y}<e>{y}{x}</e>{x}</e>");
+                assert_eq!(
+                    errors_when_compacting(&f.schema, &doc, true),
+                    errors_when_compacting(&f.schema, &doc, false),
+                    "{doc}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compacting_keeps_patterns_shared() {
+        let f = Fixture::correct(WIDE_SCHEMA);
+        let mut case = Case::new(&f.schema);
+        case.feed(b"<e><a/><e><b/><e>").unwrap();
+        let store = &case.v.engine.store;
+        store.compact(case.v.engine.current_step);
+        let len = store.inner.borrow().patterns.len();
+        assert!(len > f.schema.len());
+        for i in f.schema.len()..len {
+            // Deriving the same pattern again finds this one, rather than adding another
+            let id = super::PatId(i as u16);
+            assert_eq!(store.push(store.patt(id)), Ok(id));
+        }
     }
 
     #[test]
@@ -2329,6 +2491,43 @@ mod tests {
             .unwrap_err()
             .remove(0);
         assert_eq!(err.kind, "Xml(DuplicateAttribute)");
+    }
+
+    #[test]
+    fn forbidden_namespace_declarations_rejected() {
+        const XML: &str = "http://www.w3.org/XML/1998/namespace";
+        const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
+        let f = Fixture::correct("start = element * { attribute * { text }* }");
+        let xml_uri = format!("Xml(ReservedNamespaceUri {{ uri: {XML:?} }})");
+        let xmlns_uri = format!("Xml(ReservedNamespaceUri {{ uri: {XMLNS:?} }})");
+        let xml_prefix = r#"Xml(ReservedNamespacePrefix { prefix: "xml" })"#;
+        let xmlns_prefix = r#"Xml(ReservedNamespacePrefix { prefix: "xmlns" })"#;
+        for (name, uri, expected) in [
+            ("xmlns:p", "", "Xml(EmptyNamespaceUri)"),
+            ("xmlns:xml", "", xml_prefix),
+            ("xmlns:xml", "urn:x", xml_prefix),
+            ("xmlns:xml", XMLNS, xml_prefix),
+            ("xmlns:xmlns", "urn:x", xmlns_prefix),
+            ("xmlns:xmlns", XMLNS, xmlns_prefix),
+            ("xmlns:p", XML, xml_uri.as_str()),
+            ("xmlns", XML, xml_uri.as_str()),
+            // The URI is compared after expanding references
+            (
+                "xmlns",
+                "&#x68;ttp://www.w3.org/XML/1998/namespace",
+                xml_uri.as_str(),
+            ),
+            ("xmlns:p", XMLNS, xmlns_uri.as_str()),
+            ("xmlns", XMLNS, xmlns_uri.as_str()),
+        ] {
+            let doc = format!("<e {name}='{uri}'/>");
+            let mut v = Case::new(&f.schema);
+            let err = v.validate_all(doc.as_bytes()).unwrap_err().remove(0);
+            assert_eq!(err.kind, expected, "{doc}");
+            assert_eq!(err.span, 3..3 + name.len() as u64, "{doc}");
+        }
+        f.valid("<e xmlns=''/>");
+        f.valid(&format!("<e xmlns:xml='{XML}' xml:lang='en'/>"));
     }
 
     #[test]

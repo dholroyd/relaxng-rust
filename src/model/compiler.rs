@@ -217,11 +217,6 @@ pub enum RelaxError {
         def_id: String,
         def_span: SourceSpan,
     },
-    /// An element pattern may not appear as the child of an attribute pattern
-    ElementAsChildOfAttribute {
-        attribute_span: SourceSpan,
-        element_span: SourceSpan,
-    },
     RestrictionViolation(restrictions::Violation),
     RecursiveInclude {
         name: String,
@@ -289,9 +284,6 @@ impl RelaxError {
                 this_span: span, ..
             }
             | RelaxError::RecursiveReference { ref_span: span, .. }
-            | RelaxError::ElementAsChildOfAttribute {
-                element_span: span, ..
-            }
             | RelaxError::RecursiveInclude { span, .. }
             | RelaxError::IncludedFileMustBeGrammar { span }
             | RelaxError::OverrideMissingFromInclude {
@@ -358,9 +350,6 @@ impl fmt::Display for RelaxError {
             RelaxError::DatatypeError(err) => err.fmt(f),
             RelaxError::RecursiveReference { ref_id, .. } => {
                 write!(f, "Recursive reference to {ref_id:?}")
-            }
-            RelaxError::ElementAsChildOfAttribute { .. } => {
-                f.write_str("An Element may not appear within an attribute definition")
             }
             RelaxError::RestrictionViolation(violation) => {
                 write!(f, "Schema restriction violated: {}", violation.kind)
@@ -532,12 +521,6 @@ pub(crate) enum Context<'a> {
     Element {
         parent: &'a Context<'a>,
     },
-    // We track attributes as another context so that we can prevent Element patterns from appearing
-    // as children of attributes
-    Attribute {
-        parent: &'a Context<'a>,
-        span: SourceSpan,
-    },
 }
 impl<'a> Context<'a> {
     pub fn new(file: Arc<SourceFile>) -> Context<'a> {
@@ -616,19 +599,8 @@ impl<'a> Context<'a> {
     }
 
     /// Creates a new context for the body of an element
-    fn new_element(&self, element_span: SourceSpan) -> Result<Context<'_>, RelaxError> {
-        if let Some(attribute_span) = self.parent_attribute() {
-            return Err(RelaxError::ElementAsChildOfAttribute {
-                attribute_span,
-                element_span,
-            });
-        }
-        Ok(Context::Element { parent: self })
-    }
-
-    /// Creates a new context for the body of an element
-    fn new_attribute(&self, span: SourceSpan) -> Context<'_> {
-        Context::Attribute { parent: self, span }
+    fn new_element(&self) -> Context<'_> {
+        Context::Element { parent: self }
     }
 
     /// For an include-overrides block, the context of the file containing the `include`.
@@ -650,8 +622,7 @@ impl<'a> Context<'a> {
             Context::IncludeOverrides { .. } => self.includer().file(),
             Context::Grammar { parent, .. }
             | Context::Define { parent, .. }
-            | Context::Element { parent }
-            | Context::Attribute { parent, .. } => parent.file(),
+            | Context::Element { parent } => parent.file(),
         }
     }
 
@@ -672,8 +643,7 @@ impl<'a> Context<'a> {
             Context::IncludeOverrides { .. } => self.includer().default_namespace_uri(),
             Context::Grammar { parent, .. }
             | Context::Define { parent, .. }
-            | Context::Element { parent }
-            | Context::Attribute { parent, .. } => parent.default_namespace_uri(),
+            | Context::Element { parent } => parent.default_namespace_uri(),
         }
     }
 
@@ -706,8 +676,7 @@ impl<'a> Context<'a> {
             Context::IncludeOverrides { .. } => self.includer().inherited_namespace_uri(),
             Context::Grammar { parent, .. }
             | Context::Define { parent, .. }
-            | Context::Element { parent }
-            | Context::Attribute { parent, .. } => parent.inherited_namespace_uri(),
+            | Context::Element { parent } => parent.inherited_namespace_uri(),
         }
     }
 
@@ -747,8 +716,7 @@ impl<'a> Context<'a> {
             Context::IncludeOverrides { .. }
             | Context::Grammar { .. }
             | Context::Define { .. }
-            | Context::Element { .. }
-            | Context::Attribute { .. } => {
+            | Context::Element { .. } => {
                 unreachable!("Not expecting to see namespace declarations in this context")
             }
         }
@@ -779,8 +747,7 @@ impl<'a> Context<'a> {
             Context::IncludeOverrides { .. } => self.includer().namespace_decl(prefix),
             Context::Grammar { parent, .. }
             | Context::Define { parent, .. }
-            | Context::Element { parent }
-            | Context::Attribute { parent, .. } => parent.namespace_decl(prefix),
+            | Context::Element { parent } => parent.namespace_decl(prefix),
         }
     }
 
@@ -812,8 +779,7 @@ impl<'a> Context<'a> {
             Context::IncludeOverrides { .. }
             | Context::Grammar { .. }
             | Context::Define { .. }
-            | Context::Element { .. }
-            | Context::Attribute { .. } => {
+            | Context::Element { .. } => {
                 unreachable!("Not expecting to see datatype declarations in this context")
             }
         }
@@ -838,8 +804,7 @@ impl<'a> Context<'a> {
             Context::IncludeOverrides { .. } => self.includer().datatype_uri_for_prefix(prefix),
             Context::Grammar { parent, .. }
             | Context::Define { parent, .. }
-            | Context::Element { parent }
-            | Context::Attribute { parent, .. } => parent.datatype_uri_for_prefix(prefix),
+            | Context::Element { parent } => parent.datatype_uri_for_prefix(prefix),
         }
     }
 
@@ -850,8 +815,7 @@ impl<'a> Context<'a> {
             | Context::IncludeOverrides { parent }
             | Context::Grammar { parent, .. }
             | Context::Define { parent, .. }
-            | Context::Element { parent }
-            | Context::Attribute { parent, .. } => parent.defines(),
+            | Context::Element { parent } => parent.defines(),
         }
     }
 
@@ -926,9 +890,6 @@ impl<'a> Context<'a> {
             Context::Element { .. } => {
                 unreachable!("Not expecting definition within an element")
             }
-            Context::Attribute { .. } => {
-                unreachable!("Not expecting definition within an element")
-            }
         }
     }
 
@@ -939,8 +900,7 @@ impl<'a> Context<'a> {
             }
             Context::Include { parent, .. }
             | Context::IncludeOverrides { parent }
-            | Context::Element { parent }
-            | Context::Attribute { parent, .. } => parent.get_ref(ref_id),
+            | Context::Element { parent } => parent.get_ref(ref_id),
             Context::Define { parent, id } => {
                 if id == ref_id {
                     panic!("unexpected ref lookup of {id:?} within its own definition");
@@ -1014,8 +974,7 @@ impl<'a> Context<'a> {
             Context::Include { parent, .. }
             | Context::IncludeOverrides { parent }
             | Context::Define { parent, .. }
-            | Context::Element { parent }
-            | Context::Attribute { parent, .. } => parent.acquire_ref(ref_id, span),
+            | Context::Element { parent } => parent.acquire_ref(ref_id, span),
         }
     }
 
@@ -1029,21 +988,8 @@ impl<'a> Context<'a> {
             Context::Include { parent, .. }
             | Context::IncludeOverrides { parent }
             | Context::Define { parent, .. }
-            | Context::Element { parent }
-            | Context::Attribute { parent, .. } => parent.acquire_parent_ref(id, span),
+            | Context::Element { parent } => parent.acquire_parent_ref(id, span),
             Context::Grammar { parent, .. } => parent.acquire_ref(id, span),
-        }
-    }
-    // Returns Some if the parent definition for which this is the context is defining an
-    // attribute, and None otherwise
-    fn parent_attribute(&self) -> Option<SourceSpan> {
-        match self {
-            Context::Root { .. } | Context::Grammar { .. } => None,
-            Context::Attribute { span, .. } => Some(*span),
-            Context::Include { parent, .. }
-            | Context::IncludeOverrides { parent }
-            | Context::Define { parent, .. }
-            | Context::Element { parent } => parent.parent_attribute(),
         }
     }
 
@@ -1057,8 +1003,7 @@ impl<'a> Context<'a> {
             Context::Grammar { parent, .. }
             | Context::IncludeOverrides { parent }
             | Context::Define { parent, .. }
-            | Context::Element { parent }
-            | Context::Attribute { parent, .. } => parent.check_include(span, this_file),
+            | Context::Element { parent } => parent.check_include(span, this_file),
             Context::Include { parent, file, .. } => {
                 if this_file.name() == file.name() {
                     return Err(RelaxError::RecursiveInclude {
@@ -1676,7 +1621,7 @@ impl<FS: Files> Compiler<FS> {
         let span = ctx.convert_span(&element.span);
         restrictions::check_name_class_restrictions(&name_class, span)
             .map_err(RelaxError::RestrictionViolation)?;
-        let mut el_ctx = ctx.new_element(span)?;
+        let mut el_ctx = ctx.new_element();
         Ok(model::Pattern::Element(
             name_class,
             Box::new(self.compile_pattern(&mut el_ctx, &element.pattern)?),
@@ -1693,10 +1638,9 @@ impl<FS: Files> Compiler<FS> {
         let span = ctx.convert_span(&attribute.span);
         restrictions::check_name_class_restrictions(&name_class, span)
             .map_err(RelaxError::RestrictionViolation)?;
-        let mut att_ctx = ctx.new_attribute(span);
         Ok(model::Pattern::Attribute(
             name_class,
-            Box::new(self.compile_pattern(&mut att_ctx, &attribute.pattern)?),
+            Box::new(self.compile_pattern(ctx, &attribute.pattern)?),
             span,
             None,
         ))
@@ -3020,6 +2964,52 @@ mod tests {
             restrictions::RestrictionKind::AttributeInfiniteNameClass
         );
         assert_eq!(line, 1);
+    }
+
+    #[test]
+    fn element_in_attribute_is_rejected() {
+        for (schema, element_line) in [
+            (
+                "start = element r {\n attribute a {\n element b { empty } } }",
+                2,
+            ),
+            (
+                "start = element r {\n attribute a { E } }\nE = element b { empty }",
+                2,
+            ),
+            (
+                "start = element r {\n attribute a { grammar {\n start = element b { empty } } } }",
+                2,
+            ),
+            // E is first reached where it's allowed
+            (
+                "start = element r { E,\n attribute a { E } }\nE = element b { empty }",
+                2,
+            ),
+        ] {
+            let mut c = Compiler::new(MemFiles(vec![("test.rnc", schema)]), Syntax::Compact);
+            let Err(RelaxError::RestrictionViolation(v)) = c.compile(Path::new("test.rnc")) else {
+                panic!("expected a restriction violation: {schema}");
+            };
+            assert_matches!(
+                v.kind,
+                restrictions::RestrictionKind::AttributeContainsElement,
+                "{schema}"
+            );
+            assert_eq!(line_of(&c, v.span), element_line, "{schema}");
+            let attribute = v.other_span.expect("other span");
+            assert_eq!(line_of(&c, attribute), 1, "{schema}");
+        }
+    }
+
+    #[test]
+    fn element_in_attribute_is_allowed_where_simplified_away() {
+        for schema in [
+            "start = element r { attribute a { element b { empty }, notAllowed }? }",
+            "start = element r { empty }\nX = attribute a { element b { empty } }",
+        ] {
+            compile_compact(schema).unwrap_or_else(|e| panic!("{schema}: {e:?}"));
+        }
     }
 
     #[test]

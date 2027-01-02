@@ -13,7 +13,8 @@ enum ContentType {
 /// Tracks ancestor context for section 7.1 prohibited-path checks
 #[derive(Clone, Copy)]
 struct Flags {
-    in_attribute: bool,
+    /// The span of the enclosing attribute
+    in_attribute: Option<SourceSpan>,
     in_list: bool,
     in_data_except: bool,
     in_start: bool,
@@ -23,7 +24,7 @@ struct Flags {
 impl Flags {
     fn start() -> Flags {
         Flags {
-            in_attribute: false,
+            in_attribute: None,
             in_list: false,
             in_data_except: false,
             in_start: true,
@@ -32,9 +33,9 @@ impl Flags {
         }
     }
 
-    fn enter_attribute(self) -> Flags {
+    fn enter_attribute(self, span: SourceSpan) -> Flags {
         Flags {
-            in_attribute: true,
+            in_attribute: Some(span),
             ..self
         }
     }
@@ -69,7 +70,7 @@ impl Flags {
 
     fn enter_element(self) -> Flags {
         Flags {
-            in_attribute: false,
+            in_attribute: None,
             in_list: false,
             in_data_except: false,
             in_start: false,
@@ -80,7 +81,7 @@ impl Flags {
 
     /// A distinct bit for each combination of flags
     fn bit(self) -> u64 {
-        let index = self.in_attribute as u32
+        let index = self.in_attribute.is_some() as u32
             | (self.in_list as u32) << 1
             | (self.in_data_except as u32) << 2
             | (self.in_start as u32) << 3
@@ -95,6 +96,8 @@ impl Flags {
 pub enum RestrictionKind {
     /// 7.1.1: attribute//attribute
     AttributeContainsAttribute,
+    /// 7.1.1: attribute//ref
+    AttributeContainsElement,
     /// 7.1.2: oneOrMore//group//attribute or oneOrMore//interleave//attribute
     DuplicateAttribute,
     /// 7.1.3: list restrictions
@@ -147,6 +150,9 @@ impl std::fmt::Display for RestrictionKind {
         match self {
             RestrictionKind::AttributeContainsAttribute => {
                 write!(f, "attribute must not contain attribute (section 7.1.1)")
+            }
+            RestrictionKind::AttributeContainsElement => {
+                write!(f, "attribute must not contain element (section 7.1.1)")
             }
             RestrictionKind::DuplicateAttribute => {
                 write!(f, "duplicate attribute in oneOrMore (section 7.1.2)")
@@ -258,7 +264,8 @@ pub struct Violation {
     pub kind: RestrictionKind,
     /// The pattern that breaks the restriction
     pub span: SourceSpan,
-    /// For overlap restrictions, the earlier pattern that the one at `span` overlaps with
+    /// For overlap restrictions, the earlier pattern that the one at `span` overlaps with; for
+    /// `AttributeContainsElement`, the attribute
     pub other_span: Option<SourceSpan>,
 }
 
@@ -485,6 +492,13 @@ impl<'a> Checker<'a> {
                 if flags.in_data_except {
                     return Err(at(RestrictionKind::DataExceptContainsElement));
                 }
+                if let Some(attribute) = flags.in_attribute {
+                    return Err(Violation {
+                        kind: RestrictionKind::AttributeContainsElement,
+                        span: *span,
+                        other_span: Some(attribute),
+                    });
+                }
                 if self.collect_element_bodies {
                     self.element_bodies.push(body);
                 }
@@ -499,7 +513,7 @@ impl<'a> Checker<'a> {
             }
 
             Pattern::Attribute(nc, body, span, _) => {
-                if flags.in_attribute {
+                if flags.in_attribute.is_some() {
                     return Err(at(RestrictionKind::AttributeContainsAttribute));
                 }
                 if flags.in_one_or_more_group {
@@ -526,7 +540,7 @@ impl<'a> Checker<'a> {
                     return Err(at(RestrictionKind::AttributeInfiniteNameClass));
                 }
 
-                self.walk(flags.enter_attribute(), body, false)?;
+                self.walk(flags.enter_attribute(*span), body, false)?;
                 let summary = Summary {
                     attributes: vec![Found {
                         name: nc,

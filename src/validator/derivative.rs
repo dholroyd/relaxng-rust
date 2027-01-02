@@ -1,4 +1,4 @@
-use crate::model::datatype::Datatypes;
+use crate::model::datatype::matcher::DatatypeMatcher;
 use foldhash::{HashMap, HashMapExt};
 
 use crate::validator::event::Scope;
@@ -7,7 +7,7 @@ use crate::validator::schema::{Overflow, Pat, PatId, PatternStore};
 use crate::xml_whitespace::{is_all_xml_whitespace, split_xml_whitespace};
 
 /// Checks `text` against `dt`, resolving any QName prefix against the declarations in `ns`.
-fn datatype_is_valid(dt: &Datatypes, text: &str, ns: &dyn Scope) -> bool {
+fn datatype_is_valid(dt: &DatatypeMatcher, text: &str, ns: &dyn Scope) -> bool {
     dt.is_valid_with_ns(text, |p| ns.lookup_prefix(p).map(str::to_owned))
 }
 
@@ -202,7 +202,7 @@ impl PatternStore<'_> {
             }
             Pat::Datatype(dt) => {
                 cx.depends = true;
-                if datatype_is_valid(self.datatype(dt), text, ns) {
+                if datatype_is_valid(self.datatype_matcher(dt), text, ns) {
                     self.mark_covered(pid);
                     self.empty()
                 } else {
@@ -226,7 +226,7 @@ impl PatternStore<'_> {
                 cx.depends = true;
                 let d = self.text_deriv_memo(except, cx)?;
                 let pat2 = self.patt(d);
-                if datatype_is_valid(self.datatype(dt), text, ns) && !pat2.is_nullable() {
+                if datatype_is_valid(self.datatype_matcher(dt), text, ns) && !pat2.is_nullable() {
                     self.mark_covered(pid);
                     self.empty()
                 } else {

@@ -70,14 +70,12 @@ impl Analysis {
     /// Generate a value for a `data` pattern.
     pub fn data_value(
         &self,
-        model: &Model,
         datatype: &Datatypes,
-        except: Option<&Pattern>,
         span: SourceSpan,
         list_item: bool,
         rng: &mut SmallRng,
     ) -> String {
-        self.data[&span].generate(model, datatype, except, list_item, rng)
+        self.data[&span].generate(datatype, list_item, rng)
     }
 
     /// Minimum fuel units required to generate a valid instance of `pattern`, or `usize::MAX` if

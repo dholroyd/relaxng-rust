@@ -24,6 +24,7 @@ nom_locate = "5.0"
 roxmltree = "0.21.1"
 fluent-uri = "0.4.1"
 regex = "1.11.1"
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "nfa-backtrack", "hybrid", "perf-inline", "perf-literal"] }
 regex-syntax = "0.8"
 num-bigint = "0.4.6"
 bigdecimal = "0.4.8"

@@ -94,7 +94,7 @@ impl<'a> Explainer<'a> {
     /// Why `value` is not valid for the datatype, or `None` if it is
     fn datatype_reason(&self, dt: DatatypeId, value: &'a str) -> Option<Reason<'a>> {
         self.store
-            .datatype(dt)
+            .datatype_matcher(dt)
             .explain_invalid(value, |p| self.lookup_prefix(p))
     }
 

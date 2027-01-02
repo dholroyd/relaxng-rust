@@ -1,5 +1,6 @@
 use crate::model::{NameClass, PatRef};
 
+use crate::model::datatype::matcher::DatatypeMatcher;
 use crate::model::{self, datatype};
 use crate::source::SourceSpan;
 use crate::validator::nameclass::{NameKey, NameMatcher, SchemaNames};
@@ -21,6 +22,11 @@ pub(crate) struct Overflow;
 #[derive(Debug)]
 pub enum SchemaError {
     TooManyPatterns,
+    /// A `pattern` facet is valid, but is beyond the limits of the regex engine.
+    Regex {
+        span: SourceSpan,
+        error: regex::Error,
+    },
 }
 
 impl std::fmt::Display for SchemaError {
@@ -32,6 +38,7 @@ impl std::fmt::Display for SchemaError {
                     "Schema exceeds maximum number of patterns ({MAX_PATTERNS})"
                 )
             }
+            SchemaError::Regex { error, .. } => write!(f, "Unsupported pattern facet: {error}"),
         }
     }
 }
@@ -252,7 +259,7 @@ pub struct Schema {
     // Payloads referenced by `Pat` variants.  Entries are interned, so equal payloads share an
     // id.
     names: Box<[NameClass]>,
-    datatypes: Box<[datatype::Datatypes]>,
+    datatypes: Box<[DatatypeMatcher]>,
     datatype_values: Box<[datatype::DatatypeValues]>,
     /// `names` compiled for matching, at the same indexes.
     matchers: Box<[NameMatcher]>,
@@ -272,7 +279,7 @@ impl Schema {
         if builder.overflowed {
             return Err(SchemaError::TooManyPatterns);
         }
-        Ok(builder.finalize(start))
+        builder.finalize(start)
     }
 
     pub(crate) fn start(&self) -> PatId {
@@ -369,6 +376,9 @@ impl PatternStore<'_> {
         &self.compiled.matchers[id.0 as usize]
     }
     pub(crate) fn datatype(&self, id: DatatypeId) -> &datatype::Datatypes {
+        self.datatype_matcher(id).datatype()
+    }
+    pub(crate) fn datatype_matcher(&self, id: DatatypeId) -> &DatatypeMatcher {
         &self.compiled.datatypes[id.0 as usize]
     }
     pub(crate) fn datatype_value(&self, id: DatatypeValueId) -> &datatype::DatatypeValues {
@@ -1081,7 +1091,7 @@ impl SchemaBuilder {
         slot
     }
 
-    fn finalize(mut self, start: PatId) -> Schema {
+    fn finalize(mut self, start: PatId) -> Result<Schema, SchemaError> {
         // Resolve deferred placeholders from mutual recursion.  Iterate until
         // no more progress is made to handle chains (A→B→C).
         let mut made_progress = true;
@@ -1118,17 +1128,24 @@ impl SchemaBuilder {
             .iter()
             .map(|nc| NameMatcher::compile(nc, &mut schema_names))
             .collect();
-        Schema {
+        let datatypes = self
+            .datatypes
+            .into_table()
+            .into_iter()
+            .map(DatatypeMatcher::new)
+            .collect::<Result<_, _>>()
+            .map_err(|(span, error)| SchemaError::Regex { span, error })?;
+        Ok(Schema {
             patterns: patterns.into_boxed_slice(),
             memo,
             span_map: self.span_map,
             start,
             names,
-            datatypes: self.datatypes.into_table(),
+            datatypes,
             datatype_values: self.datatype_values.into_table(),
             matchers,
             schema_names,
-        }
+        })
     }
 }
 

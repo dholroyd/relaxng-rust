@@ -6,9 +6,15 @@ use crate::xml_whitespace::{
     collapse_xml_whitespace, is_xml_whitespace, split_xml_whitespace, trim_xml_whitespace,
 };
 use lazy_static::lazy_static;
+use regex_automata::{
+    meta::{self, Regex},
+    nfa::thompson::WhichCaptures,
+};
+use regex_syntax::hir::Hir;
 use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// XSD 1.0 anyURI lexical check: the value must be a valid URI reference
 /// once the characters that XLink 1.0 §5.4 says to escape (controls, space,
@@ -933,18 +939,20 @@ impl XsdDatatypes {
     /// The facets, as `(name, value)`, that can be shown to leave this datatype with no values.
     /// `None` doesn't mean that there are any.
     pub fn empty_facets(&self) -> Option<Vec<(&'static str, String)>> {
-        use super::Datatype;
         if let Some(EmptyBounds { min, max }) = self.empty_bounds() {
             let bounds = [min, max].into_iter().flatten();
             return Some(bounds.map(|(name, v)| (name, v.to_string())).collect());
         }
         let pattern = self.pattern()?;
-        let mut facets = vec![("pattern", pattern.0.clone())];
+        let mut facets = vec![("pattern", pattern.xsd.clone())];
         if let XsdDatatypes::Boolean(_) = self {
-            let any_valid = ["true", "false", "1", "0"].iter().any(|v| self.is_valid(v));
+            let regex = pattern.compile().ok()?;
+            let any_valid = ["true", "false", "1", "0"]
+                .iter()
+                .any(|v| regex.is_match(v));
             return (!any_valid).then_some(facets);
         }
-        let Some((pattern_min, pattern_max)) = super::xsd_regex::match_lengths(&pattern.hir())
+        let Some((pattern_min, pattern_max)) = super::xsd_regex::match_lengths(pattern.hir())
         else {
             return Some(facets);
         };
@@ -1096,35 +1104,24 @@ impl XsdDatatypes {
             XsdDatatypes::Entities(..) => "ENTITIES",
         }
     }
-
-    /// Validate a value with namespace context, so that the prefix of a QName can be checked
-    /// against the namespace bindings in scope in the instance document.
-    pub fn is_valid_with_ns(
-        &self,
-        value: &str,
-        lookup_ns: impl Fn(&str) -> Option<String>,
-    ) -> bool {
-        use super::Datatype;
-        match self {
-            XsdDatatypes::QName(_) => {
-                self.is_valid(value)
-                    && match parse_qname(value) {
-                        Some((Some(prefix), _)) => lookup_ns(prefix).is_some(),
-                        _ => true,
-                    }
-            }
-            _ => self.is_valid(value),
-        }
-    }
 }
 impl XsdDatatypes {
     /// The value that `text` represents in this datatype's value space, or else the first check
     /// it failed: that `text` is a valid lexical form of the datatype, or that the value is
     /// allowed by its facets.
-    pub(crate) fn parse_value<'s, 'a>(
+    ///
+    /// The datatype must not have a `pattern` facet: see [`Self::parse_value_matching`].
+    fn parse_value<'s, 'a>(&'s self, text: &'a str) -> Result<XsdValue<'a>, Violation<'s>> {
+        self.parse_value_matching(text, None)
+    }
+
+    /// As [`Self::parse_value`], where `regex` is the compiled `pattern` facet.
+    pub(crate) fn parse_value_matching<'s, 'a>(
         &'s self,
         text: &'a str,
+        regex: Option<&Regex>,
     ) -> Result<XsdValue<'a>, Violation<'s>> {
+        debug_assert_eq!(regex.is_some(), self.pattern().is_some());
         // The whiteSpace facet is applied before anything else, so the lexical checks and the
         // pattern / length facets all see the normalized value.
         let normalized = match self {
@@ -1133,8 +1130,8 @@ impl XsdDatatypes {
             _ => collapse_xml_whitespace(text),
         };
         match normalized {
-            Cow::Borrowed(s) => self.parse_normalized(s),
-            Cow::Owned(s) => self.parse_normalized(&s).map(XsdValue::into_owned),
+            Cow::Borrowed(s) => self.parse_normalized(s, regex),
+            Cow::Owned(s) => self.parse_normalized(&s, regex).map(XsdValue::into_owned),
         }
     }
 
@@ -1188,7 +1185,11 @@ impl XsdDatatypes {
 
     /// Parse whitespace-normalized text: check it is in the lexical space, convert it to a value,
     /// and check the value against the datatype's own range and its facets.
-    fn parse_normalized<'s, 'a>(&'s self, s: &'a str) -> Result<XsdValue<'a>, Violation<'s>> {
+    fn parse_normalized<'s, 'a>(
+        &'s self,
+        s: &'a str,
+        regex: Option<&Regex>,
+    ) -> Result<XsdValue<'a>, Violation<'s>> {
         fn string<'a>(
             s: &'a str,
             valid: bool,
@@ -1269,8 +1270,9 @@ impl XsdDatatypes {
         }
         use std::cmp::Ordering::{Equal, Greater, Less};
 
-        if let Some(p) = self.pattern()
-            && !p.is_valid(s)
+        if let Some(regex) = regex
+            && !regex.is_match(s)
+            && let Some(p) = self.pattern()
         {
             return Err(Violation::Pattern(p));
         }
@@ -1373,10 +1375,18 @@ impl XsdDatatypes {
     }
 }
 
-impl super::Datatype for XsdDatatypes {
-    fn is_valid(&self, value: &str) -> bool {
-        self.parse_value(value).is_ok()
+/// The prefix of the `QName` value `text`, if it is not declared
+#[cfg(any(feature = "validator", feature = "exemplifier", test))]
+pub(crate) fn undeclared_prefix<'a>(
+    datatype: &XsdDatatypes,
+    text: &'a str,
+    lookup_ns: impl Fn(&str) -> Option<String>,
+) -> Option<&'a str> {
+    if !matches!(datatype, XsdDatatypes::QName(_)) {
+        return None;
     }
+    let (prefix, _) = parse_qname(text)?;
+    prefix.filter(|prefix| lookup_ns(prefix).is_none())
 }
 
 /// Checks the totalDigits facet, if there is one, against a decimal or integer literal
@@ -1479,10 +1489,6 @@ impl StringFacets {
             LengthFacet::MinMaxLength(_, max) => Some(max),
             LengthFacet::Length(len) => Some(len),
         }
-    }
-
-    pub fn regex(&self) -> Option<&regex::Regex> {
-        self.pattern.as_ref().map(|pat| &pat.1)
     }
 }
 
@@ -2037,30 +2043,55 @@ where
 }
 
 #[derive(Clone)]
-pub struct PatternFacet(String, regex::Regex);
+pub struct PatternFacet {
+    /// As written in the schema
+    xsd: String,
+    /// Shared because datatypes are cloned when interned
+    hir: Arc<Hir>,
+    span: SourceSpan,
+}
 impl PartialEq for PatternFacet {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        self.xsd == other.xsd
     }
 }
 impl Eq for PatternFacet {}
 impl std::hash::Hash for PatternFacet {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.hash(state)
+        self.xsd.hash(state)
     }
 }
 impl fmt::Debug for PatternFacet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
-        f.debug_tuple("PatternFacet").field(&self.0).finish()
+        f.debug_tuple("PatternFacet").field(&self.xsd).finish()
     }
 }
 impl PatternFacet {
-    fn is_valid(&self, value: &str) -> bool {
-        self.1.is_match(value)
+    /// The syntax is already known to be valid, but the regex can still be too large.
+    ///
+    /// The result only supports `is_match`.
+    pub(crate) fn compile(&self) -> Result<Regex, regex::Error> {
+        // These would only slow down building the regex. `dfa` is off unless another crate enables
+        // that feature of `regex-automata`.
+        let config = meta::Config::new()
+            .which_captures(WhichCaptures::None)
+            .onepass(false)
+            .dfa(false);
+        meta::Builder::new()
+            .configure(config)
+            .build_from_hir(&self.hir)
+            .map_err(|e| match e.size_limit() {
+                Some(limit) => regex::Error::CompiledTooBig(limit),
+                None => regex::Error::Syntax(e.to_string()),
+            })
     }
 
-    pub(crate) fn hir(&self) -> regex_syntax::hir::Hir {
-        regex_syntax::parse(self.1.as_str()).expect("already compiled")
+    pub fn span(&self) -> SourceSpan {
+        self.span
+    }
+
+    pub(crate) fn hir(&self) -> &Hir {
+        &self.hir
     }
 }
 
@@ -3317,13 +3348,16 @@ impl Compiler {
     }
 
     fn pattern(&self, ctx: &Context, param: &types::Param) -> Result<PatternFacet, FacetError> {
-        let xsd_pat = param.value.as_string_value();
-        let rust_pat = super::xsd_regex::translate(&xsd_pat).map_err(|msg| {
-            FacetError::InvalidPattern(ctx.convert_span(&param.span), regex::Error::Syntax(msg))
-        })?;
-        regex::Regex::new(&rust_pat)
-            .map(|re| PatternFacet(xsd_pat, re))
-            .map_err(|e| FacetError::InvalidPattern(ctx.convert_span(&param.span), e))
+        let xsd = param.value.as_string_value();
+        let span = ctx.convert_span(&param.span);
+        let invalid = |msg| FacetError::InvalidPattern(span, regex::Error::Syntax(msg));
+        let regex = super::xsd_regex::translate(&xsd).map_err(invalid)?;
+        let hir = regex_syntax::parse(&regex).map_err(|e| invalid(e.to_string()))?;
+        Ok(PatternFacet {
+            xsd,
+            hir: Arc::new(hir),
+            span,
+        })
     }
 }
 
@@ -3357,6 +3391,8 @@ impl QNameVal {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::model::datatype::matcher::DatatypeMatcher;
+    use crate::model::datatype::{Datatype, Datatypes};
     use crate::source::Sources;
     use crate::syntax::types;
     use assert_matches::assert_matches;
@@ -3379,17 +3415,11 @@ mod test {
             "a|b",
             "",
         ] {
-            assert!(
-                crate::model::datatype::Datatype::is_valid(&dt, value),
-                "anyURI must accept {value:?}"
-            );
+            assert!(dt.is_valid(value), "anyURI must accept {value:?}");
         }
         // Still invalid after escaping (Jing rejects these too)
         for value in ["100%", "%zz", "a#b#c", "1abc:foo", ":foo", "http://["] {
-            assert!(
-                !crate::model::datatype::Datatype::is_valid(&dt, value),
-                "anyURI must reject {value:?}"
-            );
+            assert!(!dt.is_valid(value), "anyURI must reject {value:?}");
         }
     }
 
@@ -3409,12 +3439,9 @@ mod test {
         ];
         for (type_name, ascii, non_ascii) in cases {
             let dt = compile_no_params(type_name);
+            assert!(dt.is_valid(ascii), "{type_name} must accept {ascii:?}");
             assert!(
-                crate::model::datatype::Datatype::is_valid(&dt, ascii),
-                "{type_name} must accept {ascii:?}"
-            );
-            assert!(
-                !crate::model::datatype::Datatype::is_valid(&dt, non_ascii),
+                !dt.is_valid(non_ascii),
                 "{type_name} must reject {non_ascii:?}"
             );
         }
@@ -3484,7 +3511,21 @@ mod test {
         c.compile(&ctx, &(0..0), name, &[param]).unwrap()
     }
 
-    use crate::model::datatype::Datatype;
+    impl XsdDatatypes {
+        fn is_valid(&self, value: &str) -> bool {
+            self.is_valid_with_ns(value, |_| Some(String::new()))
+        }
+
+        fn is_valid_with_ns(
+            &self,
+            value: &str,
+            lookup_ns: impl Fn(&str) -> Option<String>,
+        ) -> bool {
+            DatatypeMatcher::new(Datatypes::Xsd(self.clone()))
+                .unwrap()
+                .is_valid_with_ns(value, lookup_ns)
+        }
+    }
 
     #[test]
     fn length_facet_merge_max_then_min() {

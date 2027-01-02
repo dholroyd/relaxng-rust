@@ -159,7 +159,6 @@ pub enum RelaxError {
     /// Loading this file would take the total size of the schema's files over 4 GiB
     SchemaTooLarge(PathBuf),
     IncludeError(SourceSpan, Box<RelaxError>),
-    // TODO: remove nom type from public API
     Parse(SourceSpan, compact::SyntaxError),
     /// In the compact syntax, an operator applied to a `-` (except) expression without
     /// parentheses; the span is that of the operator

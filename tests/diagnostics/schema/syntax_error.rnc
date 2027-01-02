@@ -1,0 +1,4 @@
+start = element a {
+  element b { text }
+  element c { text }
+}

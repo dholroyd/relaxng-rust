@@ -2,7 +2,7 @@ use crate::reason;
 use crate::source_text::{SourceText, Window};
 use annotate_snippets::{AnnotationKind, Group, Level, Snippet};
 use relaxng::model::datatype::{Errors, relax, xsd};
-use relaxng::model::{AnnotationNameError, RelaxError};
+use relaxng::model::{AnnotationNameError, RelaxError, RestrictionKind};
 use relaxng::source::{SourceFile, SourceSpan, Sources, Span};
 use relaxng::validator::{Error, ErrorKind, Expected, Limit, Unsupported, Violation, XmlError};
 use std::io::{self, Cursor, Read, Seek};
@@ -331,16 +331,14 @@ pub fn schema_error(err: &RelaxError) -> Diagnostic<SourceSpan> {
         RelaxError::RecursiveReference {
             ref_span, def_span, ..
         } => d.at(*ref_span).secondary(*def_span, "Definition is here"),
-        RelaxError::ElementAsChildOfAttribute {
-            attribute_span,
-            element_span,
-        } => d
-            .primary(*element_span, "Remove this element")
-            .secondary(*attribute_span, "In this attribute's body"),
         RelaxError::RestrictionViolation(violation) => {
             let d = d.at(violation.span);
+            let label = match violation.kind {
+                RestrictionKind::AttributeContainsElement => "in this attribute's body",
+                _ => "overlaps with this",
+            };
             match violation.other_span {
-                Some(span) => d.secondary(span, "overlaps with this"),
+                Some(span) => d.secondary(span, label),
                 None => d,
             }
         }

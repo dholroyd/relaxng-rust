@@ -10,6 +10,10 @@ use std::io;
 
 pub(crate) const MAX_PATTERNS: usize = 1 << 16;
 
+/// The room to keep in the pattern table for the patterns that a tag and any text after it
+/// derive, as the table is only compacted before tags.
+const SPARE: usize = MAX_PATTERNS / 8;
+
 /// Validation needed a new pattern when the pattern table was already full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Overflow;
@@ -209,6 +213,24 @@ impl Pat {
     pub(crate) fn has_attributes(&self) -> bool {
         self.flags().has_attributes()
     }
+
+    /// This pattern with each operand replaced by the result of applying `f` to it.
+    fn map_operands(self, mut f: impl FnMut(PatId) -> PatId) -> Pat {
+        match self {
+            Pat::Choice(a, b, flags) => Pat::Choice(f(a), f(b), flags),
+            Pat::Interleave(a, b, flags) => Pat::Interleave(f(a), f(b), flags),
+            Pat::Group(a, b, flags) => Pat::Group(f(a), f(b), flags),
+            Pat::After(a, b, flags) => Pat::After(f(a), f(b), flags),
+            Pat::OneOrMore(a, flags) => Pat::OneOrMore(f(a), flags),
+            Pat::Attribute(name, a) => Pat::Attribute(name, f(a)),
+            Pat::Element(name, a) => Pat::Element(name, f(a)),
+            Pat::DatatypeExcept(dt, a) => Pat::DatatypeExcept(dt, f(a)),
+            Pat::List(a) => Pat::List(f(a)),
+            Pat::Empty | Pat::Text | Pat::NotAllowed | Pat::Datatype(_) | Pat::DatatypeValue(_) => {
+                self
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -281,6 +303,8 @@ impl Schema {
 pub(crate) struct Inner {
     pub(crate) memo: HashMap<Pat, PatId>,
     pub(crate) patterns: Vec<Pat>,
+    /// The table length at which to compact it next.
+    compact_at: usize,
 
     // Our implementation of https://relaxng.org/jclark/derivative.html#Memoization
 
@@ -304,6 +328,7 @@ impl Inner {
         Inner {
             memo: compiled.memo.clone(),
             patterns: compiled.patterns.to_vec(),
+            compact_at: MAX_PATTERNS - SPARE,
             start_tag_open_cache: Default::default(),
             start_tag_close_cache: Default::default(),
             mixed_text_cache: Default::default(),
@@ -367,15 +392,70 @@ impl PatternStore<'_> {
         }
     }
 
-    /// Whether the pattern table is full, so that deriving anything new will overflow.
-    pub(crate) fn is_full(&self) -> bool {
-        self.inner.borrow().patterns.len() >= MAX_PATTERNS
+    /// To be called before each document, so that the table can be compacted for it, however
+    /// little that gained for the last one.
+    pub(crate) fn start_document(&self) {
+        self.inner.borrow_mut().compact_at = MAX_PATTERNS - SPARE;
     }
 
-    /// Discards every pattern created by derivation, and everything cached about them, to make
-    /// room for more.  Any `PatId` created during validation is invalid afterwards.
-    pub(crate) fn discard_derived_patterns(&self) {
-        *self.inner.borrow_mut() = Inner::new(self.compiled);
+    /// Whether to [`compact`](Self::compact) the pattern table at the next opportunity.
+    pub(crate) fn needs_compacting(&mut self) -> bool {
+        let inner = self.inner.get_mut();
+        inner.patterns.len() >= inner.compact_at
+    }
+
+    /// Makes room in the pattern table by discarding every derived pattern that `position` is not
+    /// built from, and everything cached.  Returns the new id of `position`.  Any other `PatId`
+    /// created during validation is invalid afterwards.
+    ///
+    /// Validation usually moves on from nearly all the patterns it derives, so this tends to leave
+    /// little more than the compiled schema.
+    #[cold]
+    pub(crate) fn compact(&self, position: PatId) -> PatId {
+        let compiled = self.compiled.len();
+        let inner = &mut *self.inner.borrow_mut();
+        let derived = inner.patterns.split_off(compiled);
+
+        // The position of a derived pattern in `derived`
+        let index = |id: PatId| (id.0 as usize).checked_sub(compiled);
+
+        // A derived pattern is newer than its operands, so going from the newest to the oldest
+        // visits every use of a pattern before the pattern itself.
+        let mut in_use = vec![false; derived.len()];
+        let mark = |in_use: &mut [bool], id| {
+            if let Some(i) = index(id) {
+                in_use[i] = true;
+            }
+            id
+        };
+        mark(&mut in_use, position);
+        for (i, pat) in derived.iter().enumerate().rev() {
+            if in_use[i] {
+                pat.map_operands(|id| mark(&mut in_use, id));
+            }
+        }
+
+        inner.memo.retain(|_, id| index(*id).is_none());
+        inner.start_tag_open_cache.clear();
+        inner.start_tag_close_cache.clear();
+        inner.mixed_text_cache.clear();
+        inner.start_att_cache.clear();
+        inner.whitespace_text_cache.clear();
+
+        // Going from the oldest to the newest, operands have their new ids before they are needed.
+        let mut new_ids = vec![PAT_NOT_ALLOWED; derived.len()];
+        let renumber = |new_ids: &[PatId], id| index(id).map_or(id, |i| new_ids[i]);
+        for (i, pat) in derived.into_iter().enumerate() {
+            if in_use[i] {
+                let pat = pat.map_operands(|id| renumber(&new_ids, id));
+                new_ids[i] = PatId(inner.patterns.len() as u16);
+                inner.memo.insert(pat, new_ids[i]);
+                inner.patterns.push(pat);
+            }
+        }
+        // If that made little room, let the table fill up rather than compact it for every tag
+        inner.compact_at = (MAX_PATTERNS - SPARE).max(inner.patterns.len() + SPARE);
+        renumber(&new_ids, position)
     }
 
     #[inline(always)]

@@ -1,80 +1,12 @@
+use crate::syntax::types;
 use crate::syntax::types::*;
-use nom::Parser;
-use nom::character::complete::satisfy;
-use nom::combinator::cut;
-use nom::sequence::preceded;
-use nom::{
-    branch::alt,
-    bytes::complete::{is_not, tag, take_till, take_until, take_while},
-    combinator::{all_consuming, eof, map, not, opt, peek, recognize, verify},
-    error::ErrorKind,
-    multi::{fold_many0, many0, many1, separated_list0, separated_list1},
-    sequence::delimited,
-};
-use nom_locate::{LocatedSpan, position};
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::fmt;
 use std::ops::Range;
 
 const MAX_RECURSION_DEPTH: usize = 30;
 
-/// Error from the compact syntax parser.
-#[derive(Debug, PartialEq)]
-pub enum Error<I> {
-    /// The input doesn't match the grammar; the [`ErrorKind`] names the nom parser that gave up.
-    Nom(I, ErrorKind),
-    /// An operator applied to a `-` (except) expression without the parentheses the spec
-    /// requires, e.g. `xsd:string - "a" | "b"`; the input is at the operator.
-    ExceptNeedsParentheses(I),
-    /// Different binary operators combined without parentheses, e.g. `a, b | c`; the offsets in
-    /// the original source of an operator, and of the first that differs from it.
-    MixedOperators(usize, usize),
-    /// An annotation that would translate to a second top-level element: a follow annotation on
-    /// the top-level pattern, or an annotation element on a top-level value; the span is that of
-    /// the annotation, in original source offsets.
-    TopLevelFollowAnnotation(Range<usize>),
-}
-
-impl<I> nom::error::ParseError<I> for Error<I> {
-    fn from_error_kind(input: I, kind: ErrorKind) -> Self {
-        Error::Nom(input, kind)
-    }
-
-    fn append(_input: I, _kind: ErrorKind, other: Self) -> Self {
-        other
-    }
-}
-
-type IResult<I, O> = nom::IResult<I, O, Error<I>>;
-
-thread_local! {
-    static RECURSION_DEPTH: Cell<usize> = const { Cell::new(0) };
-}
-
-struct RecursionGuard;
-
-impl RecursionGuard {
-    fn enter(input: Span) -> IResult<Span, Self> {
-        RECURSION_DEPTH.with(|depth| {
-            let current = depth.get();
-            if current >= MAX_RECURSION_DEPTH {
-                Err(nom::Err::Failure(Error::Nom(input, ErrorKind::TooLarge)))
-            } else {
-                depth.set(current + 1);
-                Ok((input, RecursionGuard))
-            }
-        })
-    }
-}
-
-impl Drop for RecursionGuard {
-    fn drop(&mut self) {
-        RECURSION_DEPTH.with(|depth| {
-            depth.set(depth.get() - 1);
-        });
-    }
-}
+type ParseResult<T> = Result<T, Box<CompactError>>;
 
 // per https://www.oasis-open.org/committees/relax-ng/compact-20021121.html
 
@@ -91,13 +23,16 @@ impl Drop for RecursionGuard {
 /// transformation that changed the length of the text (an escape sequence, or a CR LF pair).
 /// Between entries, the two texts correspond byte for byte.
 #[derive(Clone, Copy, Default, Debug)]
-pub struct SourceMap<'a>(&'a [(usize, usize)]);
+struct SourceMap<'a>(&'a [(usize, usize)]);
 
 /// The entries from which a [`SourceMap`] is built.
 type OffsetPairs = Vec<(usize, usize)>;
 
 impl SourceMap<'_> {
     fn original(&self, decoded: usize) -> usize {
+        if self.0.is_empty() {
+            return decoded;
+        }
         match self.0.partition_point(|&(d, _)| d <= decoded) {
             0 => decoded,
             i => {
@@ -108,15 +43,275 @@ impl SourceMap<'_> {
     }
 }
 
-/// Parser input.
-///
-/// The text being parsed is the output of [`preprocess`], so `location_offset()` gives offsets
-/// that may differ from those in the original source.  Offsets that end up in the AST or in
-/// errors must be derived via [`span`] or [`original_offset`], which translate them back.
-pub type Span<'a> = LocatedSpan<&'a str, SourceMap<'a>>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keyword {
+    Attribute,
+    Datatypes,
+    Default,
+    Div,
+    Element,
+    Empty,
+    External,
+    Grammar,
+    Include,
+    Inherit,
+    List,
+    Mixed,
+    Namespace,
+    NotAllowed,
+    Parent,
+    Start,
+    String,
+    Text,
+    Token,
+}
 
-fn original_offset(s: &Span) -> usize {
-    s.extra.original(s.location_offset())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenKind {
+    /// An NCName that isn't a keyword
+    Name,
+    Keyword(Keyword),
+    /// `\` NCName
+    QuotedName,
+    /// NCName `:` NCName, with the offset of the colon
+    CName(usize),
+    /// NCName `:*`
+    NsName,
+    /// One literal segment, with the length of its quotes
+    Literal(usize),
+    /// A literal segment with no closing quote
+    Unterminated,
+    /// A `##` line
+    Documentation,
+    Assign,
+    AssignChoice,
+    AssignInterleave,
+    Comma,
+    Ampersand,
+    Bar,
+    Question,
+    Star,
+    Plus,
+    Minus,
+    Tilde,
+    Follow,
+    OpenParen,
+    CloseParen,
+    OpenBrace,
+    CloseBrace,
+    OpenBracket,
+    CloseBracket,
+    Unknown,
+    Eof,
+}
+
+/// The offsets are those in the preprocessed text
+#[derive(Debug, Clone, Copy)]
+struct Token {
+    kind: TokenKind,
+    start: usize,
+    end: usize,
+}
+
+/// The first token at or after `pos`.  Whitespace is only needed between tokens that would
+/// otherwise run together, e.g. two NCNames.
+fn next_token(text: &str, pos: usize) -> Token {
+    use TokenKind::*;
+    let bytes = text.as_bytes();
+    let start = skip_separators(bytes, pos);
+    let token = |kind, len| Token {
+        kind,
+        start,
+        end: start + len,
+    };
+    let Some(&b) = bytes.get(start) else {
+        return token(Eof, 0);
+    };
+    let next = bytes.get(start + 1).copied();
+    match b {
+        b'=' => token(Assign, 1),
+        b'|' if next == Some(b'=') => token(AssignChoice, 2),
+        b'|' => token(Bar, 1),
+        b'&' if next == Some(b'=') => token(AssignInterleave, 2),
+        b'&' => token(Ampersand, 1),
+        b',' => token(Comma, 1),
+        b'?' => token(Question, 1),
+        b'*' => token(Star, 1),
+        b'+' => token(Plus, 1),
+        b'-' => token(Minus, 1),
+        b'~' => token(Tilde, 1),
+        b'(' => token(OpenParen, 1),
+        b')' => token(CloseParen, 1),
+        b'{' => token(OpenBrace, 1),
+        b'}' => token(CloseBrace, 1),
+        b'[' => token(OpenBracket, 1),
+        b']' => token(CloseBracket, 1),
+        b'>' if next == Some(b'>') => token(Follow, 2),
+        b'#' => token(Documentation, line_end(bytes, start) - start),
+        b'"' | b'\'' => literal_token(text, start),
+        b'\\' => match nc_name_end(text, start + 1) {
+            Some(end) => token(QuotedName, end - start),
+            None => token(Unknown, 1),
+        },
+        _ => {
+            let Some(end) = nc_name_end(text, start) else {
+                let c = text[start..].chars().next().unwrap();
+                return token(Unknown, c.len_utf8());
+            };
+            if bytes.get(end) == Some(&b':') {
+                if let Some(local_end) = nc_name_end(text, end + 1) {
+                    return token(CName(end), local_end - start);
+                }
+                if bytes.get(end + 1) == Some(&b'*') {
+                    return token(NsName, end + 2 - start);
+                }
+            }
+            match keyword(&text[start..end]) {
+                Some(k) => token(Keyword(k), end - start),
+                None => token(Name, end - start),
+            }
+        }
+    }
+}
+
+/// A recursive descent parser, with a single token of lookahead.
+///
+/// The text being parsed is the output of [`preprocess`], so offsets in it may differ from those
+/// in the original source.  Those that end up in the AST or in errors are translated by
+/// [`Parser::span`].
+struct Parser<'a> {
+    text: &'a str,
+    map: SourceMap<'a>,
+    token: Token,
+    /// The end of the token before `token`
+    previous_end: usize,
+    depth: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(text: &'a str, map: &'a [(usize, usize)]) -> Self {
+        Parser {
+            text,
+            map: SourceMap(map),
+            token: next_token(text, 0),
+            previous_end: 0,
+            depth: 0,
+        }
+    }
+
+    fn advance_to(&mut self, end: usize) {
+        self.previous_end = end;
+        self.token = next_token(self.text, end);
+    }
+
+    fn bump(&mut self) -> Token {
+        let token = self.token;
+        self.advance_to(token.end);
+        token
+    }
+
+    fn eat(&mut self, kind: TokenKind) -> bool {
+        let found = self.token.kind == kind;
+        if found {
+            self.bump();
+        }
+        found
+    }
+
+    fn expect(&mut self, kind: TokenKind, expected: &'static str) -> ParseResult<()> {
+        if self.eat(kind) {
+            Ok(())
+        } else {
+            Err(self.unexpected(&[expected]))
+        }
+    }
+
+    /// The range between two offsets, as byte offsets in the original source
+    fn span(&self, start: usize, end: usize) -> Range<usize> {
+        self.map.original(start)..self.map.original(end)
+    }
+
+    fn span_from(&self, start: usize) -> Range<usize> {
+        self.span(start, self.previous_end)
+    }
+
+    fn token_span(&self, token: Token) -> Range<usize> {
+        self.span(token.start, token.end)
+    }
+
+    fn token_text(&self, token: Token) -> &'a str {
+        &self.text[token.start..token.end]
+    }
+
+    #[cold]
+    fn syntax_error(&self, kind: SyntaxErrorKind) -> Box<CompactError> {
+        Box::new(CompactError::Syntax {
+            span: self.token_span(self.token),
+            kind: SyntaxError(kind),
+        })
+    }
+
+    #[cold]
+    fn unexpected(&self, expected: &[&'static str]) -> Box<CompactError> {
+        let text = self.token_text(self.token);
+        let found = match self.token.kind {
+            TokenKind::Unterminated => {
+                return self.syntax_error(SyntaxErrorKind::UnterminatedLiteral);
+            }
+            TokenKind::Eof => "end of file".to_string(),
+            TokenKind::Literal(_) => "a string literal".to_string(),
+            TokenKind::Documentation => "a `##` documentation comment".to_string(),
+            TokenKind::Keyword(_) => format!("keyword `{text}`"),
+            _ => format!("`{text}`"),
+        };
+        self.syntax_error(SyntaxErrorKind::Unexpected {
+            expected: expected.to_vec(),
+            found,
+        })
+    }
+
+    /// For when a pattern has ended, but is not followed by `closer`
+    #[cold]
+    fn unexpected_after_pattern(
+        &self,
+        pattern: &Pattern,
+        closer: &'static str,
+    ) -> Box<CompactError> {
+        // a different operator to the pattern's own would need parentheses
+        let mut pattern = pattern;
+        while let Pattern::Annotated(_, inner) = pattern {
+            pattern = inner;
+        }
+        match pattern {
+            Pattern::ListPair(..) => self.unexpected(&["`,`", closer]),
+            Pattern::InterleavePair(..) => self.unexpected(&["`&`", closer]),
+            Pattern::ChoicePair(..) => self.unexpected(&["`|`", closer]),
+            _ => self.unexpected(&["`,`", "`&`", "`|`", closer]),
+        }
+    }
+
+    fn enter(&mut self) -> ParseResult<()> {
+        if self.depth >= MAX_RECURSION_DEPTH {
+            return Err(self.syntax_error(SyntaxErrorKind::TooDeep));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    #[cold]
+    fn except_needs_parentheses(&self, op: Token) -> Box<CompactError> {
+        Box::new(CompactError::ExceptNeedsParentheses {
+            span: self.token_span(op),
+        })
+    }
+
+    fn nc_name(&self, start: usize, end: usize) -> NcName {
+        NcName(self.span(start, end), self.text[start..end].to_string())
+    }
 }
 
 /// Character substituted for an escaped line feed (`\x{A}`) in preprocessed text, so that the
@@ -217,13 +412,37 @@ impl std::error::Error for InputError {}
 
 /// Why schema text could not be parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyntaxError(ErrorKind);
+pub struct SyntaxError(SyntaxErrorKind);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyntaxErrorKind {
+    TooDeep,
+    UnterminatedLiteral,
+    Unexpected {
+        expected: Vec<&'static str>,
+        found: String,
+    },
+}
 
 impl fmt::Display for SyntaxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            ErrorKind::TooLarge => f.write_str("Expression is too deeply nested"),
-            kind => write!(f, "Parse error: {kind:?}"),
+        match &self.0 {
+            SyntaxErrorKind::TooDeep => f.write_str("Expression is too deeply nested"),
+            SyntaxErrorKind::UnterminatedLiteral => f.write_str("Unterminated string literal"),
+            SyntaxErrorKind::Unexpected { expected, found } => {
+                f.write_str("Expected ")?;
+                for (i, what) in expected.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(if i + 1 == expected.len() {
+                            " or "
+                        } else {
+                            ", "
+                        })?;
+                    }
+                    f.write_str(what)?;
+                }
+                write!(f, ", found {found}")
+            }
         }
     }
 }
@@ -317,6 +536,11 @@ fn is_xml_char(c: char) -> bool {
     )
 }
 
+/// Whether [`preprocess`] needs to look at a byte more closely
+fn needs_preprocessing(b: u8) -> bool {
+    (b < 0x20) & (b != b'\t') & (b != b'\n') | (b == b'\\') | (b == 0xEF)
+}
+
 /// Performs the lexical stages that the spec (Appendix A, section 2) requires before
 /// tokenisation:
 ///
@@ -340,7 +564,19 @@ fn preprocess(src: &str) -> Result<(Cow<'_, str>, OffsetPairs), InputError> {
     let mut copied = 0;
     let mut i = 0;
     while i < bytes.len() {
-        match bytes[i] {
+        // written so that the compiler can vectorise it
+        while let Some(chunk) = bytes.get(i..i + 32)
+            && !chunk
+                .iter()
+                .fold(false, |any, &b| any | needs_preprocessing(b))
+        {
+            i += chunk.len();
+        }
+        while i < bytes.len() && !needs_preprocessing(bytes[i]) {
+            i += 1;
+        }
+        let Some(&b) = bytes.get(i) else { break };
+        match b {
             b'\r' => {
                 let crlf = bytes.get(i + 1) == Some(&b'\n');
                 let out = out.get_or_insert_with(|| String::with_capacity(src.len()));
@@ -392,95 +628,80 @@ fn preprocess(src: &str) -> Result<(Cow<'_, str>, OffsetPairs), InputError> {
 /// Parse a schema in the compact syntax.
 pub fn parse(source: &str) -> Result<Schema, CompactError> {
     let (text, map) = preprocess(source).map_err(CompactError::Input)?;
-    let input = Span::new_extra(&text, SourceMap(&map));
-    schema(input).map_err(|e| match e {
-        nom::Err::Error(Error::TopLevelFollowAnnotation(span))
-        | nom::Err::Failure(Error::TopLevelFollowAnnotation(span)) => {
-            CompactError::TopLevelFollowAnnotation { span }
-        }
-        nom::Err::Error(Error::ExceptNeedsParentheses(input))
-        | nom::Err::Failure(Error::ExceptNeedsParentheses(input)) => {
-            let start = original_offset(&input);
-            CompactError::ExceptNeedsParentheses {
-                span: start..start + 1,
-            }
-        }
-        nom::Err::Error(Error::MixedOperators(first, second))
-        | nom::Err::Failure(Error::MixedOperators(first, second)) => CompactError::MixedOperators {
-            first: first..first + 1,
-            second: second..second + 1,
-        },
-        nom::Err::Error(Error::Nom(input, kind)) | nom::Err::Failure(Error::Nom(input, kind)) => {
-            let end = input.location_offset() + input.fragment().len();
-            CompactError::Syntax {
-                span: original_offset(&input)..input.extra.original(end),
-                kind: SyntaxError(kind),
-            }
-        }
-        nom::Err::Incomplete(_) => CompactError::Syntax {
-            span: source.len()..source.len(),
-            kind: SyntaxError(ErrorKind::Eof),
-        },
-    })
-}
-
-fn schema(input: Span) -> Result<Schema, nom::Err<Error<Span>>> {
-    all_consuming((space_comment0, top_level, space_comment0))
-        .parse(input)
-        .map(|(_, (_, r, _))| r)
+    top_level(&mut Parser::new(&text, &map)).map_err(|e| *e)
 }
 
 // topLevel	  ::=  	decl* (pattern | grammarContent*)
-fn top_level(input: Span) -> IResult<Span, Schema> {
-    let (input, decls) = spaced_list0(decl).parse(input)?;
-    let (input, _) = space_comment0(input)?;
-    let (input, start) = position(input)?;
-    // grammarContent* may be empty, so that a file with no content (or only comments, or only
-    // declarations) is an empty grammar.  This is checked first, rather than as another
-    // alternative, so that it doesn't replace the errors reported for malformed content.
-    if peek((space_comment0, eof)).parse(input).is_ok() {
-        return Ok((
-            input,
-            Schema {
-                decls,
-                pattern_or_grammar: PatternOrGrammar::Grammar(GrammarPattern {
-                    span: span(start, input),
-                    content: vec![],
-                }),
-            },
-        ));
-    }
-    let (input, pattern_or_grammar) = alt((
-        map(spaced_list1(grammar_content), |content| {
-            PatternOrGrammar::Grammar(GrammarPattern {
-                span: 0..0, // patched below
-                content,
-            })
-        }),
-        map(pattern, PatternOrGrammar::Pattern),
-    ))
-    .parse(input)?;
-    if let PatternOrGrammar::Pattern(p) = &pattern_or_grammar
-        && let Some(follow) = top_level_follow_annotation(p)
+fn top_level(p: &mut Parser) -> ParseResult<Schema> {
+    let mut decls = vec![];
+    while let TokenKind::Keyword(Keyword::Namespace | Keyword::Default | Keyword::Datatypes) =
+        p.token.kind
     {
-        return Err(nom::Err::Failure(Error::TopLevelFollowAnnotation(
-            follow.span.clone(),
-        )));
+        decls.push(decl(p)?);
     }
-    let pattern_or_grammar = match pattern_or_grammar {
-        PatternOrGrammar::Grammar(mut g) => {
-            g.span = span(start, input);
-            PatternOrGrammar::Grammar(g)
-        }
-        other => other,
-    };
-    Ok((
-        input,
-        Schema {
+    let start = p.token.start;
+    // grammarContent* may be empty, so that a file with no content (or only comments, or only
+    // declarations) is an empty grammar.
+    if p.token.kind == TokenKind::Eof {
+        return Ok(Schema {
             decls,
-            pattern_or_grammar,
-        },
-    ))
+            pattern_or_grammar: PatternOrGrammar::Grammar(GrammarPattern {
+                span: p.span(start, start),
+                content: vec![],
+            }),
+        });
+    }
+    p.enter()?;
+    let annotations = maybe_annotations(p)?;
+    let pattern_or_grammar = if at_grammar_content(p, annotations.is_some()) {
+        let mut content = vec![annotated_grammar_component(p, annotations)?];
+        p.leave();
+        while p.token.kind != TokenKind::Eof {
+            check_at_member(p, "end of file")?;
+            content.push(grammar_content(p)?);
+        }
+        PatternOrGrammar::Grammar(GrammarPattern {
+            span: p.span_from(start),
+            content,
+        })
+    } else {
+        if !at_primary(p) {
+            return Err(p.unexpected(&["a pattern", "a definition"]));
+        }
+        PatternOrGrammar::Pattern(pattern_rest(p, annotations)?)
+    };
+    if let PatternOrGrammar::Pattern(pattern) = &pattern_or_grammar {
+        if let Some(follow) = top_level_follow_annotation(pattern) {
+            return Err(Box::new(CompactError::TopLevelFollowAnnotation {
+                span: follow.span.clone(),
+            }));
+        }
+        if p.token.kind != TokenKind::Eof {
+            return Err(p.unexpected_after_pattern(pattern, "end of file"));
+        }
+    }
+    Ok(Schema {
+        decls,
+        pattern_or_grammar,
+    })
+}
+
+/// Whether the top level of the schema, following any annotations, is grammar content and not a
+/// pattern.  A name can begin either, in which case the token after it decides.
+fn at_grammar_content(p: &Parser, annotated: bool) -> bool {
+    let next = || next_token(p.text, p.token.end).kind;
+    match p.token.kind {
+        TokenKind::Keyword(Keyword::Start | Keyword::Div | Keyword::Include) => true,
+        TokenKind::Name | TokenKind::QuotedName => matches!(
+            next(),
+            TokenKind::Assign
+                | TokenKind::AssignChoice
+                | TokenKind::AssignInterleave
+                | TokenKind::OpenBracket
+        ),
+        TokenKind::CName(_) => !annotated && next() == TokenKind::OpenBracket,
+        _ => false,
+    }
 }
 
 /// Find an annotation that would translate to an element following the top-level pattern's
@@ -510,225 +731,210 @@ fn top_level_follow_annotation(top: &Pattern) -> Option<&AnnotationElement> {
 // decl      ::=  	"namespace" identifierOrKeyword "=" namespaceURILiteral
 //                 | "default" "namespace" [identifierOrKeyword] "=" namespaceURILiteral
 //                 | "datatypes" identifierOrKeyword "=" literal
-fn decl(input: Span) -> IResult<Span, Decl> {
-    alt((
-        map(decl_namespace, Decl::Namespace),
-        map(decl_default_namespace, Decl::DefaultNamespace),
-        map(decl_datatypes, Decl::Datatypes),
-    ))
-    .parse(input)
+fn decl(p: &mut Parser) -> ParseResult<Decl> {
+    match p.token.kind {
+        TokenKind::Keyword(Keyword::Namespace) => decl_namespace(p).map(Decl::Namespace),
+        TokenKind::Keyword(Keyword::Default) => {
+            decl_default_namespace(p).map(Decl::DefaultNamespace)
+        }
+        _ => decl_datatypes(p).map(Decl::Datatypes),
+    }
 }
-fn decl_namespace(input: Span) -> IResult<Span, NamespaceDeclaration> {
-    let (input, (keyword, _, prefix, _, _, _, uri, end)) = (
-        tag("namespace"),
-        after_keyword,
-        identifier_or_keyword,
-        space_comment0,
-        tag("="),
-        space_comment0,
-        namespace_uri_literal,
-        position,
-    )
-        .parse(input)?;
-    IResult::Ok((
-        input,
-        NamespaceDeclaration {
-            span: span(keyword, end),
-            prefix: prefix.to_string(),
-            uri,
-        },
-    ))
+fn decl_namespace(p: &mut Parser) -> ParseResult<NamespaceDeclaration> {
+    let start = p.bump().start;
+    let prefix = identifier_or_keyword(p, &["a prefix"])?;
+    p.expect(TokenKind::Assign, "`=`")?;
+    let uri = namespace_uri_literal(p)?;
+    Ok(NamespaceDeclaration {
+        span: p.span_from(start),
+        prefix: prefix.to_string(),
+        uri,
+    })
 }
-fn decl_default_namespace(input: Span) -> IResult<Span, DefaultNamespaceDeclaration> {
-    let (input, (keyword, _, _, _, prefix, _, _, _, uri, end)) = (
-        tag("default"),
-        after_keyword,
-        tag("namespace"),
-        after_keyword,
-        opt(identifier_or_keyword),
-        space_comment0,
-        tag("="),
-        space_comment0,
-        namespace_uri_literal,
-        position,
-    )
-        .parse(input)?;
-    IResult::Ok((
-        input,
-        DefaultNamespaceDeclaration {
-            span: span(keyword, end),
-            prefix: prefix.map(|v| v.to_string()),
-            uri,
-        },
-    ))
+fn decl_default_namespace(p: &mut Parser) -> ParseResult<DefaultNamespaceDeclaration> {
+    let start = p.bump().start;
+    p.expect(TokenKind::Keyword(Keyword::Namespace), "`namespace`")?;
+    let prefix = if p.token.kind == TokenKind::Assign {
+        None
+    } else {
+        Some(identifier_or_keyword(p, &["a prefix", "`=`"])?)
+    };
+    p.expect(TokenKind::Assign, "`=`")?;
+    let uri = namespace_uri_literal(p)?;
+    Ok(DefaultNamespaceDeclaration {
+        span: p.span_from(start),
+        prefix: prefix.map(|v| v.to_string()),
+        uri,
+    })
 }
-fn decl_datatypes(input: Span) -> IResult<Span, DatatypesDeclaration> {
-    let (input, (_keyword, _, prefix, _, _, _, uri)) = (
-        tag("datatypes"),
-        after_keyword,
-        identifier_or_keyword,
-        space_comment0,
-        tag("="),
-        space_comment0,
-        literal,
-    )
-        .parse(input)?;
-    IResult::Ok((
-        input,
-        DatatypesDeclaration {
-            prefix: prefix.to_string(),
-            uri,
-        },
-    ))
+fn decl_datatypes(p: &mut Parser) -> ParseResult<DatatypesDeclaration> {
+    p.bump();
+    let prefix = identifier_or_keyword(p, &["a prefix"])?;
+    p.expect(TokenKind::Assign, "`=`")?;
+    let uri = literal(p)?;
+    Ok(DatatypesDeclaration {
+        prefix: prefix.to_string(),
+        uri,
+    })
 }
 
 // identifierOrKeyword	  ::=  	identifier
 //                             | keyword
-fn identifier_or_keyword(input: Span) -> IResult<Span, IdentifierOrKeyword> {
-    alt((
-        map(quoted_identifier, IdentifierOrKeyword::Identifier),
-        map(nc_name_text, identifier_or_keyword_of),
-    ))
-    .parse(input)
+fn identifier_or_keyword(
+    p: &mut Parser,
+    expected: &[&'static str],
+) -> ParseResult<IdentifierOrKeyword> {
+    match p.token.kind {
+        TokenKind::Name | TokenKind::QuotedName => {
+            identifier(p).map(IdentifierOrKeyword::Identifier)
+        }
+        TokenKind::Keyword(_) => {
+            let token = p.bump();
+            Ok(IdentifierOrKeyword::Keyword(types::Keyword(
+                p.token_span(token),
+                p.token_text(token).to_string(),
+            )))
+        }
+        _ => Err(p.unexpected(expected)),
+    }
 }
 
 // namespaceURILiteral	  ::=  	literal
 //                             | "inherit"
-fn namespace_uri_literal(input: Span) -> IResult<Span, NamespaceUriLiteral> {
-    alt((
-        map((tag("inherit"), not(nc_name_char)), |_| {
-            NamespaceUriLiteral::Inherit
-        }),
-        map(literal, NamespaceUriLiteral::Uri),
-    ))
-    .parse(input)
+fn namespace_uri_literal(p: &mut Parser) -> ParseResult<NamespaceUriLiteral> {
+    match p.token.kind {
+        TokenKind::Keyword(Keyword::Inherit) => {
+            p.bump();
+            Ok(NamespaceUriLiteral::Inherit)
+        }
+        TokenKind::Literal(_) => literal(p).map(NamespaceUriLiteral::Uri),
+        _ => Err(p.unexpected(&["a string literal", "`inherit`"])),
+    }
 }
 
 // literal	  ::=  	literalSegment ("~" literalSegment)+
-fn literal(input: Span) -> IResult<Span, Literal> {
-    let parser = (
-        position,
-        separated_list1((space_comment0, tag("~"), space_comment0), literal_segment),
-        position,
-    );
-    let mut parser = map(parser, |(start, v, end)| Literal(span(start, end), v));
-
-    parser.parse(input)
+fn literal(p: &mut Parser) -> ParseResult<Literal> {
+    let start = p.token.start;
+    let mut segments = vec![literal_segment(p)?];
+    while p.eat(TokenKind::Tilde) {
+        segments.push(literal_segment(p)?);
+    }
+    Ok(Literal(p.span_from(start), segments))
 }
 
 // literalSegment	  ::=  	'"' (Char - ('"' | newline))* '"'
 //                       | "'" (Char - ("'" | newline))* "'"
 //                       | '"""' (['"'] ['"'] (Char - '"'))* '"""'
 //                       | "'''" (["'"] ["'"] (Char - "'"))* "'''"
-fn literal_segment(input: Span) -> IResult<Span, LiteralSegment> {
-    let (input, body) = alt((
-        delimited(tag("\"\"\""), take_until("\"\"\""), tag("\"\"\"")),
-        delimited(tag("'''"), take_until("'''"), tag("'''")),
-        delimited(tag("\""), recognize(opt(is_not("\"\n"))), tag("\"")),
-        delimited(tag("'"), recognize(opt(is_not("'\n"))), tag("'")),
-    ))
-    .parse(input)?;
+fn literal_segment(p: &mut Parser) -> ParseResult<LiteralSegment> {
+    let TokenKind::Literal(quotes) = p.token.kind else {
+        return Err(p.unexpected(&["a string literal"]));
+    };
+    let token = p.bump();
+    let body = &p.text[token.start + quotes..token.end - quotes];
 
     // an escaped newline is allowed even in single-line literals, and denotes a newline
-    IResult::Ok((
-        input,
-        LiteralSegment {
-            body: body.fragment().replace(ESCAPED_LF, "\n"),
-        },
-    ))
+    let body = if p.map.0.is_empty() {
+        body.to_string()
+    } else {
+        body.replace(ESCAPED_LF, "\n")
+    };
+    Ok(LiteralSegment { body })
 }
 
-/// The range between two input positions, as byte offsets in the original source.
-fn span(start: Span, end: Span) -> Range<usize> {
-    original_offset(&start)..original_offset(&end)
+fn literal_token(text: &str, start: usize) -> Token {
+    let bytes = text.as_bytes();
+    let quote = bytes[start];
+    let token = |kind, end| Token { kind, start, end };
+    let single_line = |start: usize| {
+        let rest = &bytes[start + 1..];
+        rest.iter()
+            .position(|&b| b == quote || b == b'\n')
+            .map(|i| start + 1 + i)
+            .filter(|&i| bytes[i] == quote)
+    };
+    if bytes[start..].starts_with(&[quote; 3]) {
+        let close = if quote == b'"' { "\"\"\"" } else { "'''" };
+        if let Some(len) = text[start + 3..].find(close) {
+            return token(TokenKind::Literal(3), start + 3 + len + 3);
+        }
+        // an empty literal and the start of another, if that is terminated
+        return match single_line(start + 2) {
+            Some(_) => token(TokenKind::Literal(1), start + 2),
+            None => token(TokenKind::Unterminated, start + 3),
+        };
+    }
+    match single_line(start) {
+        Some(end) => token(TokenKind::Literal(1), end + 1),
+        None => {
+            let len = bytes[start..].iter().position(|&b| b == b'\n');
+            token(
+                TokenKind::Unterminated,
+                len.map_or(bytes.len(), |len| start + len),
+            )
+        }
+    }
 }
 
 // identifier	  ::=  	(NCName - keyword)
 //                   | quotedIdentifier
-fn identifier(input: Span) -> IResult<Span, Identifier> {
-    alt((
-        quoted_identifier,
-        map(
-            verify(nc_name_text, |text: &Span| !is_keyword(text.fragment())),
-            |text| Identifier(token_span(&text), text.fragment().to_string()),
-        ),
-    ))
-    .parse(input)
-}
-
 // quotedIdentifier  ::=  "\" NCName
 //
 // The span includes the backslash, but the name doesn't.
-fn quoted_identifier(input: Span) -> IResult<Span, Identifier> {
-    let (rest, (_, text)) = (tag("\\"), nc_name_text).parse(input)?;
-    Ok((
-        rest,
-        Identifier(span(input, rest), text.fragment().to_string()),
-    ))
-}
-
-pub(crate) fn nc_name(input: Span) -> IResult<Span, NcName> {
-    map(nc_name_text, nc_name_of).parse(input)
-}
-
-/// The text of an NCName.  Unlike [`nc_name`], this doesn't allocate, so that callers can decide
-/// what the name is before paying for the `String`.
-fn nc_name_text(input: Span) -> IResult<Span, Span> {
-    recognize((satisfy(is_nc_name_start_char), take_while(is_nc_name_char))).parse(input)
-}
-
-/// The range of a token returned by [`recognize`], as byte offsets in the original source.
-fn token_span(token: &Span) -> Range<usize> {
-    original_offset(token)
-        ..token
-            .extra
-            .original(token.location_offset() + token.fragment().len())
-}
-
-fn nc_name_of(text: Span) -> NcName {
-    NcName(token_span(&text), text.fragment().to_string())
-}
-
-/// An unquoted NCName, which is a keyword if it's spelled like one
-fn identifier_or_keyword_of(text: Span) -> IdentifierOrKeyword {
-    let (span, name) = (token_span(&text), text.fragment().to_string());
-    if is_keyword(text.fragment()) {
-        IdentifierOrKeyword::Keyword(Keyword(span, name))
-    } else {
-        IdentifierOrKeyword::Identifier(Identifier(span, name))
+fn identifier(p: &mut Parser) -> ParseResult<Identifier> {
+    if !matches!(p.token.kind, TokenKind::Name | TokenKind::QuotedName) {
+        return Err(p.unexpected(&["the name of a definition"]));
     }
+    let token = p.bump();
+    let text = p.token_text(token);
+    let name = text.strip_prefix('\\').unwrap_or(text);
+    Ok(Identifier(p.token_span(token), name.to_string()))
 }
 
-/// A token that begins with a name.  Several alternatives of the grammar begin with one, e.g. a
-/// reference to a definition and a datatype name, so callers scan it once, with [`name_token`],
-/// and then let the token and what follows it decide between them, rather than each alternative
-/// rescanning the same name.
-enum NameToken<'a> {
-    /// `\` NCName: always an identifier, even if the NCName is a keyword
-    Quoted(Identifier),
-    /// NCName `:` NCName
-    CName(QName),
-    /// An NCName that isn't the prefix of a CName, which may be a keyword (see [`is_keyword`]),
-    /// or the prefix of an nsName (`prefix:*`)
-    NcName(Span<'a>),
+pub(crate) fn is_nc_name(text: &str) -> bool {
+    nc_name_end(text, 0) == Some(text.len())
 }
 
-fn name_token(input: Span) -> IResult<Span, NameToken> {
-    if let Ok((rest, id)) = quoted_identifier(input) {
-        return Ok((rest, NameToken::Quoted(id)));
+/// The end of the NCName that starts at `start`, if there is one
+fn nc_name_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    match *bytes.get(i)? {
+        b'A'..=b'Z' | b'a'..=b'z' | b'_' => i += 1,
+        0..0x80 => return None,
+        _ => {
+            let c = text[i..].chars().next()?;
+            if !is_nc_name_start_char(c) {
+                return None;
+            }
+            i += c.len_utf8();
+        }
     }
-    let (rest, text) = nc_name_text(input)?;
-    // a CName is a single token, so `string:int` is a CName, not the keyword `string`
-    if let Ok((rest, local)) = preceded(tag(":"), nc_name_text).parse(rest) {
-        let qname = QName(nc_name_of(text), nc_name_of(local));
-        return Ok((rest, NameToken::CName(qname)));
+    while let Some(&b) = bytes.get(i) {
+        if b < 0x80 {
+            if !ASCII_NAME_CHAR[b as usize] {
+                break;
+            }
+            i += 1;
+        } else {
+            match text[i..].chars().next() {
+                Some(c) if is_nc_name_char(c) => i += c.len_utf8(),
+                _ => break,
+            }
+        }
     }
-    Ok((rest, NameToken::NcName(text)))
+    Some(i)
 }
 
-fn nc_name_char(input: Span) -> IResult<Span, char> {
-    satisfy(is_nc_name_char).parse(input)
-}
+const ASCII_NAME_CHAR: [bool; 128] = {
+    let mut table = [false; 128];
+    let mut b = 0;
+    while b < 128 {
+        table[b] = matches!(b as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.');
+        b += 1;
+    }
+    table
+};
 
 fn is_nc_name_start_char(c: char) -> bool {
     // per https://www.w3.org/TR/REC-xml/#NT-NameStartChar -- but without ':'
@@ -763,31 +969,31 @@ fn is_nc_name_char(c: char) -> bool {
         )
 }
 
-/// Is the whole of an NCName a keyword?  Callers scan the full NCName first, so that e.g.
-/// `elements` is not the keyword `element` followed by `s`.
-fn is_keyword(name: &str) -> bool {
-    matches!(
-        name,
-        "attribute"
-            | "default"
-            | "datatypes"
-            | "div"
-            | "element"
-            | "empty"
-            | "external"
-            | "grammar"
-            | "include"
-            | "inherit"
-            | "list"
-            | "mixed"
-            | "namespace"
-            | "notAllowed"
-            | "parent"
-            | "start"
-            | "string"
-            | "text"
-            | "token"
-    )
+/// The keyword that the whole of an NCName is, if any.  The full NCName is scanned first, so that
+/// e.g. `elements` is not the keyword `element` followed by `s`.
+fn keyword(name: &str) -> Option<Keyword> {
+    Some(match name {
+        "attribute" => Keyword::Attribute,
+        "datatypes" => Keyword::Datatypes,
+        "default" => Keyword::Default,
+        "div" => Keyword::Div,
+        "element" => Keyword::Element,
+        "empty" => Keyword::Empty,
+        "external" => Keyword::External,
+        "grammar" => Keyword::Grammar,
+        "include" => Keyword::Include,
+        "inherit" => Keyword::Inherit,
+        "list" => Keyword::List,
+        "mixed" => Keyword::Mixed,
+        "namespace" => Keyword::Namespace,
+        "notAllowed" => Keyword::NotAllowed,
+        "parent" => Keyword::Parent,
+        "start" => Keyword::Start,
+        "string" => Keyword::String,
+        "text" => Keyword::Text,
+        "token" => Keyword::Token,
+        _ => return None,
+    })
 }
 
 // pattern  ::=
@@ -814,121 +1020,130 @@ fn is_keyword(name: &str) -> bool {
 // Parse a single atomic pattern with annotations and postfix operators (?, *, +).
 // This does NOT handle binary operators (|, &, ,) — those are handled iteratively
 // in `pattern` to avoid O(n) recursion depth on long chains like `a | b | c | ...`.
-//
-// Also returns the input after any whitespace and comments that follow the pattern, so that
-// callers can look for the next token without scanning them again.
-fn pattern_primary(input: Span) -> IResult<Span, (Pattern, Span)> {
+fn pattern_primary(p: &mut Parser, annotations: Option<Annotations>) -> ParseResult<Pattern> {
     // annotatedPrimary: follow annotations here belong to the primary, inside any repetition
-    let (input, primary) = lead_annotated_primary(input)?;
-    let (input, primary) = data_except(input, primary)?;
-    let (input, (follow, op_at)) = follow_annotations_then_space(input)?;
+    let primary = lead_annotated_primary(p, annotations)?;
+    let primary = data_except(p, primary)?;
+    let follow = follow_annotation_list(p)?;
     let result = with_follow_annotations(primary, follow);
 
     // repeatedPrimary: at most one postfix operator, which binds tighter than binary operators,
     // and then follow annotations for the repetition as a whole
-    let Ok((i, op)) = satisfy::<_, _, Error<Span>>(|c| matches!(c, '?' | '*' | '+')).parse(op_at)
-    else {
-        return Ok((input, (result, op_at)));
-    };
-    if is_data_except(&result) {
-        return Err(nom::Err::Failure(Error::ExceptNeedsParentheses(op_at)));
+    let op = p.token;
+    if !matches!(
+        op.kind,
+        TokenKind::Question | TokenKind::Star | TokenKind::Plus
+    ) {
+        return Ok(result);
     }
-    let span = result.span().start..original_offset(&i);
+    if is_data_except(&result) {
+        return Err(p.except_needs_parentheses(op));
+    }
+    p.bump();
+    let span = result.span().start..p.token_span(op).end;
     let result = Box::new(result);
-    let repeated = match op {
-        '?' => Pattern::Optional(span, result),
-        '*' => Pattern::ZeroOrMore(span, result),
+    let repeated = match op.kind {
+        TokenKind::Question => Pattern::Optional(span, result),
+        TokenKind::Star => Pattern::ZeroOrMore(span, result),
         _ => Pattern::OneOrMore(span, result),
     };
-    let (i, (follow, after)) = follow_annotations_then_space(i)?;
-    Ok((i, (with_follow_annotations(repeated, follow), after)))
+    let follow = follow_annotation_list(p)?;
+    Ok(with_follow_annotations(repeated, follow))
 }
 
 /// leadAnnotatedPrimary: a primary pattern, with any leading annotations (`##` documentation,
 /// and `[...]`)
-fn lead_annotated_primary(input: Span) -> IResult<Span, Pattern> {
-    let (input, annotations) = maybe_annotations(input)?;
-    let (input, primary) = primary(input)?;
+fn lead_annotated_primary(
+    p: &mut Parser,
+    annotations: Option<Annotations>,
+) -> ParseResult<Pattern> {
+    let primary = primary(p)?;
     let result = match annotations {
         Some(annos) => Pattern::Annotated(annos, Box::new(primary)),
         None => primary,
     };
-    Ok((input, result))
+    Ok(result)
 }
 
-/// A primary pattern, without annotations.  The first character, or the name that begins the
-/// input, decides which alternative to try, instead of trying each in turn.
-fn primary(input: Span) -> IResult<Span, Pattern> {
-    let result = match input.fragment().chars().next() {
-        // the last alternative, so its own error is reported if it fails
-        Some('(') => return group_pattern(input),
-        Some('"' | '\'') => map(datatype_value_pattern, Pattern::DatatypeValue).parse(input),
-        _ => match nc_name_text(input).map(|(_, name)| *name.fragment()) {
-            Ok(keyword) if is_keyword(keyword) => {
-                keyword_primary(keyword, input).or_else(|e| match e {
-                    // a keyword can still be the prefix of a CName, e.g. `element:x`
-                    nom::Err::Error(_) => name_led_pattern(input),
-                    e => Err(e),
-                })
-            }
-            _ => name_led_pattern(input),
-        },
-    };
-    result.map_err(|e| match e {
-        nom::Err::Error(_) => nom::Err::Error(Error::Nom(input, ErrorKind::Tag)),
-        e => e,
-    })
+fn at_primary(p: &Parser) -> bool {
+    match p.token.kind {
+        TokenKind::OpenParen
+        | TokenKind::Literal(_)
+        | TokenKind::Unterminated
+        | TokenKind::Name
+        | TokenKind::QuotedName
+        | TokenKind::CName(_) => true,
+        TokenKind::Keyword(k) => !matches!(
+            k,
+            Keyword::Datatypes
+                | Keyword::Default
+                | Keyword::Div
+                | Keyword::Include
+                | Keyword::Inherit
+                | Keyword::Namespace
+                | Keyword::Start
+        ),
+        _ => false,
+    }
 }
 
-fn keyword_primary<'a>(keyword: &str, input: Span<'a>) -> IResult<Span<'a>, Pattern> {
+/// A primary pattern, without annotations.
+fn primary(p: &mut Parser) -> ParseResult<Pattern> {
+    match p.token.kind {
+        TokenKind::OpenParen => group_pattern(p),
+        TokenKind::Literal(_) => datatype_value_pattern(p).map(Pattern::DatatypeValue),
+        TokenKind::Keyword(keyword) => keyword_primary(p, keyword),
+        TokenKind::Name | TokenKind::QuotedName | TokenKind::CName(_) => name_led_pattern(p),
+        _ => Err(p.unexpected(&["a pattern"])),
+    }
+}
+
+fn keyword_primary(p: &mut Parser, keyword: Keyword) -> ParseResult<Pattern> {
     match keyword {
-        "element" => map(element_pattern, Pattern::Element).parse(input),
-        "attribute" => map(attribute_pattern, Pattern::Attribute).parse(input),
-        "list" => map(list_pattern, Pattern::List).parse(input),
-        "mixed" => map(mixed_pattern, Pattern::Mixed).parse(input),
-        "parent" => map((tag("parent"), after_keyword, identifier), |(_, _, p)| {
-            Pattern::Parent(p)
-        })
-        .parse(input),
-        "empty" => map((position, tag("empty"), position), |(s, _, e)| {
-            Pattern::Empty(span(s, e))
-        })
-        .parse(input),
-        "text" => map((position, tag("text"), position), |(s, _, e)| {
-            Pattern::Text(span(s, e))
-        })
-        .parse(input),
-        "notAllowed" => map((position, tag("notAllowed"), position), |(s, _, e)| {
-            Pattern::NotAllowed(span(s, e))
-        })
-        .parse(input),
-        "external" => map(external_pattern, Pattern::External).parse(input),
-        "grammar" => map(grammar_pattern, Pattern::Grammar).parse(input),
-        _ => name_led_pattern(input),
+        Keyword::Element => element_pattern(p).map(Pattern::Element),
+        Keyword::Attribute => attribute_pattern(p).map(Pattern::Attribute),
+        Keyword::List => list_pattern(p).map(Pattern::List),
+        Keyword::Mixed => mixed_pattern(p).map(Pattern::Mixed),
+        Keyword::Parent => {
+            p.bump();
+            identifier(p).map(Pattern::Parent)
+        }
+        Keyword::Empty => {
+            let token = p.bump();
+            Ok(Pattern::Empty(p.token_span(token)))
+        }
+        Keyword::Text => {
+            let token = p.bump();
+            Ok(Pattern::Text(p.token_span(token)))
+        }
+        Keyword::NotAllowed => {
+            let token = p.bump();
+            Ok(Pattern::NotAllowed(p.token_span(token)))
+        }
+        Keyword::External => external_pattern(p).map(Pattern::External),
+        Keyword::Grammar => grammar_pattern(p).map(Pattern::Grammar),
+        _ => name_led_pattern(p),
     }
 }
 
 /// dataExcept: if `primary` is a datatype name, with any parameters, followed by `-`, add the
 /// except pattern, a lead-annotated primary.  Leading annotations on `primary` then apply to the
 /// whole, as do any follow annotations after the except pattern.
-fn data_except(input: Span, mut primary: Pattern) -> IResult<Span, Pattern> {
+fn data_except(p: &mut Parser, mut primary: Pattern) -> ParseResult<Pattern> {
+    if p.token.kind != TokenKind::Minus {
+        return Ok(primary);
+    }
     let target = match &mut primary {
         Pattern::Annotated(_, inner) => &mut **inner,
         other => other,
     };
     if let Pattern::DatatypeName(DatatypeNamePattern(span, _, _, except @ None)) = target {
-        let (input, operand) = opt(preceded(
-            (space_comment0, tag("-"), space_comment0),
-            cut(lead_annotated_primary),
-        ))
-        .parse(input)?;
-        if let Some(operand) = operand {
-            *except = Some(Box::new(operand));
-            span.end = original_offset(&input);
-        }
-        return Ok((input, primary));
+        p.bump();
+        let annotations = maybe_annotations(p)?;
+        *except = Some(Box::new(lead_annotated_primary(p, annotations)?));
+        span.end = p.map.original(p.previous_end);
     }
-    Ok((input, primary))
+    Ok(primary)
 }
 
 /// Is `p` a datatype with an except pattern, which may not be the operand of another operator
@@ -963,200 +1178,129 @@ fn with_follow_annotations(pattern: Pattern, follow: Vec<AnnotationElement>) -> 
     }
 }
 
-fn pattern(input: Span) -> IResult<Span, Pattern> {
-    map(pattern_and_space, |(p, _)| p).parse(input)
+fn pattern(p: &mut Parser) -> ParseResult<Pattern> {
+    p.enter()?;
+    let annotations = maybe_annotations(p)?;
+    pattern_rest(p, annotations)
 }
 
-/// A [`pattern`], and the input after any whitespace and comments that follow it.  The parser's
-/// remaining input is the latter.
-fn pattern_then_space(input: Span) -> IResult<Span, Pattern> {
-    let (_, (p, after)) = pattern_and_space(input)?;
-    Ok((after, p))
-}
+/// The rest of a pattern that begins with `annotations`, following a call to `enter()`
+fn pattern_rest(p: &mut Parser, annotations: Option<Annotations>) -> ParseResult<Pattern> {
+    let mut result = pattern_primary(p, annotations)?;
+    let mut previous: Option<Token> = None;
 
-fn pattern_and_space(input: Span) -> IResult<Span, (Pattern, Span)> {
-    let (input, _guard) = RecursionGuard::enter(input)?;
-    let (mut input, (mut result, mut op_at)) = pattern_primary(input)?;
-    let mut previous: Option<(char, Span)> = None;
-
-    loop {
-        let Ok((i, op)) =
-            satisfy::<_, _, Error<Span>>(|c| matches!(c, ',' | '&' | '|')).parse(op_at)
-        else {
-            break;
-        };
-        let parens_needed = || nom::Err::Failure(Error::ExceptNeedsParentheses(op_at));
+    while let TokenKind::Comma | TokenKind::Ampersand | TokenKind::Bar = p.token.kind {
+        let op = p.token;
         if is_data_except(&result) {
-            return Err(parens_needed());
+            return Err(p.except_needs_parentheses(op));
         }
-        if let Some((previous_op, previous_at)) = previous
-            && previous_op != op
+        if let Some(previous) = previous
+            && previous.kind != op.kind
         {
-            return Err(nom::Err::Failure(Error::MixedOperators(
-                original_offset(&previous_at),
-                original_offset(&op_at),
-            )));
+            return Err(Box::new(CompactError::MixedOperators {
+                first: p.token_span(previous),
+                second: p.token_span(op),
+            }));
         }
-        previous = Some((op, op_at));
-        let (i, _) = space_comment0(i)?;
-        let (i, (right, after)) = pattern_primary(i)?;
+        previous = Some(op);
+        p.bump();
+        let annotations = maybe_annotations(p)?;
+        let right = pattern_primary(p, annotations)?;
         if is_data_except(&right) {
-            return Err(parens_needed());
+            return Err(p.except_needs_parentheses(op));
         }
         let span = result.span().start..right.span().end;
         let (left, right) = (Box::new(result), Box::new(right));
-        result = match op {
-            ',' => Pattern::ListPair(span, left, right),
-            '&' => Pattern::InterleavePair(span, left, right),
+        result = match op.kind {
+            TokenKind::Comma => Pattern::ListPair(span, left, right),
+            TokenKind::Ampersand => Pattern::InterleavePair(span, left, right),
             _ => Pattern::ChoicePair(span, left, right),
         };
-        input = i;
-        op_at = after;
     }
-    IResult::Ok((input, (result, op_at)))
+    p.leave();
+    Ok(result)
 }
 // "element" nameClass "{" pattern "}"
-fn element_pattern(input: Span) -> IResult<Span, ElementPattern> {
-    let parse = (
-        tag("element"),
-        after_keyword,
+fn element_pattern(p: &mut Parser) -> ParseResult<ElementPattern> {
+    let start = p.bump().start;
+    let name_class = name_class(p)?;
+    let pattern = braced_pattern(p)?;
+    Ok(ElementPattern {
+        span: p.span_from(start),
         name_class,
-        space_comment0,
-        tag("{"),
-        space_comment0,
-        cut(pattern_then_space),
-        cut(tag("}")),
-        position,
-    );
-
-    map(parse, |(start, _, name_class, _, _, _, pattern, _, end)| {
-        ElementPattern {
-            span: span(start, end),
-            name_class,
-            pattern: Box::new(pattern),
-        }
+        pattern,
     })
-    .parse(input)
 }
 
 // "attribute" nameClass "{" pattern "}"
-fn attribute_pattern(input: Span) -> IResult<Span, AttributePattern> {
-    let parse = (
-        tag("attribute"),
-        after_keyword,
+fn attribute_pattern(p: &mut Parser) -> ParseResult<AttributePattern> {
+    let start = p.bump().start;
+    let name_class = name_class(p)?;
+    let pattern = braced_pattern(p)?;
+    Ok(AttributePattern {
+        span: p.span_from(start),
         name_class,
-        space_comment0,
-        tag("{"),
-        space_comment0,
-        cut(pattern_then_space),
-        cut(tag("}")),
-        position,
-    );
-
-    map(parse, |(start, _, name_class, _, _, _, pattern, _, end)| {
-        AttributePattern {
-            span: span(start, end),
-            name_class,
-            pattern: Box::new(pattern),
-        }
+        pattern,
     })
-    .parse(input)
 }
-fn list_pattern(input: Span) -> IResult<Span, ListPattern> {
-    let parse = (
-        tag("list"),
-        space_comment0,
-        tag("{"),
-        space_comment0,
-        cut(pattern_then_space),
-        cut(tag("}")),
-        position,
-    );
-
-    map(parse, |(start, _, _, _, pattern, _, end)| {
-        ListPattern(span(start, end), Box::new(pattern))
-    })
-    .parse(input)
+fn list_pattern(p: &mut Parser) -> ParseResult<ListPattern> {
+    let start = p.bump().start;
+    let pattern = braced_pattern(p)?;
+    Ok(ListPattern(p.span_from(start), pattern))
 }
-fn mixed_pattern(input: Span) -> IResult<Span, MixedPattern> {
-    let parse = (
-        tag("mixed"),
-        space_comment0,
-        tag("{"),
-        space_comment0,
-        cut(pattern_then_space),
-        cut(tag("}")),
-        position,
-    );
-
-    map(parse, |(start, _, _, _, pattern, _, end)| {
-        MixedPattern(span(start, end), Box::new(pattern))
-    })
-    .parse(input)
+fn mixed_pattern(p: &mut Parser) -> ParseResult<MixedPattern> {
+    let start = p.bump().start;
+    let pattern = braced_pattern(p)?;
+    Ok(MixedPattern(p.span_from(start), pattern))
 }
 
 // "external" anyURILiteral [inherit]
-fn external_pattern(input: Span) -> IResult<Span, ExternalPattern> {
-    let parse = (
-        tag("external"),
-        after_keyword,
-        any_uri_literal,
-        opt(map((space_comment0, inherit), |(_, inherit)| inherit)),
-    );
-
-    let mut parser = map(parse, |(_, _, uri, inherit)| {
-        ExternalPattern(uri, inherit, None)
-    });
-
-    parser.parse(input)
+fn external_pattern(p: &mut Parser) -> ParseResult<ExternalPattern> {
+    p.bump();
+    let uri = any_uri_literal(p)?;
+    let inherit = inherit(p)?;
+    Ok(ExternalPattern(uri, inherit, None))
 }
 
 // "grammar" "{" grammarContent* "}"
-fn grammar_pattern(input: Span) -> IResult<Span, GrammarPattern> {
-    let parse = (
-        tag("grammar"),
-        space_comment0,
-        tag("{"),
-        space_comment0,
-        spaced_list0(grammar_content),
-        space_comment0,
-        cut(tag("}")),
-        position,
-    );
-
-    let mut parser = map(parse, |(start, _, _, _, content, _, _, end)| {
-        GrammarPattern {
-            span: span(start, end),
-            content,
-        }
-    });
-
-    parser.parse(input)
+fn grammar_pattern(p: &mut Parser) -> ParseResult<GrammarPattern> {
+    let start = p.bump().start;
+    let content = braced_members(p, grammar_content)?;
+    Ok(GrammarPattern {
+        span: p.span_from(start),
+        content,
+    })
 }
 
-fn group_pattern(input: Span) -> IResult<Span, Pattern> {
-    let parse = (
-        tag("("),
-        space_comment0,
-        pattern_then_space,
-        tag(")"),
-        position,
-    );
+// "{" pattern "}"
+fn braced_pattern(p: &mut Parser) -> ParseResult<Box<Pattern>> {
+    p.expect(TokenKind::OpenBrace, "`{`")?;
+    let pattern = pattern(p)?;
+    if !p.eat(TokenKind::CloseBrace) {
+        return Err(p.unexpected_after_pattern(&pattern, "`}`"));
+    }
+    Ok(Box::new(pattern))
+}
 
-    let mut parser = map(parse, |(start, _, content, _, end)| {
-        Pattern::Group(span(start, end), Box::new(content))
-    });
-
-    parser.parse(input)
+fn group_pattern(p: &mut Parser) -> ParseResult<Pattern> {
+    let start = p.bump().start;
+    let content = pattern(p)?;
+    if !p.eat(TokenKind::CloseParen) {
+        return Err(p.unexpected_after_pattern(&content, "`)`"));
+    }
+    Ok(Pattern::Group(p.span_from(start), Box::new(content)))
 }
 
 // [datatypeName] datatypeValue, without the datatypeName; see name_led_pattern() for the form with
 // one
-fn datatype_value_pattern(input: Span) -> IResult<Span, DatatypeValuePattern> {
-    let (rest, value) = datatype_value(input)?;
-    Ok((
-        rest,
-        DatatypeValuePattern(span(input, rest), None, value, None, vec![]),
+fn datatype_value_pattern(p: &mut Parser) -> ParseResult<DatatypeValuePattern> {
+    let value = datatype_value(p)?;
+    Ok(DatatypeValuePattern(
+        value.0.clone(),
+        None,
+        value,
+        None,
+        vec![],
     ))
 }
 
@@ -1171,87 +1315,77 @@ fn datatype_value_pattern(input: Span) -> IResult<Span, DatatypeValuePattern> {
 //                   | "token"
 //
 // Any except pattern is added by pattern_primary().
-fn name_led_pattern(input: Span) -> IResult<Span, Pattern> {
-    let (rest, token) = name_token(input)?;
-    let name = match token {
-        NameToken::Quoted(id) => return Ok((rest, Pattern::Identifier(id))),
-        NameToken::CName(qname) => DatatypeName::CName(qname),
-        NameToken::NcName(text) => match *text.fragment() {
-            "string" => DatatypeName::String,
-            "token" => DatatypeName::Token,
-            // left for the alternatives that begin with other keywords
-            k if is_keyword(k) => {
-                return Err(nom::Err::Error(Error::Nom(input, ErrorKind::Verify)));
-            }
-            _ => {
-                let id = Identifier(token_span(&text), text.fragment().to_string());
-                return Ok((rest, Pattern::Identifier(id)));
-            }
-        },
+fn name_led_pattern(p: &mut Parser) -> ParseResult<Pattern> {
+    let start = p.token.start;
+    let name = match p.token.kind {
+        TokenKind::CName(colon) => DatatypeName::CName(cname(p, colon)),
+        TokenKind::Keyword(Keyword::String) => {
+            p.bump();
+            DatatypeName::String
+        }
+        TokenKind::Keyword(Keyword::Token) => {
+            p.bump();
+            DatatypeName::Token
+        }
+        TokenKind::Name | TokenKind::QuotedName => return identifier(p).map(Pattern::Identifier),
+        _ => return Err(p.unexpected(&["a pattern"])),
     };
-    let (rest, value) = opt(preceded(space_comment0, datatype_value)).parse(rest)?;
-    if let Some(value) = value {
-        let value = DatatypeValuePattern(span(input, rest), Some(name), value, None, vec![]);
-        return Ok((rest, Pattern::DatatypeValue(value)));
+    if let TokenKind::Literal(_) = p.token.kind {
+        let value = datatype_value(p)?;
+        let value = DatatypeValuePattern(p.span_from(start), Some(name), value, None, vec![]);
+        return Ok(Pattern::DatatypeValue(value));
     }
-    let (rest, params) = opt(datatype_params).parse(rest)?;
-    Ok((
-        rest,
-        Pattern::DatatypeName(DatatypeNamePattern(span(input, rest), name, params, None)),
-    ))
+    let params = if p.token.kind == TokenKind::OpenBrace {
+        Some(datatype_params(p)?)
+    } else {
+        None
+    };
+    Ok(Pattern::DatatypeName(DatatypeNamePattern(
+        p.span_from(start),
+        name,
+        params,
+        None,
+    )))
 }
 
 // "{" param* "}"
-fn datatype_params(input: Span) -> IResult<Span, Vec<Param>> {
-    let params = (
-        space_comment0,
-        tag("{"),
-        space_comment0,
-        spaced_list0(param),
-        space_comment0,
-        cut(tag("}")),
-    );
-    map(params, |(_, _, _, p, _, _)| p).parse(input)
+fn datatype_params(p: &mut Parser) -> ParseResult<Vec<Param>> {
+    p.bump();
+    let mut params = vec![];
+    while !p.eat(TokenKind::CloseBrace) {
+        params.push(param(p)?);
+    }
+    Ok(params)
 }
 
 // datatypeValue  ::= 	literal
-fn datatype_value(input: Span) -> IResult<Span, Literal> {
-    literal(input)
+fn datatype_value(p: &mut Parser) -> ParseResult<Literal> {
+    literal(p)
 }
 
 // param	  ::=  	identifierOrKeyword "=" literal
-fn param(input: Span) -> IResult<Span, Param> {
-    let parse = (
-        position,
-        maybe_annotations,
-        identifier_or_keyword,
-        space_comment0,
-        tag("="),
-        space_comment0,
-        literal,
-        position,
-    );
-
-    let mut parser = map(parse, |(start, annotations, name, _, _, _, value, end)| {
-        Param {
-            span: span(start, end),
-            annotations,
-            name,
-            value,
-        }
-    });
-
-    parser.parse(input)
+fn param(p: &mut Parser) -> ParseResult<Param> {
+    let start = p.token.start;
+    let annotations = maybe_annotations(p)?;
+    let name = identifier_or_keyword(p, &["a parameter name", "`}`"])?;
+    p.expect(TokenKind::Assign, "`=`")?;
+    let value = literal(p)?;
+    Ok(Param {
+        span: p.span_from(start),
+        annotations,
+        name,
+        value,
+    })
 }
 
 // Parse a single atomic name class with annotations.
 // Does NOT handle the binary `|` operator — that is handled iteratively in `name_class`.
-fn name_class_primary(input: Span) -> IResult<Span, NameClass> {
-    let (input, primary) = lead_annotated_primary_name_class(input)?;
-    let (input, primary) = name_class_except(input, primary)?;
-    let (input, follow) = follow_annotation_list(input)?;
+fn name_class_primary(p: &mut Parser) -> ParseResult<NameClass> {
+    let primary = lead_annotated_primary_name_class(p)?;
+    let primary = name_class_except(p, primary)?;
+    let follow = follow_annotation_list(p)?;
     if follow.is_empty() {
-        return Ok((input, primary));
+        return Ok(primary);
     }
     // follow annotations share the wrapper of any leading annotations
     let result = match primary {
@@ -1268,44 +1402,46 @@ fn name_class_primary(input: Span) -> IResult<Span, NameClass> {
             Box::new(other),
         ),
     };
-    Ok((input, result))
+    Ok(result)
 }
 
 /// A primary name class, with any leading annotations: a name, `ns:*`, `*` or a parenthesised
 /// name class, but not an except
-fn lead_annotated_primary_name_class(input: Span) -> IResult<Span, NameClass> {
-    let (input, annotations) = maybe_annotations(input)?;
-    let (input, primary) = alt((
-        name_led_name_class,
-        map(any_name_nc, NameClass::AnyName),
-        map(paren_nc, NameClass::Paren),
-    ))
-    .parse(input)?;
+fn lead_annotated_primary_name_class(p: &mut Parser) -> ParseResult<NameClass> {
+    let annotations = maybe_annotations(p)?;
+    let primary = match p.token.kind {
+        TokenKind::Star => {
+            p.bump();
+            // any except is added by name_class_primary()
+            NameClass::AnyName(AnyName(None))
+        }
+        TokenKind::OpenParen => paren_nc(p).map(NameClass::Paren)?,
+        _ => name_led_name_class(p)?,
+    };
     let result = match annotations {
         Some(annos) => NameClass::Annotated(annos, Box::new(primary)),
         None => primary,
     };
-    Ok((input, result))
+    Ok(result)
 }
 
 /// If `primary` is `ns:*` or `*` followed by `-`, add the except name class, a lead-annotated
 /// primary.  Leading annotations on `primary` then apply to the whole.
-fn name_class_except(input: Span, mut primary: NameClass) -> IResult<Span, NameClass> {
+fn name_class_except(p: &mut Parser, mut primary: NameClass) -> ParseResult<NameClass> {
+    if p.token.kind != TokenKind::Minus {
+        return Ok(primary);
+    }
     let target = match &mut primary {
         NameClass::Annotated(_, inner) => &mut **inner,
         other => other,
     };
     let except = match target {
         NameClass::NsName(NsName { except, .. }) | NameClass::AnyName(AnyName(except)) => except,
-        _ => return Ok((input, primary)),
+        _ => return Ok(primary),
     };
-    let (input, operand) = opt(preceded(
-        (space_comment0, tag("-"), space_comment0),
-        cut(lead_annotated_primary_name_class),
-    ))
-    .parse(input)?;
-    *except = operand.map(Box::new);
-    Ok((input, primary))
+    p.bump();
+    *except = Some(Box::new(lead_annotated_primary_name_class(p)?));
+    Ok(primary)
 }
 
 /// Is `nc` an except name class, which may not be the operand of `|` without parentheses?
@@ -1319,93 +1455,92 @@ fn is_name_class_except(nc: &NameClass) -> bool {
     }
 }
 
-fn name_class(input: Span) -> IResult<Span, NameClass> {
-    let (input, _guard) = RecursionGuard::enter(input)?;
-    let (mut input, mut result) = name_class_primary(input)?;
+fn name_class(p: &mut Parser) -> ParseResult<NameClass> {
+    p.enter()?;
+    let mut result = name_class_primary(p)?;
 
-    loop {
-        let (op_at, _) = space_comment0(input)?;
-        let Ok((i, _)) = tag::<_, _, Error<Span>>("|")(op_at) else {
-            break;
-        };
-        let parens_needed = || nom::Err::Failure(Error::ExceptNeedsParentheses(op_at));
+    while p.token.kind == TokenKind::Bar {
+        let op = p.token;
         if is_name_class_except(&result) {
-            return Err(parens_needed());
+            return Err(p.except_needs_parentheses(op));
         }
-        let (i, _) = space_comment0(i)?;
-        let (i, right) = name_class_primary(i)?;
+        p.bump();
+        let right = name_class_primary(p)?;
         if is_name_class_except(&right) {
-            return Err(parens_needed());
+            return Err(p.except_needs_parentheses(op));
         }
         result = NameClass::Alt(AltName(Box::new(result), Box::new(right)));
-        input = i;
     }
 
-    Ok((input, result))
+    p.leave();
+    Ok(result)
 }
 
 // name	  ::=  	identifierOrKeyword
 //            | CName
-fn name(input: Span) -> IResult<Span, Name> {
-    map(name_token, |token| match token {
-        NameToken::Quoted(id) => Name::Identifier(IdentifierOrKeyword::Identifier(id)),
-        NameToken::CName(qname) => Name::CName(qname),
-        NameToken::NcName(text) => Name::Identifier(identifier_or_keyword_of(text)),
-    })
-    .parse(input)
+fn name(p: &mut Parser, expected: &[&'static str]) -> ParseResult<Name> {
+    match p.token.kind {
+        TokenKind::CName(colon) => Ok(Name::CName(cname(p, colon))),
+        _ => identifier_or_keyword(p, expected).map(Name::Identifier),
+    }
 }
 
 // The name classes that start with a name: a name, or nsName, i.e. `prefix:*`.  Any except is
 // added by name_class_primary().
-fn name_led_name_class(input: Span) -> IResult<Span, NameClass> {
-    let (rest, token) = name_token(input)?;
-    let name = match token {
-        NameToken::NcName(prefix) => {
-            if let Ok((rest, _)) = tag::<_, _, Error<Span>>(":*")(rest) {
-                let ns_name = NsName {
-                    name: NamespaceOrPrefix::Prefix(nc_name_of(prefix)),
-                    except: None,
-                };
-                return Ok((rest, NameClass::NsName(ns_name)));
-            }
-            Name::Identifier(identifier_or_keyword_of(prefix))
-        }
-        NameToken::Quoted(id) => Name::Identifier(IdentifierOrKeyword::Identifier(id)),
-        NameToken::CName(qname) => Name::CName(qname),
-    };
-    Ok((rest, NameClass::Name(name)))
+fn name_led_name_class(p: &mut Parser) -> ParseResult<NameClass> {
+    if p.token.kind == TokenKind::NsName {
+        let token = p.bump();
+        let ns_name = NsName {
+            name: NamespaceOrPrefix::Prefix(p.nc_name(token.start, token.end - ":*".len())),
+            except: None,
+        };
+        return Ok(NameClass::NsName(ns_name));
+    }
+    name(p, &["a name class"]).map(NameClass::Name)
 }
 
-fn any_name_nc(input: Span) -> IResult<Span, AnyName> {
-    // any except is added by name_class_primary()
-    let mut parser = map(tag("*"), |_| AnyName(None));
-
-    parser.parse(input)
-}
-
-fn paren_nc(input: Span) -> IResult<Span, ParenName> {
-    let parse = (
-        tag("("),
-        space_comment0,
-        name_class,
-        space_comment0,
-        tag(")"),
-    );
-
-    let mut parser = map(parse, |(_, _, name_class, _, _)| {
-        ParenName(Box::new(name_class))
-    });
-
-    parser.parse(input)
+fn paren_nc(p: &mut Parser) -> ParseResult<ParenName> {
+    p.bump();
+    let name_class = name_class(p)?;
+    if !p.eat(TokenKind::CloseParen) {
+        return Err(p.unexpected(&["`|`", "`)`"]));
+    }
+    Ok(ParenName(Box::new(name_class)))
 }
 
 // NCName ":" NCName
-fn cname(input: Span) -> IResult<Span, QName> {
-    let parse = (nc_name, tag(":"), nc_name);
+fn cname(p: &mut Parser, colon: usize) -> QName {
+    let token = p.bump();
+    QName(
+        p.nc_name(token.start, colon),
+        p.nc_name(colon + 1, token.end),
+    )
+}
 
-    let mut parser = map(parse, |(prefix, _, local_name)| QName(prefix, local_name));
+// "{" grammarContent* "}", or "{" includeContent* "}"
+fn braced_members<T>(
+    p: &mut Parser,
+    member: fn(&mut Parser) -> ParseResult<T>,
+) -> ParseResult<Vec<T>> {
+    p.expect(TokenKind::OpenBrace, "`{`")?;
+    let mut members = vec![];
+    while !p.eat(TokenKind::CloseBrace) {
+        check_at_member(p, "`}`")?;
+        members.push(member(p)?);
+    }
+    Ok(members)
+}
 
-    parser.parse(input)
+fn check_at_member(p: &Parser, closer: &'static str) -> ParseResult<()> {
+    match p.token.kind {
+        TokenKind::Documentation
+        | TokenKind::OpenBracket
+        | TokenKind::Name
+        | TokenKind::QuotedName
+        | TokenKind::CName(_)
+        | TokenKind::Keyword(Keyword::Start | Keyword::Div | Keyword::Include) => Ok(()),
+        _ => Err(p.unexpected(&["a definition", closer])),
+    }
 }
 
 // grammarContent	  ::=  	start
@@ -1415,199 +1550,147 @@ fn cname(input: Span) -> IResult<Span, QName> {
 //
 // An annotation element may appear in place of grammarContent, but without annotations of its
 // own (the spec's `member ::= annotatedComponent | annotationElementNotKeyword`).
-fn grammar_content(input: Span) -> IResult<Span, GrammarContent> {
-    let (input, _guard) = RecursionGuard::enter(input)?;
-    alt((
-        |i| name_led_member(i, GrammarContent::Annotation, GrammarContent::Define),
-        annotated_grammar_component,
-    ))
-    .parse(input)
+fn grammar_content(p: &mut Parser) -> ParseResult<GrammarContent> {
+    p.enter()?;
+    let annotations = maybe_annotations(p)?;
+    let item = annotated_grammar_component(p, annotations)?;
+    p.leave();
+    Ok(item)
 }
 
-/// An annotation element, or a definition without annotations, which both start with a name; the
-/// name is scanned once, and what follows it decides which this is.  An annotation element can't
-/// have an unprefixed keyword as its name, e.g. `div [ ]`, and neither can a definition, so those
-/// are left to [`annotated_grammar_component`] or [`annotated_include_component`].
+/// An annotation element, or a definition without annotations, which both start with a name; what
+/// follows the name decides which this is.  An annotation element can't have an unprefixed keyword
+/// as its name, e.g. `div [ ]`, and neither can a definition.
 ///
 /// The result is built with `annotation` or `define`, for grammar or include content.
 fn name_led_member<T>(
-    input: Span,
+    p: &mut Parser,
     annotation: fn(AnnotationElement) -> T,
     define: fn(Define) -> T,
-) -> IResult<Span, T> {
-    let (rest, token) = name_token(input)?;
-    let id = match token {
-        NameToken::NcName(text) if is_keyword(text.fragment()) => {
-            return Err(nom::Err::Error(Error::Nom(input, ErrorKind::Verify)));
-        }
-        NameToken::NcName(text) => Identifier(token_span(&text), text.fragment().to_string()),
-        NameToken::Quoted(id) => id,
-        NameToken::CName(qname) => {
-            let (rest, element) = annotation_element_rest(Name::CName(qname), rest)?;
-            return Ok((rest, annotation(element)));
-        }
-    };
-    let (rest, _) = space_comment0(rest)?;
-    if rest.fragment().starts_with('[') {
-        let name = Name::Identifier(IdentifierOrKeyword::Identifier(id));
-        let (rest, element) = annotation_element_rest(name, rest)?;
-        return Ok((rest, annotation(element)));
+) -> ParseResult<T> {
+    let start = p.token.start;
+    if let TokenKind::CName(colon) = p.token.kind {
+        let name = Name::CName(cname(p, colon));
+        return annotation_element_rest(name, p).map(annotation);
     }
-    let (rest, d) = define_rest(input, id, rest)?;
-    Ok((rest, define(d)))
+    let id = identifier(p)?;
+    if p.token.kind == TokenKind::OpenBracket {
+        let name = Name::Identifier(IdentifierOrKeyword::Identifier(id));
+        return annotation_element_rest(name, p).map(annotation);
+    }
+    define_rest(start, id, p).map(define)
 }
 
-fn annotated_grammar_component(input: Span) -> IResult<Span, GrammarContent> {
-    let (input, annotations) = maybe_annotations(input)?;
-    let (input, mut item) = alt((
-        map(start, GrammarContent::Define),
-        map(define, GrammarContent::Define),
-        map(div_grammar_content, GrammarContent::Div),
-        map(include, GrammarContent::Include),
-    ))
-    .parse(input)?;
+fn annotated_grammar_component(
+    p: &mut Parser,
+    annotations: Option<Annotations>,
+) -> ParseResult<GrammarContent> {
+    let mut item = match p.token.kind {
+        TokenKind::Name | TokenKind::QuotedName | TokenKind::CName(_) if annotations.is_none() => {
+            return name_led_member(p, GrammarContent::Annotation, GrammarContent::Define);
+        }
+        TokenKind::Keyword(Keyword::Start) => start(p).map(GrammarContent::Define)?,
+        TokenKind::Name | TokenKind::QuotedName => define(p).map(GrammarContent::Define)?,
+        TokenKind::Keyword(Keyword::Div) => div_grammar_content(p).map(GrammarContent::Div)?,
+        TokenKind::Keyword(Keyword::Include) => include(p).map(GrammarContent::Include)?,
+        _ => return Err(p.unexpected(&["a definition"])),
+    };
     match &mut item {
         GrammarContent::Define(Define { annotations: a, .. })
         | GrammarContent::Include(Include { annotations: a, .. })
         | GrammarContent::Div(Div { annotations: a, .. }) => *a = annotations,
         GrammarContent::Annotation(_) => unreachable!("not parsed here"),
     }
-    Ok((input, item))
+    Ok(item)
 }
 
 // start	  ::=  	"start" assignMethod pattern
-fn start(input: Span) -> IResult<Span, Define> {
-    let parser = (
-        position,
-        tag("start"),
-        position,
-        space_comment0,
+fn start(p: &mut Parser) -> ParseResult<Define> {
+    let keyword = p.bump();
+    let assign_method = assign_method(p)?;
+    let pattern = pattern(p)?;
+    Ok(Define {
+        span: p.span_from(keyword.start),
+        name: DefineName::Start(p.token_span(keyword)),
         assign_method,
-        space_comment0,
-        cut(pattern),
-        position,
-    );
-
-    let mut parser = map(
-        parser,
-        |(start, _, keyword_end, _, assign_method, _, pattern, end)| Define {
-            span: span(start, end),
-            name: DefineName::Start(span(start, keyword_end)),
-            assign_method,
-            pattern,
-            annotations: None,
-        },
-    );
-
-    parser.parse(input)
+        pattern,
+        annotations: None,
+    })
 }
 
 // define	  ::=  	identifier assignMethod pattern
-fn define(input: Span) -> IResult<Span, Define> {
-    let (rest, (identifier, _)) = (identifier, space_comment0).parse(input)?;
-    define_rest(input, identifier, rest)
+fn define(p: &mut Parser) -> ParseResult<Define> {
+    let start = p.token.start;
+    let identifier = identifier(p)?;
+    define_rest(start, identifier, p)
 }
 
 /// The rest of a definition named `identifier`, from its assignMethod.  `start` is where the
 /// definition began.
-fn define_rest<'a>(
-    start: Span<'a>,
-    identifier: Identifier,
-    input: Span<'a>,
-) -> IResult<Span<'a>, Define> {
-    let (rest, (assign_method, _, pattern)) =
-        (assign_method, space_comment0, cut(pattern)).parse(input)?;
-    Ok((
-        rest,
-        Define {
-            span: span(start, rest),
-            name: DefineName::Named(identifier),
-            assign_method,
-            pattern,
-            annotations: None,
-        },
-    ))
+fn define_rest(start: usize, identifier: Identifier, p: &mut Parser) -> ParseResult<Define> {
+    let assign_method = assign_method(p)?;
+    let pattern = pattern(p)?;
+    Ok(Define {
+        span: p.span_from(start),
+        name: DefineName::Named(identifier),
+        assign_method,
+        pattern,
+        annotations: None,
+    })
 }
 
-fn assign_method(input: Span) -> IResult<Span, AssignMethod> {
-    alt((
-        map(tag("="), |_| AssignMethod::Assign),
-        map(tag("|="), |_| AssignMethod::Choice),
-        map(tag("&="), |_| AssignMethod::Interleave),
-    ))
-    .parse(input)
+fn assign_method(p: &mut Parser) -> ParseResult<AssignMethod> {
+    let result = match p.token.kind {
+        TokenKind::Assign => AssignMethod::Assign,
+        TokenKind::AssignChoice => AssignMethod::Choice,
+        TokenKind::AssignInterleave => AssignMethod::Interleave,
+        _ => return Err(p.unexpected(&["`=`", "`|=`", "`&=`"])),
+    };
+    p.bump();
+    Ok(result)
 }
 
 // "div" "{" grammarContent* "}"
-fn div_grammar_content(input: Span) -> IResult<Span, Div<GrammarContent>> {
-    let parse = (
-        tag("div"),
-        space_comment0,
-        tag("{"),
-        space_comment0,
-        spaced_list0(grammar_content),
-        space_comment0,
-        cut(tag("}")),
-    );
-
-    let mut parser = map(parse, |(_, _, _, _, content, _, _)| Div {
+fn div_grammar_content(p: &mut Parser) -> ParseResult<Div<GrammarContent>> {
+    p.bump();
+    Ok(Div {
         annotations: None,
-        content,
-    });
-
-    parser.parse(input)
+        content: braced_members(p, grammar_content)?,
+    })
 }
 
 // "include" anyURILiteral [inherit] ["{" includeContent* "}"]
-fn include(input: Span) -> IResult<Span, Include> {
-    let parse = (
-        tag("include"),
-        after_keyword,
-        any_uri_literal,
-        opt(map((space_comment0, inherit), |(_, v)| v)),
-        opt(map(
-            (
-                space_comment0,
-                tag("{"),
-                space_comment0,
-                spaced_list0(include_content),
-                space_comment0,
-                cut(tag("}")),
-            ),
-            |(_, _, _, inc, _, _)| inc,
-        )),
-    );
-
-    let mut parser = map(parse, |(_, _, uri, inherit, content)| Include {
+fn include(p: &mut Parser) -> ParseResult<Include> {
+    p.bump();
+    let uri = any_uri_literal(p)?;
+    let inherit = inherit(p)?;
+    let content = if p.token.kind == TokenKind::OpenBrace {
+        Some(braced_members(p, include_content)?)
+    } else {
+        None
+    };
+    Ok(Include {
         uri,
         inherit,
         content,
         annotations: None,
         ns: None,
-    });
-
-    parser.parse(input)
+    })
 }
 
 // anyURILiteral	  ::=  	literal
-fn any_uri_literal(input: Span) -> IResult<Span, Literal> {
-    literal(input)
+fn any_uri_literal(p: &mut Parser) -> ParseResult<Literal> {
+    literal(p)
 }
 
 // inherit	  ::=  	"inherit" "=" identifierOrKeyword
-fn inherit(input: Span) -> IResult<Span, Inherit> {
-    let parse = (
-        tag("inherit"),
-        not(nc_name_char),
-        space_comment0,
-        tag("="),
-        space_comment0,
-        identifier_or_keyword,
-    );
-
-    let mut parser = map(parse, |(_, _, _, _, _, id)| Inherit(id));
-
-    parser.parse(input)
+fn inherit(p: &mut Parser) -> ParseResult<Option<Inherit>> {
+    if !p.eat(TokenKind::Keyword(Keyword::Inherit)) {
+        return Ok(None);
+    }
+    p.expect(TokenKind::Assign, "`=`")?;
+    let id = identifier_or_keyword(p, &["a prefix"])?;
+    Ok(Some(Inherit(id)))
 }
 
 // includeContent  ::=  define
@@ -1615,353 +1698,244 @@ fn inherit(input: Span) -> IResult<Span, Inherit> {
 //                    | "div" "{" includeContent* "}"
 //
 // As for grammarContent, an annotation element may appear here, without annotations of its own
-fn include_content(input: Span) -> IResult<Span, IncludeContent> {
-    let (input, _guard) = RecursionGuard::enter(input)?;
-    alt((
-        |i| name_led_member(i, IncludeContent::Annotation, IncludeContent::Define),
-        annotated_include_component,
-    ))
-    .parse(input)
+fn include_content(p: &mut Parser) -> ParseResult<IncludeContent> {
+    p.enter()?;
+    let annotations = maybe_annotations(p)?;
+    let item = annotated_include_component(p, annotations)?;
+    p.leave();
+    Ok(item)
 }
 
-fn annotated_include_component(input: Span) -> IResult<Span, IncludeContent> {
-    let (input, annotations) = maybe_annotations(input)?;
-    let (input, mut item) = alt((
-        map(start, IncludeContent::Define),
-        map(define, IncludeContent::Define),
-        map(div_include_content, IncludeContent::Div),
-    ))
-    .parse(input)?;
+fn annotated_include_component(
+    p: &mut Parser,
+    annotations: Option<Annotations>,
+) -> ParseResult<IncludeContent> {
+    let mut item = match p.token.kind {
+        TokenKind::Name | TokenKind::QuotedName | TokenKind::CName(_) if annotations.is_none() => {
+            return name_led_member(p, IncludeContent::Annotation, IncludeContent::Define);
+        }
+        TokenKind::Keyword(Keyword::Start) => start(p).map(IncludeContent::Define)?,
+        TokenKind::Name | TokenKind::QuotedName => define(p).map(IncludeContent::Define)?,
+        TokenKind::Keyword(Keyword::Div) => div_include_content(p).map(IncludeContent::Div)?,
+        _ => return Err(p.unexpected(&["a definition"])),
+    };
     match &mut item {
         IncludeContent::Define(Define { annotations: a, .. })
         | IncludeContent::Div(Div { annotations: a, .. }) => *a = annotations,
         IncludeContent::Annotation(_) => unreachable!("not parsed here"),
     }
-    Ok((input, item))
+    Ok(item)
 }
 
 // "div" "{" includeContent* "}"
-fn div_include_content(input: Span) -> IResult<Span, Div<IncludeContent>> {
-    let parse = (
-        tag("div"),
-        space_comment0,
-        tag("{"),
-        space_comment0,
-        spaced_list0(include_content),
-        space_comment0,
-        cut(tag("}")),
-    );
-
-    let mut parser = map(parse, |(_, _, _, _, content, _, _)| Div {
+fn div_include_content(p: &mut Parser) -> ParseResult<Div<IncludeContent>> {
+    p.bump();
+    Ok(Div {
         annotations: None,
-        content,
-    });
-
-    parser.parse(input)
+        content: braced_members(p, include_content)?,
+    })
 }
 
-/// Whitespace and comments, per the spec's `separator`.  A line starting `##` is not a comment
-/// but documentation, so it is left for the annotation parsers; a `##` line anywhere else is a
-/// syntax error, as in Jing.
-fn space_comment0(input: Span) -> IResult<Span, Span> {
-    let len = space_comment_len(input.fragment());
-    Ok(nom::Input::take_split(&input, len))
-}
-fn space_comment1(input: Span) -> IResult<Span, Span> {
-    match space_comment_len(input.fragment()) {
-        0 => Err(nom::Err::Error(Error::Nom(input, ErrorKind::Many1))),
-        len => Ok(nom::Input::take_split(&input, len)),
-    }
-}
-
-/// The length of the whitespace and single-`#` comments at the start of `text`.  A comment ends
-/// before the newline or escaped line feed that ends its line.
-fn space_comment_len(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let mut i = 0;
+/// Skip whitespace and comments, per the spec's `separator`.  A line starting `##` is not a
+/// comment but documentation, which is a token; the parser only accepts it where an annotation is
+/// allowed, as in Jing.
+fn skip_separators(bytes: &[u8], mut i: usize) -> usize {
     while let Some(&b) = bytes.get(i) {
         match b {
             b' ' | b'\t' | b'\n' => i += 1,
-            b'#' if bytes.get(i + 1) != Some(&b'#') => {
-                i += text[i..].find(['\n', ESCAPED_LF]).unwrap_or(text.len() - i);
-            }
-            _ if text[i..].starts_with(ESCAPED_LF) => i += ESCAPED_LF.len_utf8(),
+            b'#' if bytes.get(i + 1) != Some(&b'#') => i = line_end(bytes, i),
+            0xEF if is_escaped_lf_at(bytes, i) => i += ESCAPED_LF.len_utf8(),
             _ => break,
         }
     }
     i
 }
 
-/// Zero or more `item`s, with optional whitespace and comments between them.  Whitespace is
-/// allowed, not required, between tokens; where two tokens would otherwise run together, e.g.
-/// two NCNames, the item parsers' longest match keeps them apart.
-fn spaced_list0<'a, O, P>(
-    item: P,
-) -> impl Parser<Span<'a>, Output = Vec<O>, Error = Error<Span<'a>>>
-where
-    P: Parser<Span<'a>, Output = O, Error = Error<Span<'a>>>,
-{
-    many0(preceded(space_comment0, item))
+fn is_escaped_lf_at(bytes: &[u8], i: usize) -> bool {
+    // the encoding of ESCAPED_LF
+    bytes[i] == 0xEF && bytes[i..].starts_with(&[0xEF, 0xBF, 0xBF])
 }
 
-/// As [`spaced_list0`], but one or more `item`s.
-fn spaced_list1<'a, O, P>(
-    item: P,
-) -> impl Parser<Span<'a>, Output = Vec<O>, Error = Error<Span<'a>>>
-where
-    P: Parser<Span<'a>, Output = O, Error = Error<Span<'a>>>,
-{
-    many1(preceded(space_comment0, item))
-}
-
-/// What separates a keyword from the following token.  Whitespace is only needed when the next
-/// character would otherwise continue the keyword as an NCName; `element*`, `element\text` and
-/// `include"a.rnc"` need none.
-fn after_keyword(input: Span) -> IResult<Span, Span> {
-    alt((space_comment1, recognize(not(nc_name_char)))).parse(input)
-}
-
-/// The remainder of a comment line; a comment is ended by either a newline or an escaped line
-/// feed
-fn rest_of_line(input: Span) -> IResult<Span, Span> {
-    take_till(|c| c == '\n' || c == ESCAPED_LF).parse(input)
+/// The end of the line, or of the comment line, containing `i`: a newline, an escaped line feed
+/// or the end of the text
+fn line_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i] != b'\n' && !is_escaped_lf_at(bytes, i) {
+        i += 1;
+    }
+    i
 }
 
 /// The content of one `##` line: the text after the run of #s, with one leading space stripped
 /// if present.
-fn documentation_line<'a>(input: Span<'a>) -> IResult<Span<'a>, &'a str> {
+fn documentation_line(line: &str) -> &str {
     // documentationLineContent skips any further #s, so `### x` documents "x"
-    let (input, _) = (tag("##"), take_while(|c| c == '#')).parse(input)?;
-    let (input, content) = rest_of_line(input)?;
-    let content = *content.fragment();
-    Ok((input, content.strip_prefix(' ').unwrap_or(content)))
+    let content = line.trim_start_matches('#');
+    content.strip_prefix(' ').unwrap_or(content)
 }
 
 /// One documentation comment: a `##` line, and any `##` lines which directly follow it, with
 /// only indentation between.  The lines' content is joined with newlines.  A blank line or `#`
 /// comment ends the documentation, so that what follows is separate documentation.
-fn documentation(input: Span) -> IResult<Span, Documentation> {
-    let (input, start) = position(input)?;
-    let (input, first) = documentation_line(input)?;
-    let continuation = preceded(
-        (
-            satisfy(|c| c == '\n' || c == ESCAPED_LF),
-            take_while(|c| c == ' ' || c == '\t'),
-        ),
-        documentation_line,
-    );
-    let (input, content) = fold_many0(
-        continuation,
-        move || first.to_string(),
-        |mut content, line| {
-            content.push('\n');
-            content.push_str(line);
-            content
-        },
-    )
-    .parse(input)?;
-    let (input, end) = position(input)?;
-    Ok((
-        input,
-        Documentation {
-            span: span(start, end),
-            content,
-        },
-    ))
+fn documentation(p: &mut Parser) -> Documentation {
+    let bytes = p.text.as_bytes();
+    let start = p.token.start;
+    let mut end = p.token.end;
+    let mut content = documentation_line(p.token_text(p.token)).to_string();
+    while end < bytes.len() {
+        let newline = if bytes[end] == b'\n' {
+            1
+        } else {
+            ESCAPED_LF.len_utf8()
+        };
+        let mut line = end + newline;
+        while let Some(b' ' | b'\t') = bytes.get(line) {
+            line += 1;
+        }
+        if !bytes[line..].starts_with(b"##") {
+            break;
+        }
+        end = line_end(bytes, line);
+        content.push('\n');
+        content.push_str(documentation_line(&p.text[line..end]));
+    }
+    p.advance_to(end);
+    Documentation {
+        span: p.span(start, end),
+        content,
+    }
 }
 
-fn maybe_initial_annotation(input: Span) -> IResult<Span, Option<InitialAnnotation>> {
-    opt(map((initial_annotation, space_comment0), |(anno, _)| anno)).parse(input)
+fn maybe_initial_annotation(p: &mut Parser) -> ParseResult<Option<InitialAnnotation>> {
+    if p.token.kind != TokenKind::OpenBracket {
+        return Ok(None);
+    }
+    initial_annotation(p).map(Some)
 }
 
-/// Parse optional annotations: zero or more ## doc lines, then optionally [...].  The remaining
-/// input is after any whitespace and comments that follow them.
-fn maybe_annotations(input: Span) -> IResult<Span, Option<Annotations>> {
-    match input.fragment().chars().next() {
-        Some('#' | '[' | ' ' | '\t' | '\n' | ESCAPED_LF) | None => {}
-        Some(_) => return Ok((input, None)),
+/// Parse optional annotations: zero or more ## doc lines, then optionally [...].
+fn maybe_annotations(p: &mut Parser) -> ParseResult<Option<Annotations>> {
+    if !matches!(
+        p.token.kind,
+        TokenKind::Documentation | TokenKind::OpenBracket
+    ) {
+        return Ok(None);
     }
     let mut docs = vec![];
-    let mut after = input;
-    loop {
-        match documentation(after) {
-            Ok((i, doc)) => {
-                docs.push(doc);
-                after = space_comment0(i)?.0;
-            }
-            Err(nom::Err::Error(_)) => break,
-            Err(e) => return Err(e),
+    while p.token.kind == TokenKind::Documentation {
+        docs.push(documentation(p));
+    }
+    let initial = maybe_initial_annotation(p)?;
+    Ok(Some(Annotations {
+        documentation: docs,
+        initial,
+        follow_elements: vec![],
+    }))
+}
+
+fn initial_annotation(p: &mut Parser) -> ParseResult<InitialAnnotation> {
+    let start = p.bump().start;
+    let mut attribute_annotations = vec![];
+    let mut element_annotations = vec![];
+    while p.token.kind != TokenKind::CloseBracket {
+        let name = name(p, &["an annotation", "`]`"])?;
+        // Per spec, annotation attributes must use foreignAttributeName which is always a CName
+        if p.token.kind == TokenKind::Assign
+            && element_annotations.is_empty()
+            && matches!(name, Name::CName(_))
+        {
+            attribute_annotations.push(annotation_attribute_rest(name, p)?);
+        } else {
+            element_annotations.push(annotation_element_rest(name, p)?);
         }
     }
-    if docs.is_empty() {
-        after = space_comment0(input)?.0;
-    }
-    let (input, initial) = maybe_initial_annotation(after)?;
-    if docs.is_empty() && initial.is_none() {
-        Ok((input, None))
-    } else {
-        Ok((
-            input,
-            Some(Annotations {
-                documentation: docs,
-                initial,
-                follow_elements: vec![],
-            }),
-        ))
-    }
+    let end = p.bump().start;
+    Ok(InitialAnnotation {
+        span: p.span(start, end),
+        attribute_annotations,
+        element_annotations,
+    })
 }
 
-fn initial_annotation(input: Span) -> IResult<Span, InitialAnnotation> {
-    let parse = (
-        tag("["),
-        space_comment0,
-        spaced_list0(annotation_attribute),
-        space_comment0,
-        spaced_list0(annotation_element),
-        space_comment0,
-        tag("]"),
-    );
-
-    let mut parser = map(
-        parse,
-        |(start, _, attribute_annotations, _, element_annotations, _, end)| InitialAnnotation {
-            span: span(start, end),
-            attribute_annotations,
-            element_annotations,
-        },
-    );
-
-    parser.parse(input)
-}
-
-/// Like [`follow_annotation_list`], but also returns the input after the whitespace and comments
-/// that follow the annotations, so that the caller needn't scan them again.
-fn follow_annotations_then_space(mut input: Span) -> IResult<Span, (Vec<AnnotationElement>, Span)> {
+fn follow_annotation_list(p: &mut Parser) -> ParseResult<Vec<AnnotationElement>> {
     let mut follow = vec![];
-    loop {
-        let (after, _) = space_comment0(input)?;
-        if after.fragment().starts_with(">>") {
-            match follow_annotation(input) {
-                Ok((i, anno)) => {
-                    follow.push(anno);
-                    input = i;
-                    continue;
-                }
-                Err(nom::Err::Error(_)) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        return Ok((input, (follow, after)));
+    while p.eat(TokenKind::Follow) {
+        let name = name(p, &["an annotation element"])?;
+        follow.push(annotation_element_rest(name, p)?);
     }
+    Ok(follow)
 }
 
-fn follow_annotation_list(input: Span) -> IResult<Span, Vec<AnnotationElement>> {
-    separated_list0(space_comment0, follow_annotation).parse(input)
-}
-
-fn follow_annotation(input: Span) -> IResult<Span, AnnotationElement> {
-    preceded(
-        (space_comment0, tag(">>"), space_comment0),
-        annotation_element,
-    )
-    .parse(input)
-}
-
-fn annotation_attribute(input: Span) -> IResult<Span, AnnotationAttribute> {
-    // Per spec, annotation attributes must use foreignAttributeName which is always a CName
-    let parse = (
-        map(cname, Name::CName),
-        space_comment0,
-        tag("="),
-        space_comment0,
-        literal,
-    );
-
-    let mut parser = map(parse, |(name, _, _, _, value)| AnnotationAttribute {
+/// The rest of an annotation attribute named `name`, from its `=`
+fn annotation_attribute_rest(name: Name, p: &mut Parser) -> ParseResult<AnnotationAttribute> {
+    p.expect(TokenKind::Assign, "`=`")?;
+    let value = literal(p)?;
+    Ok(AnnotationAttribute {
         span: Range {
             start: name.span().start,
             end: value.0.end,
         },
         name,
         value,
-    });
-
-    parser.parse(input)
-}
-
-/// Per spec, nestedAnnotationAttributes use anyAttributeName (identifierOrKeyword | prefixedName)
-fn nested_annotation_attribute(input: Span) -> IResult<Span, AnnotationAttribute> {
-    let parse = (name, space_comment0, tag("="), space_comment0, literal);
-
-    let mut parser = map(parse, |(name, _, _, _, value)| AnnotationAttribute {
-        span: Range {
-            start: name.span().start,
-            end: value.0.end,
-        },
-        name,
-        value,
-    });
-
-    parser.parse(input)
-}
-
-fn annotation_element(input: Span) -> IResult<Span, AnnotationElement> {
-    let (rest, name) = name(input)?;
-    annotation_element_rest(name, rest)
+    })
 }
 
 /// The rest of an annotation element named `name`, from its `[`
-fn annotation_element_rest(name: Name, input: Span) -> IResult<Span, AnnotationElement> {
-    let (input, _guard) = RecursionGuard::enter(input)?;
-    let mut parse = (
-        space_comment0,
-        tag("["),
-        space_comment0,
-        spaced_list0(nested_annotation_attribute),
-        space_comment0,
-        spaced_list0(annotation_element_or_literal),
-        space_comment0,
-        tag("]"),
-        position,
-    );
-    let (rest, (_, _, _, annotation_attributes, _, annotation_elements_or_literals, _, _, end)) =
-        parse.parse(input)?;
-    Ok((
-        rest,
-        AnnotationElement {
-            span: Range {
-                start: name.span().start,
-                end: original_offset(&end),
-            },
-            name,
-            annotation_attributes,
-            annotation_elements_or_literals,
+fn annotation_element_rest(name: Name, p: &mut Parser) -> ParseResult<AnnotationElement> {
+    p.enter()?;
+    p.expect(TokenKind::OpenBracket, "`[`")?;
+    let mut annotation_attributes = vec![];
+    let mut annotation_elements_or_literals = vec![];
+    while !p.eat(TokenKind::CloseBracket) {
+        if let TokenKind::Literal(_) = p.token.kind {
+            let value = literal(p)?;
+            annotation_elements_or_literals.push(AnnotationElementOrLiteral::Literal(value));
+            continue;
+        }
+        let name = self::name(p, &["an annotation", "a string literal", "`]`"])?;
+        // Per spec, nestedAnnotationAttributes use anyAttributeName (identifierOrKeyword |
+        // prefixedName)
+        if p.token.kind == TokenKind::Assign && annotation_elements_or_literals.is_empty() {
+            annotation_attributes.push(annotation_attribute_rest(name, p)?);
+        } else {
+            let element = annotation_element_rest(name, p)?;
+            annotation_elements_or_literals.push(AnnotationElementOrLiteral::Element(element));
+        }
+    }
+    p.leave();
+    Ok(AnnotationElement {
+        span: Range {
+            start: name.span().start,
+            end: p.map.original(p.previous_end),
         },
-    ))
-}
-
-fn annotation_element_or_literal(input: Span) -> IResult<Span, AnnotationElementOrLiteral> {
-    let mut parser = alt((
-        map(annotation_element, AnnotationElementOrLiteral::Element),
-        map(literal, AnnotationElementOrLiteral::Literal),
-    ));
-
-    parser.parse(input)
+        name,
+        annotation_attributes,
+        annotation_elements_or_literals,
+    })
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
 
+    /// The text remaining after parsing some of `input` with `f`, and the result
+    fn parse_with<T>(
+        f: impl Fn(&mut Parser) -> ParseResult<T>,
+        input: &str,
+    ) -> ParseResult<(&str, T)> {
+        let mut parser = Parser::new(input, &[]);
+        let result = f(&mut parser)?;
+        Ok((&input[parser.token.start..], result))
+    }
+
     fn ck<T, F>(f: F, input: &str, expected: T)
     where
-        F: Fn(Span) -> IResult<Span, T>,
+        F: Fn(&mut Parser) -> ParseResult<T>,
         T: PartialEq + fmt::Debug,
     {
         let (remaining, result) =
-            f(Span::from(input)).unwrap_or_else(|_| panic!("failed to parse {input:#?}"));
+            parse_with(f, input).unwrap_or_else(|_| panic!("failed to parse {input:#?}"));
         assert_eq!(result, expected);
-        assert_eq!(remaining.fragment(), &"");
+        assert_eq!(remaining, "");
     }
 
     #[test]
@@ -2145,12 +2119,12 @@ mod test {
     #[test]
     fn keyw() {
         ck(
-            identifier_or_keyword,
+            |p| identifier_or_keyword(p, &[]),
             "parent",
             IdentifierOrKeyword::Keyword(Keyword(0..6, "parent".to_string())),
         );
         ck(
-            identifier_or_keyword,
+            |p| identifier_or_keyword(p, &[]),
             "parents",
             IdentifierOrKeyword::Identifier(Identifier(0..7, "parents".to_string())),
         );
@@ -2176,7 +2150,7 @@ mod test {
     #[test]
     fn test_it() {
         ck(
-            name,
+            |p| name(p, &[]),
             "a:b",
             Name::CName(QName(
                 NcName(0..1, "a".to_string()),
@@ -2379,7 +2353,7 @@ mod test {
     #[test]
     fn test_documentation_single() {
         ck(
-            documentation,
+            |p| Ok(documentation(p)),
             "## A greeting",
             Documentation {
                 span: 0..13,
@@ -2391,7 +2365,7 @@ mod test {
     #[test]
     fn test_documentation_strips_leading_space() {
         ck(
-            documentation,
+            |p| Ok(documentation(p)),
             "##No space",
             Documentation {
                 span: 0..10,
@@ -2404,8 +2378,8 @@ mod test {
     fn test_documentations_multiple() {
         // adjacent lines are merged; a blank line or `#` comment separates documentation
         let input = "## line one\n  ##   line two\n\n## after blank\n# plain\n## after comment";
-        let (remaining, result) = maybe_annotations(Span::from(input)).expect("failed to parse");
-        assert_eq!(remaining.fragment(), &"");
+        let (remaining, result) = parse_with(maybe_annotations, input).expect("failed to parse");
+        assert_eq!(remaining, "");
         let result = result.unwrap().documentation;
         let content: Vec<_> = result.iter().map(|d| d.content.as_str()).collect();
         // as translated by trang
@@ -2419,8 +2393,8 @@ mod test {
     #[test]
     fn test_maybe_annotations_docs_only() {
         let input = "## A doc comment\nelement";
-        let (remaining, result) = maybe_annotations(Span::from(input)).expect("failed to parse");
-        assert_eq!(remaining.fragment(), &"element");
+        let (remaining, result) = parse_with(maybe_annotations, input).expect("failed to parse");
+        assert_eq!(remaining, "element");
         let annos = result.unwrap();
         assert_eq!(annos.documentation.len(), 1);
         assert_eq!(annos.documentation[0].content, "A doc comment");
@@ -2430,8 +2404,8 @@ mod test {
     #[test]
     fn test_maybe_annotations_bracket_only() {
         let input = "[ xml:lang=\"en\" ] element";
-        let (remaining, result) = maybe_annotations(Span::from(input)).expect("failed to parse");
-        assert_eq!(remaining.fragment(), &"element");
+        let (remaining, result) = parse_with(maybe_annotations, input).expect("failed to parse");
+        assert_eq!(remaining, "element");
         let annos = result.unwrap();
         assert!(annos.documentation.is_empty());
         assert!(annos.initial.is_some());
@@ -2441,8 +2415,8 @@ mod test {
     #[test]
     fn test_maybe_annotations_docs_and_bracket() {
         let input = "## Some docs\n[ xml:lang=\"en\" ] element";
-        let (remaining, result) = maybe_annotations(Span::from(input)).expect("failed to parse");
-        assert_eq!(remaining.fragment(), &"element");
+        let (remaining, result) = parse_with(maybe_annotations, input).expect("failed to parse");
+        assert_eq!(remaining, "element");
         let annos = result.unwrap();
         assert_eq!(annos.documentation.len(), 1);
         assert_eq!(annos.documentation[0].content, "Some docs");
@@ -2452,8 +2426,8 @@ mod test {
     #[test]
     fn test_pattern_with_doc_annotation() {
         let input = "## A greeting\nelement greeting { text }";
-        let (remaining, result) = pattern(Span::from(input)).expect("failed to parse");
-        assert_eq!(remaining.fragment(), &"");
+        let (remaining, result) = parse_with(pattern, input).expect("failed to parse");
+        assert_eq!(remaining, "");
         match result {
             Pattern::Annotated(annos, inner) => {
                 assert_eq!(annos.documentation.len(), 1);
@@ -2467,8 +2441,8 @@ mod test {
     #[test]
     fn test_pattern_with_bracket_annotation() {
         let input = "[ xml:lang=\"en\" ] element foo { text }";
-        let (remaining, result) = pattern(Span::from(input)).expect("failed to parse");
-        assert_eq!(remaining.fragment(), &"");
+        let (remaining, result) = parse_with(pattern, input).expect("failed to parse");
+        assert_eq!(remaining, "");
         match result {
             Pattern::Annotated(annos, inner) => {
                 assert!(annos.initial.is_some());
@@ -2487,8 +2461,8 @@ mod test {
     #[test]
     fn test_grammar_content_with_doc_annotation() {
         let input = "## The start\nstart = element root { empty }";
-        let (remaining, result) = grammar_content(Span::from(input)).expect("failed to parse");
-        assert_eq!(remaining.fragment(), &"");
+        let (remaining, result) = parse_with(grammar_content, input).expect("failed to parse");
+        assert_eq!(remaining, "");
         match result {
             GrammarContent::Define(d) => {
                 assert!(d.annotations.is_some());
@@ -2504,8 +2478,8 @@ mod test {
     fn test_single_comment_not_doc() {
         // A single # comment should NOT be parsed as documentation
         let input = "# regular comment\nelement foo { text }";
-        let (remaining, result) = pattern(Span::from(input)).expect("failed to parse");
-        assert_eq!(remaining.fragment(), &"");
+        let (remaining, result) = parse_with(pattern, input).expect("failed to parse");
+        assert_eq!(remaining, "");
         // No annotation wrapping since # comment is consumed as whitespace
         assert!(matches!(result, Pattern::Element(_)));
     }
@@ -2513,7 +2487,7 @@ mod test {
     #[test]
     fn test_annotation_attribute_requires_cname() {
         // Unprefixed attribute names should fail
-        let result = annotation_attribute(Span::from("lang=\"en\""));
+        let result = parse_with(initial_annotation, "[lang=\"en\"]");
         assert!(result.is_err());
     }
 
@@ -2521,7 +2495,7 @@ mod test {
     fn deeply_nested_parens_pattern() {
         let depth = 200;
         let input = "(".repeat(depth) + "empty" + &")".repeat(depth);
-        let result = schema(Span::from(input.as_str()));
+        let result = parse(&input);
         assert!(result.is_err());
     }
 
@@ -2530,7 +2504,7 @@ mod test {
         let depth = 200;
         let parens = "(".repeat(depth) + "foo" + &")".repeat(depth);
         let input = format!("start = element {parens} {{ text }}");
-        let result = schema(Span::from(input.as_str()));
+        let result = parse(&input);
         assert!(result.is_err());
     }
 
@@ -2540,7 +2514,7 @@ mod test {
         // because binary operators are parsed iteratively, not recursively.
         let names: Vec<String> = (0..50).map(|i| format!("x{i}")).collect();
         let input = format!("start = {}", names.join(" | "));
-        let result = schema(Span::from(input.as_str()));
+        let result = parse(&input);
         assert!(result.is_ok(), "50-way choice should parse: {result:?}");
     }
 
@@ -2548,7 +2522,7 @@ mod test {
     fn deeply_nested_div_grammar() {
         let depth = 200;
         let input = "div { ".repeat(depth) + "a = empty" + &" }".repeat(depth);
-        let result = schema(Span::from(input.as_str()));
+        let result = parse(&input);
         assert!(result.is_err());
     }
 
@@ -2557,7 +2531,7 @@ mod test {
         let depth = 200;
         let divs = "div { ".repeat(depth) + "a = empty" + &" }".repeat(depth);
         let input = format!("include \"foo.rnc\" {{ {divs} }}");
-        let result = schema(Span::from(input.as_str()));
+        let result = parse(&input);
         assert!(result.is_err());
     }
 
@@ -2565,8 +2539,7 @@ mod test {
     fn deeply_nested_annotation_elements() {
         let depth = 200;
         let input = "a:x [ ".repeat(depth) + "\"leaf\"" + &" ]".repeat(depth);
-        // Try parsing as an annotation element directly
-        let result = annotation_element(Span::from(input.as_str()));
+        let result = parse(&input);
         assert!(result.is_err());
     }
 
@@ -2575,7 +2548,7 @@ mod test {
         // A moderate depth should still parse fine
         let depth = 20;
         let input = "(".repeat(depth) + "empty" + &")".repeat(depth);
-        let result = schema(Span::from(input.as_str()));
+        let result = parse(&input);
         assert!(result.is_ok());
     }
 
@@ -2874,10 +2847,9 @@ mod test {
 
     #[test]
     fn nc_name_does_not_interpret_escapes() {
-        // nc_name() also validates xsd:NCName values, where escapes have no special meaning
-        let (rest, name) = nc_name(Span::from(r"a\x{62}")).unwrap();
-        assert_eq!(name.1, "a");
-        assert_eq!(*rest.fragment(), r"\x{62}");
+        // is_nc_name() also validates xsd:NCName values, where escapes have no special meaning
+        assert!(is_nc_name("ab"));
+        assert!(!is_nc_name(r"a\x{62}"));
     }
 
     #[test]
@@ -3296,6 +3268,85 @@ mod test {
                 panic!("expected CName for {src:?}, got {name:?}");
             };
             assert_eq!((p.as_str(), l.as_str()), (prefix, "int"));
+        }
+    }
+
+    #[test]
+    fn cname_with_pattern_keyword_as_prefix() {
+        for src in ["text:a", "empty:a", "notAllowed:a", "element:a", "list:a"] {
+            assert!(
+                matches!(
+                    start_pattern(&format!("start = {src}")),
+                    Pattern::DatatypeName(DatatypeNamePattern(_, DatatypeName::CName(_), _, _))
+                ),
+                "{src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_error_messages() {
+        for (src, at, message) in [
+            (
+                "start = a b",
+                "",
+                "Expected `=`, `|=` or `&=`, found end of file",
+            ),
+            ("a | b c", "c", "Expected `|` or end of file, found `c`"),
+            (
+                "element a { b element",
+                "element",
+                "Expected `,`, `&`, `|` or `}`, found keyword `element`",
+            ),
+            ("(a, b }", "}", "Expected `,` or `)`, found `}`"),
+            (
+                "start = a }",
+                "}",
+                "Expected a definition or end of file, found `}`",
+            ),
+            (
+                "start = start",
+                "start",
+                "Expected a pattern, found keyword `start`",
+            ),
+            (
+                "element (a | ) { b }",
+                ")",
+                "Expected a name class, found `)`",
+            ),
+            (
+                "element a { \"b }\nc",
+                "\"b }",
+                "Unterminated string literal",
+            ),
+            (
+                "element a { \"\"\"b }",
+                "\"\"\"",
+                "Unterminated string literal",
+            ),
+            (
+                "<grammar/>",
+                "<",
+                "Expected a pattern or a definition, found `<`",
+            ),
+            (
+                "x:int { a = [ }",
+                "[",
+                "Expected a string literal, found `[`",
+            ),
+            ("a = b ## c", "", "Expected a definition, found end of file"),
+        ] {
+            match parse(src) {
+                Err(CompactError::Syntax { span, kind }) => {
+                    assert_eq!(
+                        (&src[span.clone()], kind.to_string().as_str()),
+                        (at, message),
+                        "{src:?}"
+                    );
+                    assert_eq!(span.end, src.rfind(at).unwrap() + at.len(), "{src:?}");
+                }
+                other => panic!("expected syntax error for {src:?}, got {other:?}"),
+            }
         }
     }
 

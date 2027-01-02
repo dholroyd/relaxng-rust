@@ -1,5 +1,6 @@
 use crate::model::compiler::Context;
 use crate::source::SourceSpan;
+use crate::syntax::compact::is_nc_name;
 use crate::syntax::types;
 use crate::syntax::types::DatatypeName;
 use crate::xml_whitespace::{
@@ -1286,12 +1287,12 @@ impl XsdDatatypes {
             XsdDatatypes::NcName(f)
             | XsdDatatypes::Id(f)
             | XsdDatatypes::IdRef(f)
-            | XsdDatatypes::Entity(f) => string(s, is_valid_ncname(s), f),
+            | XsdDatatypes::Entity(f) => string(s, is_nc_name(s), f),
             XsdDatatypes::QName(f) => string(s, parse_qname(s).is_some(), f),
             XsdDatatypes::AnyURI(f) => string(s, is_valid_any_uri(s), f),
             XsdDatatypes::NmTokens(len, _) => list(s, is_valid_nmtoken, len),
             XsdDatatypes::IdRefs(len, _) | XsdDatatypes::Entities(len, _) => {
-                list(s, is_valid_ncname, len)
+                list(s, is_nc_name, len)
             }
             XsdDatatypes::Byte(min_max, f) => sized(s, min_max, f),
             XsdDatatypes::Short(min_max, f) => sized(s, min_max, f),
@@ -1433,23 +1434,16 @@ fn is_valid_name(text: &str) -> bool {
     }
 }
 
-fn is_valid_ncname(text: &str) -> bool {
-    match crate::syntax::compact::nc_name(crate::syntax::compact::Span::from(text)) {
-        Ok((rest, _name)) => rest.fragment().is_empty(),
-        Err(_) => false,
-    }
-}
-
 /// Split a QName into its optional prefix and local part, after collapsing surrounding
 /// whitespace.  Returns `None` if the text is not lexically a QName.
 fn parse_qname(text: &str) -> Option<(Option<&str>, &str)> {
     let text = trim_xml_whitespace(text);
     match text.split_once(':') {
-        Some((prefix, local)) if is_valid_ncname(prefix) && is_valid_ncname(local) => {
+        Some((prefix, local)) if is_nc_name(prefix) && is_nc_name(local) => {
             Some((Some(prefix), local))
         }
         Some(_) => None,
-        None if is_valid_ncname(text) => Some((None, text)),
+        None if is_nc_name(text) => Some((None, text)),
         None => None,
     }
 }

@@ -1,0 +1,11 @@
+---
+source: tests/diagnostics.rs
+expression: "rng_validate(schema.parent().unwrap(), &[name])"
+input_file: tests/diagnostics/schema/syntax_error.rnc
+---
+exit code: 1
+error: Expected `,`, `&`, `|` or `}`, found keyword `element`
+ --> syntax_error.rnc:3:3
+  |
+3 |   element c { text }
+  |   ^^^^^^^

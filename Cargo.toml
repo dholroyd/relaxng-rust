@@ -19,8 +19,6 @@ exemplifier = ["dep:arbitrary", "dep:rand"]
 tool = ["validator", "exemplifier", "dep:clap", "dep:annotate-snippets", "dep:anstream"]
 
 [dependencies]
-nom = "8.0"
-nom_locate = "5.0"
 roxmltree = "0.21.1"
 fluent-uri = "0.4.1"
 regex = "1.11.1"

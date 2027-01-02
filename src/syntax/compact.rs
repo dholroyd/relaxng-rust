@@ -27,6 +27,9 @@ pub enum Error<I> {
     /// An operator applied to a `-` (except) expression without the parentheses the spec
     /// requires, e.g. `xsd:string - "a" | "b"`; the input is at the operator.
     ExceptNeedsParentheses(I),
+    /// Different binary operators combined without parentheses, e.g. `a, b | c`; the offsets in
+    /// the original source of an operator, and of the first that differs from it.
+    MixedOperators(usize, usize),
     /// An annotation that would translate to a second top-level element: a follow annotation on
     /// the top-level pattern, or an annotation element on a top-level value; the span is that of
     /// the annotation, in original source offsets.
@@ -240,6 +243,13 @@ pub enum CompactError {
     /// An operator applied to a `-` (except) expression without parentheses; the span is that of
     /// the operator.
     ExceptNeedsParentheses { span: Range<usize> },
+    /// Different binary operators (`,`, `&` and `|`) combined without parentheses, which the
+    /// syntax has no precedence rules for.  The spans are those of an operator, and of the first
+    /// that differs from it.
+    MixedOperators {
+        first: Range<usize>,
+        second: Range<usize>,
+    },
     /// An annotation that would translate to a second top-level element: a follow annotation
     /// (`>>`) on the top-level pattern, or an annotation element on a top-level value; the span is
     /// that of the annotation.
@@ -395,6 +405,11 @@ pub fn parse(source: &str) -> Result<Schema, CompactError> {
                 span: start..start + 1,
             }
         }
+        nom::Err::Error(Error::MixedOperators(first, second))
+        | nom::Err::Failure(Error::MixedOperators(first, second)) => CompactError::MixedOperators {
+            first: first..first + 1,
+            second: second..second + 1,
+        },
         nom::Err::Error(Error::Nom(input, kind)) | nom::Err::Failure(Error::Nom(input, kind)) => {
             let end = input.location_offset() + input.fragment().len();
             CompactError::Syntax {
@@ -962,6 +977,7 @@ fn pattern_then_space(input: Span) -> IResult<Span, Pattern> {
 fn pattern_and_space(input: Span) -> IResult<Span, (Pattern, Span)> {
     let (input, _guard) = RecursionGuard::enter(input)?;
     let (mut input, (mut result, mut op_at)) = pattern_primary(input)?;
+    let mut previous: Option<(char, Span)> = None;
 
     loop {
         let Ok((i, op)) =
@@ -973,6 +989,15 @@ fn pattern_and_space(input: Span) -> IResult<Span, (Pattern, Span)> {
         if is_data_except(&result) {
             return Err(parens_needed());
         }
+        if let Some((previous_op, previous_at)) = previous
+            && previous_op != op
+        {
+            return Err(nom::Err::Failure(Error::MixedOperators(
+                original_offset(&previous_at),
+                original_offset(&op_at),
+            )));
+        }
+        previous = Some((op, op_at));
         let (i, _) = space_comment0(i)?;
         let (i, (right, after)) = pattern_primary(i)?;
         if is_data_except(&right) {
@@ -3053,6 +3078,45 @@ mod test {
             }
         }
         assert!(parse("start = element a { (xsd:string - \"a\") | \"b\" }").is_ok());
+    }
+
+    #[test]
+    fn mixed_operators_need_parentheses() {
+        // Jing reports a syntax error at the second operator of each
+        for (body, first, second) in [
+            ("a, b | c", ",", "|"),
+            ("a | b, c", "|", ","),
+            ("a & b, c", "&", ","),
+            ("a | b | c & d", "|", "&"),
+            ("a*, b? | c", ",", "|"),
+            ("(a, b | c)", ",", "|"),
+            ("a, element b { c & d | e }", "&", "|"),
+        ] {
+            let src = format!("# \\x{{e9}}\nstart = element a {{ {body} }}");
+            match parse(&src) {
+                Err(CompactError::MixedOperators {
+                    first: f,
+                    second: s,
+                }) => {
+                    assert_eq!(
+                        (&src[f.clone()], &src[s.clone()]),
+                        (first, second),
+                        "{body:?}"
+                    );
+                    assert!(f.start < s.start);
+                }
+                other => panic!("expected MixedOperators for {body:?}, got {other:?}"),
+            }
+        }
+        for body in [
+            "(a, b) | c",
+            "a, (b | c), d",
+            "a | b | c",
+            "a, element b { c | d }",
+        ] {
+            let src = format!("start = element a {{ {body} }}");
+            assert!(parse(&src).is_ok(), "{body:?}");
+        }
     }
 
     /// The name class of `element <nc> { empty }`

@@ -1,0 +1,13 @@
+---
+source: tests/diagnostics.rs
+expression: "rng_validate(schema.parent().unwrap(), &[name])"
+input_file: tests/diagnostics/schema/mixed_operators.rnc
+---
+exit code: 1
+error: Parentheses required when combining different operators
+ --> mixed_operators.rnc:3:22
+  |
+2 |   element b { text },
+  |                     - earlier operator
+3 |   element c { text } | element d { text }
+  |                      ^ differs from the earlier operator

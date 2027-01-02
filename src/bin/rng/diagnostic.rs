@@ -295,6 +295,9 @@ pub fn schema_error(err: &RelaxError) -> Diagnostic<SourceSpan> {
         RelaxError::ExceptNeedsParentheses(span) => {
             d.primary(*span, "Applies to a \"-\" expression")
         }
+        RelaxError::MixedOperators { first, second } => d
+            .primary(*second, "differs from the earlier operator")
+            .secondary(*first, "earlier operator"),
         RelaxError::TopLevelFollowAnnotation(span) => d.primary(*span, "Remove this annotation"),
         RelaxError::DuplicateDefinition {
             duplicate,

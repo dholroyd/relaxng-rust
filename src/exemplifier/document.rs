@@ -523,10 +523,9 @@ fn serialize_element_pretty(
         for child in &elem.children {
             match child {
                 XmlContent::Text(t) => {
-                    let escaped = escape_text(t);
-                    if !is_all_xml_whitespace(escaped.as_bytes()) {
+                    if !is_all_xml_whitespace(t.as_bytes()) {
                         buf.push_str(&child_indent);
-                        buf.push_str(&escaped);
+                        buf.push_str(&escape_text(t));
                         buf.push('\n');
                     }
                 }
@@ -560,6 +559,8 @@ fn escape_text(s: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
+            // A literal CR would be read back as LF
+            '\r' => out.push_str("&#13;"),
             _ => out.push(c),
         }
     }
@@ -573,6 +574,10 @@ fn escape_attr(s: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '"' => out.push_str("&quot;"),
+            // Literal ones would be read back as spaces
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
             _ => out.push(c),
         }
     }

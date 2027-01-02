@@ -203,7 +203,7 @@ pub fn generate_pattern(
 
         Pattern::OneOrMore(p, _) => {
             let min_f = analysis.min_fuel(p).max(1);
-            let max_reps = (fuel / min_f).max(1).min(8);
+            let max_reps = (fuel / min_f).clamp(1, 8);
             let count = u.int_in_range(1usize..=max_reps).unwrap_or(1);
             let mut output = Output::default();
             for _ in 0..count {

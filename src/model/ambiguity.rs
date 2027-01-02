@@ -7,7 +7,7 @@
 use crate::model::restrictions;
 use crate::model::{Model, NameClass, PatRef, Pattern};
 use crate::source::SourceSpan;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::fmt;
 
 /// The ambiguity check was abandoned because an automaton built from the grammar
@@ -552,10 +552,10 @@ fn enumerate_walk(
     match pattern {
         Pattern::Element(nc, body, span, _) => {
             let ptr = pattern as *const Pattern as usize;
-            if !ptr_to_label.contains_key(&ptr) {
+            if let Entry::Vacant(entry) = ptr_to_label.entry(ptr) {
                 let label = LabelId(*next_label);
                 *next_label += 1;
-                ptr_to_label.insert(ptr, label);
+                entry.insert(label);
                 elements.push(ElementInfo {
                     name_class: nc.clone(),
                     span: *span,

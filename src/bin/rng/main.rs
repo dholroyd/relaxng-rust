@@ -15,7 +15,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 struct Cli {
@@ -41,22 +41,25 @@ enum Command {
     /// Check a schema for potential issues
     Lint { schema: PathBuf },
     /// Generate example XML documents from a schema
-    Example {
-        schema: PathBuf,
-        #[arg(long, default_value = "20")]
-        fuel: usize,
-        #[arg(long)]
-        seed: Option<u64>,
-        #[arg(long, default_value = "1")]
-        count: usize,
-        #[arg(long)]
-        out_dir: Option<PathBuf>,
-        #[arg(long)]
-        coverage: bool,
-        /// Emit compact single-line XML instead of indented output
-        #[arg(long)]
-        compact: bool,
-    },
+    Example(ExampleArgs),
+}
+
+#[derive(Debug, Args)]
+struct ExampleArgs {
+    schema: PathBuf,
+    #[arg(long, default_value = "20")]
+    fuel: usize,
+    #[arg(long)]
+    seed: Option<u64>,
+    #[arg(long, default_value = "1")]
+    count: usize,
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    #[arg(long)]
+    coverage: bool,
+    /// Emit compact single-line XML instead of indented output
+    #[arg(long)]
+    compact: bool,
 }
 
 fn parse_syntax(s: &str) -> Syntax {
@@ -78,17 +81,7 @@ fn main() {
             format,
         } => coverage(syntax, schema, xml, &format),
         Command::Lint { schema } => lint(syntax, schema),
-        Command::Example {
-            schema,
-            fuel,
-            seed,
-            count,
-            out_dir,
-            coverage,
-            compact,
-        } => example(
-            syntax, schema, fuel, seed, count, out_dir, coverage, compact,
-        ),
+        Command::Example(args) => example(syntax, args),
     }
 }
 
@@ -416,16 +409,16 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn example(
-    syntax: Syntax,
-    schema: PathBuf,
-    fuel: usize,
-    seed: Option<u64>,
-    count: usize,
-    out_dir: Option<PathBuf>,
-    coverage: bool,
-    compact: bool,
-) {
+fn example(syntax: Syntax, args: ExampleArgs) {
+    let ExampleArgs {
+        schema,
+        fuel,
+        seed,
+        count,
+        out_dir,
+        coverage,
+        compact,
+    } = args;
     if coverage && (seed.is_some() || count != 1) {
         eprintln!("error: --coverage cannot be used with --seed or --count");
         exit(1);

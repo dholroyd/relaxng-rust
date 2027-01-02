@@ -107,7 +107,7 @@ impl ValidatorKind {
                 let out = Command::new(bin).arg("--version").output().ok()?;
                 let s = String::from_utf8_lossy(&out.stdout);
                 // "relaxng 0.1.0" -> "0.1.0"
-                s.trim().split_whitespace().last().map(|v| v.to_string())
+                s.split_whitespace().last().map(|v| v.to_string())
             }
             ValidatorKind::JingScript { bin } => {
                 // `jing` with no args prints "Jing version YYYYMMDD" to stdout
